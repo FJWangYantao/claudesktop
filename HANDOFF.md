@@ -484,7 +484,12 @@
   不能把已报的 Completed 改写成 Cancelled；②主轮取消时 `task_wait` 每轮循环都要看取消标志，
   否则会阻塞到 600 秒超时；③配额（同时 4 / 累计 12）必须在插入子会话的那把写锁里查，否则同一轮
   并行的 `task` 会一起挤过；④`ChildSessionClosed` 路由在父会话上，桌面要按 `child_session_id`
-  找子会话，不能拿事件的路由会话当子会话。
+  找子会话，不能拿事件的路由会话当子会话；⑤`task_send` 的续发（写 `running` + 发 Prompted）也要和
+  取消 / 关闭共用 `subagent_events` 锁，否则桌面会先收 Closed 再收 Prompted、永久卡 busy；
+  ⑥异步 `spawn` 失败时补发 `ChildSessionClosed { reason: "spawn_failed" }`，否则已建的只读会话
+  永远停在运行中。桌面端：删父会话会连坐多个子会话，不能再用 `active.saturating_sub(1)` 回推下标，
+  要按活跃会话令牌反查；托管子会话不渲染输入框，焦点必须挂在只读底条的 `FocusHandle` 上
+  （`restore_focus` 也要走它），否则 `Ctrl+K` 等全局快捷键全部失效。
 - **`max_tokens` 必须按模型下发，别再全局写死**（2026-11-28）：magpie `/v1/models` 的 99/100 个模型都带精确的 `max_output_tokens`（`auto/deepseek-v4.1-flash` 是 200,000，`...-flash-fast` 只有 32,768，`nemotron-3.5-lightning-free` 是 4,096），原来 `ModelInfo` 只解析窗口、`anthropic.rs` 硬编码 16,384，把 200K 的模型砍到 1/12（思考一长就「空回复 / 额度耗尽」），反向写死 64K 又会打爆 4K 的模型。现在 `parse_model_list` 同时取窗口和输出上限（`max_output_tokens` / `max_completion_tokens` / `output_token_limit` / `max_output` / `max_tokens` / OpenRouter 的 `top_provider`），`ProviderProfile::max_output_tokens` → `Kernel::set_max_output_tokens` → `run_steps` 里按 `(模型, 上限, 档位)` 造 provider。优先级：用户显式 `params.max_tokens` > 端点上报 > `fallback_max_tokens` 家族表 > `clamp_to_window` 夹紧（输入 × 1.1 + 1024 的余量，至少 4K），所以 `grok-4.7`（窗口 = 上限）不会每轮 400。模型列表拿到的三个入口（`start_fetch_models` / 批量获取 / `magpie_bootstrap`）都要同步调用两个 setter，只推窗口会让输出上限一直走兜底。**只有 Anthropic 协议自动下发推导值**（它必填）；OpenAI 兼容 / Responses 在用户没设 `params.max_tokens` 时**不发这个字段**——推理模型只认 `max_completion_tokens`，硬塞会 400。
 - **网关日志只看 HTTP 状态会漏掉流内错误**（2026-11-28）：三种协议的 SSE 错误都是 `status: 200` + 事件里带 `error`（OpenAI 顶层、Responses 的 `response.failed`、Anthropic 的 `type: "error"`），`StreamStats` 现在把它回填进 `RequestLog.error`，状态码保持原样。Responses 还有不带 `error` 包的扁平 `{"type":"error"}`；流末最后一行可能没有换行（上游直接断），结束前要 `flush` 一次。排查「全 200 但实际报错」要先看 `error` 字段。
 - **自动模式的子会话没有 `ask_user`**（2026-11-28）：`denial_text` / `FAILED` / `denials_give_up` 都让模型「去问用户」，子会话照着做只会拿到「未知工具」。按 `is_subagent(session)` 换成 `denial_text_subagent` / `FAILED_SUBAGENT`，要求它换只读路子或停下回报主会话。

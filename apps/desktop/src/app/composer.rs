@@ -622,7 +622,9 @@ impl ChatApp {
         if self.session().is_agent_managed() {
             let parent =
                 self.session().parent_token.and_then(|token| self.session_index_by_token(token));
+            // 焦点挂在只读底条上：输入框不在树里，不挂的话全局快捷键（Ctrl+K 等）全失效
             return div()
+                .track_focus(&self.settings_focus)
                 .h_flex()
                 .items_center()
                 .gap_2()

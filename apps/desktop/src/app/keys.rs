@@ -182,7 +182,9 @@ impl ChatApp {
         if window.has_active_dialog(cx) {
             return;
         }
-        if self.settings_open {
+        // 设置页和托管只读子会话都没有输入框：焦点给它们自己的焦点锚，
+        // 别交给不在视图树里的输入框（否则带 `ChatApp` 键上下文的快捷键全部失效）
+        if self.settings_open || self.session().is_agent_managed() {
             self.settings_focus.focus(window, cx);
         } else {
             self.focus_input(window, cx);

@@ -1727,6 +1727,8 @@ impl ChatApp {
             return;
         }
         let kernel = self.session_kernel(idx);
+        // 删完（含连坐的子会话）按下标算活跃会话会错位：先记住正在看的会话令牌
+        let active_token = self.sessions.get(self.active).map(|s| s.token);
         let parent_token = self.sessions[idx].token;
         // 重启后的子会话运行期父链接可能没回填，删的时候同时认磁盘上的 parent_id
         let parent_meta_id = self.sessions[idx].meta.as_ref().map(|m| m.id.clone());
@@ -1786,8 +1788,11 @@ impl ChatApp {
         if self.sessions.is_empty() {
             let space = self.space();
             self.open_in_space(space, cx);
-        } else if idx < self.active || self.active >= self.sessions.len() {
-            self.active = self.active.saturating_sub(1);
+        } else if let Some(next) = active_token.and_then(|t| self.index_of_token(t)) {
+            // 正在看的会话还在：跟着它的新下标走（删掉的可能是它前面的任意几个会话）
+            self.active = next;
+        } else {
+            self.active = self.active.min(self.sessions.len() - 1);
         }
         cx.notify();
     }

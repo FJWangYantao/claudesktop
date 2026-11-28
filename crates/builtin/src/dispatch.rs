@@ -742,7 +742,7 @@ impl Inner {
                                 flag,
                             ),
                             Action::TaskSend { child, prompt, wait } => {
-                                self.run_task_send(session, child, prompt, *wait)
+                                self.run_task_send(session, child, prompt, *wait, flag)
                             }
                             Action::TaskWait { children, timeout_secs } => {
                                 self.run_task_wait(session, children, *timeout_secs, flag)
@@ -992,6 +992,22 @@ impl Inner {
                         run.finished = true;
                         run.reason = "spawn_failed".into();
                     }
+                    drop(sessions);
+                    // `ChildSessionCreated` 已经发过：桌面端建了只读会话，补一份终态把它收掉，
+                    // 否则那张子会话卡片会永远停在「运行中」并把父会话休眠也锁住
+                    self.emit(
+                        Some(session),
+                        KernelEvent::ChildSessionClosed {
+                            child_session_id: child.clone(),
+                            call_id: call_id.to_owned(),
+                            outcome: SubagentOutcome::Failed,
+                            reason: "spawn_failed".into(),
+                            report: None,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            reasoning_tokens: 0,
+                        },
+                    );
                     ToolOutput::fail(format!("Could not start the subagent: {err}"), "起子会话失败")
                 }
             };
@@ -1182,13 +1198,24 @@ impl Inner {
         child_arg: &str,
         prompt: &str,
         wait: bool,
+        parent_flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
+        // 父轮已经停下 / 被取消：别再续发（否则 Prompted 会和取消的 Closed 抢先后）
+        if parent_flag.load(Ordering::SeqCst) {
+            return ToolOutput::fail("cancelled", "已中断");
+        }
         let (child, call) = match Self::own_child(session, child_arg) {
             Ok(found) => found,
             Err(message) => return ToolOutput::fail(message, "没有这个子会话"),
         };
         let flag = {
+            // 和终态事件共用 `subagent_events` 锁：续发（写 running + 发 Prompted）与
+            // 取消 / 关闭（发 Closed）互斥，桌面不会先收到 Closed 再收到 Prompted 卡住
+            let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
+            if parent_flag.load(Ordering::SeqCst) {
+                return ToolOutput::fail("cancelled", "已中断");
+            }
             match sessions.get(session).and_then(|parent| parent.subagents.get(&call)) {
                 None => {
                     return ToolOutput::fail(
@@ -1247,15 +1274,16 @@ impl Inner {
                 run.finished = false;
                 run.reason.clear();
             }
+            drop(sessions);
+            self.emit(
+                Some(session),
+                KernelEvent::ChildSessionPrompted {
+                    child_session_id: child.clone(),
+                    prompt: prompt.to_owned(),
+                },
+            );
             flag
         };
-        self.emit(
-            Some(session),
-            KernelEvent::ChildSessionPrompted {
-                child_session_id: child.clone(),
-                prompt: prompt.to_owned(),
-            },
-        );
         if wait {
             return self.run_child_turn(session, &child, &call, &flag);
         }
@@ -1276,12 +1304,18 @@ impl Inner {
             ),
             Err(err) => {
                 // 线程没起来：把续发时改过的状态撤回，子会话回到空闲可续发
+                let _events = self.subagent_events.lock().unwrap();
                 let mut sessions = self.sessions.lock().unwrap();
                 if let Some(state) = sessions.get_mut(&child) {
                     state.turn = None;
                     state.accepts_subagent_input = false;
                     state.history.pop();
                 }
+                let tokens = sessions
+                    .get(session)
+                    .and_then(|parent| parent.subagents.get(&call))
+                    .map(|run| (run.input_tokens, run.output_tokens, run.reasoning_tokens))
+                    .unwrap_or((0, 0, 0));
                 if let Some(parent) = sessions.get_mut(session)
                     && let Some(run) = parent.subagents.get_mut(&call)
                 {
@@ -1289,6 +1323,22 @@ impl Inner {
                     run.finished = false;
                     run.reason.clear();
                 }
+                drop(sessions);
+                // `ChildSessionPrompted` 已经发过（桌面端标成运行中）：补一份终态让它复位
+                let (input_tokens, output_tokens, reasoning_tokens) = tokens;
+                self.emit(
+                    Some(session),
+                    KernelEvent::ChildSessionClosed {
+                        child_session_id: child.clone(),
+                        call_id: call.clone(),
+                        outcome: SubagentOutcome::Failed,
+                        reason: "spawn_failed".into(),
+                        report: None,
+                        input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                    },
+                );
                 ToolOutput::fail(format!("Could not continue the subagent: {err}"), "续发失败")
             }
         }
