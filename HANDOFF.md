@@ -1049,3 +1049,18 @@
 
 
 
+
+## 本地控制接口
+
+- **等待者不能在「还在跑」时把 reply 取走**：`notify_control_waiters` 早期实现每次扫描都先 `reply.take()` 再判断，
+  跑着的等待者回复通道被吞掉，`wait=true` 到超时 / 完成都无处回话，HTTP 端只看到 504。
+  正确做法：先判条件，只有真要收尾时才取 reply。
+- **`ControlEnvelope` 的动作要 `mem::replace` 拿出来**：直接 `match envelope.action` 会把字段移走，
+  后面 `envelope.respond(...)` 报 partial move；先换出 action（占位 `Health`）再统一用它回话。
+- 实机验收：`CLAUDESKTOP_CONTROL=1 CLAUDESKTOP_HEADLESS=1` 起 `D:/t3/debug/claudesktop.exe`，
+  等 `<数据目录>/control.json` 出现；`wait=true` 在演示回放会话上约 11.6 秒收尾，超时会按 `timeout_ms` 回 `timed_out`。
+  退出用 WM_CLOSE，且**只发给标题为 `claudesktop` 的主窗口**（按 PID 枚举后逐个发会误伤 GPUI 的内部
+  消息窗口，`PostQuitMessage` 再也投不进去——表现是窗口已毁、`drop` 已跑、进程不退，和 [[#隐藏窗口验收退出只关主窗口]] 同一个坑）。
+  发现文件只由持有 pid+token 的实例删除。挂着的 `wait=true` 在退出时拿到 `503`（不是 504），实机已验证。
+- 停止语义：控制接口的 `/stop` 除了停这一轮，还要清 `autoprompt` 和 `queued` 并 `persist_queued`，
+  否则停下之后排队的消息 / 自动续跑会自己再跑起来。演示回放实机验证：排队 1 条 → stop 后 `queued` 为 0。

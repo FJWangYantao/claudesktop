@@ -42,6 +42,7 @@
 - 自研内核 / 自动审批 / ask_user / MCP / 插件 / 搜索 / 记忆 / 思考档位 / 休眠 → [docs/dev/kernel-and-mcp.md](./docs/dev/kernel-and-mcp.md)
 - 用量网关 / 内存与帧率压测 / 独立验收包 → [docs/dev/gateway-and-bench.md](./docs/dev/gateway-and-bench.md)
 - ACP 外部 agent 协议 / 工具内容 / 登录 / 结构化提问 → [docs/dev/acp-protocol.md](./docs/dev/acp-protocol.md)
+- 本地控制接口（HTTP+JSON，默认关）/ 发现文件 / 鉴权 / `wait=true` → [docs/dev/control-api.md](./docs/dev/control-api.md)
 
 视觉与交互的取舍依据见 [设计指南-Claude风格UI.md](./docs/design/设计指南-Claude风格UI.md)，
 网页 CSS 手法能否搬进 gpui 见 [调研报告-Claude前端CSS手法对照.md](./docs/archive/调研报告-Claude前端CSS手法对照.md)。

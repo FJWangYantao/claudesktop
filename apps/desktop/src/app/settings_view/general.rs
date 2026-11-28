@@ -124,13 +124,39 @@ impl ChatApp {
                     cx.notify();
                 })),
         )]);
+        // 本地控制接口：默认关；开着时多一行控制地址，启动失败时显示原因
+        let mut data_rows = vec![setting_row(
+            "本地控制接口",
+            Switch::new("control-api")
+                .checked(self.settings.control_api)
+                .color(rgb(CORAL))
+                .on_change(cx.listener(|this, checked, _, cx| {
+                    let on = *checked;
+                    this.save_ui_pref(move |s| s.control_api = on, cx);
+                    this.sync_control_server(cx);
+                    cx.notify();
+                })),
+        )];
+        if let Some(server) = &self.control_server {
+            data_rows.push(setting_row(
+                "控制地址",
+                div().font_family(MONO).text_size(TEXT_META).child(server.url()),
+            ));
+        }
+        if let Some(error) = &self.control_error {
+            data_rows.push(setting_row(
+                "接口状态",
+                div().text_size(TEXT_META).text_color(rgb(RED)).child(error.clone()),
+            ));
+        }
+        data_rows.push(self.settings_file_row(cx));
         div()
             .v_flex()
             .gap_5()
             .child(section("外观", None, appearance))
             .child(section("侧栏", None, sidebar))
             .child(section("提醒", None, reminders))
-            .child(section("数据", None, setting_group([self.settings_file_row(cx)])))
+            .child(section("数据", None, setting_group(data_rows)))
     }
 
     /// 设置文件在哪：路径 + 「打开文件夹」。

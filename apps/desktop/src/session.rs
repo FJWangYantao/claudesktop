@@ -1350,6 +1350,55 @@ impl Session {
             || self.transcript.iter().any(|i| matches!(i, ChatItem::User { .. }))
     }
 
+    /// 最近一轮（最后一条用户消息之后）的正文：拼接所有非空 `Agent` 段；
+    /// 还没合批并进正文的流式缓冲接在末尾，读取方不会拿到半截旧快照。
+    pub fn latest_turn_reply(&self) -> Option<String> {
+        let start = self
+            .transcript
+            .iter()
+            .rposition(|i| matches!(i, ChatItem::User { .. }))
+            .map_or(0, |i| i + 1);
+        let mut text = String::new();
+        let mut last_agent = false;
+        for item in &self.transcript[start..] {
+            match item {
+                ChatItem::Agent(body) if !body.trim().is_empty() => {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(body);
+                    last_agent = true;
+                }
+                _ => last_agent = false,
+            }
+        }
+        if !self.stream_pending.is_empty() && !self.stream_pending_thought {
+            // 流式缓冲本来就是最后一段正文的续写，直接接上，不插段间距。
+            if !text.is_empty() && !last_agent {
+                text.push_str("\n\n");
+            }
+            text.push_str(&self.stream_pending);
+        }
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// 最近一轮的错误：这一轮最后一条 `Failed` 的原因，没有就回退到读取历史时的错误。
+    pub fn latest_turn_error(&self) -> Option<String> {
+        let start = self
+            .transcript
+            .iter()
+            .rposition(|i| matches!(i, ChatItem::User { .. }))
+            .map_or(0, |i| i + 1);
+        self.transcript[start..]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ChatItem::Failed { message, .. } => Some(message.to_string()),
+                _ => None,
+            })
+            .or_else(|| self.history_error.clone())
+    }
+
     /// 离开时可以直接回收的空会话：没落盘、没有用户消息，也没挂着任何进行中的状态。
     /// 改过名、建过 worktree、有排队消息 / 待应答的都留着。
     /// 草稿、分屏、当前活跃这三样不在 `Session` 手里，由
@@ -5663,5 +5712,65 @@ mod tests {
         let replayed =
             Session::from_records(2, meta, records, &crate::settings::Settings::default());
         assert_eq!(replayed.subagents["t1"].live_total_tokens(false), (205, true));
+    }
+
+    /// 控制接口读「最近一轮回复」：只拼最后一条用户消息之后的正文段；
+    /// 还没合批上屏的流式正文也要接上，思考缓冲不算。
+    #[core::prelude::v1::test]
+    fn latest_turn_reply_joins_agents_after_the_last_user() {
+        let mut s =
+            Session::of_kind(1, KernelChoice::Demo, PathBuf::from("/proj"), SessionKind::Code);
+        assert_eq!(s.latest_turn_reply(), None);
+        s.transcript.push(ChatItem::User {
+            text: "第一问".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.transcript.push(ChatItem::Agent("旧回复".into()));
+        s.transcript.push(ChatItem::User {
+            text: "第二问".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.transcript.push(ChatItem::Agent("先查一下".into()));
+        s.transcript.push(ChatItem::Agent("   ".into()));
+        s.transcript.push(ChatItem::Note("中间的过程".into()));
+        s.transcript.push(ChatItem::Agent("结论是好的".into()));
+        assert_eq!(s.latest_turn_reply().as_deref(), Some("先查一下\n\n结论是好的"));
+
+        // 流式正文还没刷进 transcript：接在末尾
+        s.stream_pending = "正在写的半句".into();
+        s.stream_pending_thought = false;
+        assert_eq!(s.latest_turn_reply().as_deref(), Some("先查一下\n\n结论是好的正在写的半句"));
+        // 缓冲里是思考，不算回复
+        s.stream_pending = "想着呢".into();
+        s.stream_pending_thought = true;
+        assert_eq!(s.latest_turn_reply().as_deref(), Some("先查一下\n\n结论是好的"));
+    }
+
+    /// 最近一轮的错误优先取本轮 `Failed`，没有才回退到读历史的错误。
+    #[core::prelude::v1::test]
+    fn latest_turn_error_prefers_this_turn() {
+        let mut s =
+            Session::of_kind(1, KernelChoice::Demo, PathBuf::from("/proj"), SessionKind::Code);
+        s.history_error = Some("读历史失败".into());
+        assert_eq!(s.latest_turn_error().as_deref(), Some("读历史失败"));
+        s.transcript.push(ChatItem::User {
+            text: "问".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.transcript.push(ChatItem::Failed {
+            message: "本轮失败".into(),
+            kind: crate::model::FailureKind::Other,
+        });
+        assert_eq!(s.latest_turn_error().as_deref(), Some("本轮失败"));
+        // 下一轮已经开始：上一轮的失败不再算这一轮
+        s.transcript.push(ChatItem::User {
+            text: "再问".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        assert_eq!(s.latest_turn_error().as_deref(), Some("读历史失败"));
     }
 }

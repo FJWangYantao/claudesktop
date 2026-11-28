@@ -1794,6 +1794,8 @@ impl ChatApp {
         } else {
             self.active = self.active.min(self.sessions.len() - 1);
         }
+        // 控制接口里正等着这个会话那一轮的请求：立刻按「会话已关闭」收尾
+        self.notify_control_waiters();
         cx.notify();
     }
 }

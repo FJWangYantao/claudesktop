@@ -31,6 +31,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 base64 = "0.22"
 # 远程图片的 HTTP 客户端（见 http.rs）：和内核用同一个 HTTP 栈
 ureq = "3"
+# 本地控制接口的 Bearer Token（见 control.rs）：只用系统随机源，不引整套 rand
+getrandom = "0.3"
 # 远程图片要认格式再登记（见 app/remote_image.rs、assets.rs）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 wry = "0.58.2"

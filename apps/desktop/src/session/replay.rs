@@ -408,6 +408,9 @@ impl Session {
         self.busy = false;
         self.stopping = false;
         self.ready = false;
+        // 内核已经没了：待发的首条消息 / 续接标记都不能留着，否则控制接口的等待者会一直等
+        self.autoprompt = None;
+        self.resuming = false;
         self.cancel_pending_permissions(kernel);
         self.note(format!("内核错误：{message}"));
         self.drop_queued_compaction("内核出错");

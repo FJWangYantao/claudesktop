@@ -8,7 +8,9 @@
 //! / `CLAUDESKTOP_PROTOCOL` / `CLAUDESKTOP_TEMPERATURE` / `CLAUDESKTOP_MAX_TOKENS` /
 //! `CLAUDESKTOP_EXTRA_JSON`（后三个覆盖请求参数）/ `CLAUDESKTOP_MAX_STEPS`（一轮最多几步）/
 //! `CLAUDESKTOP_GATEWAY`（`0` / `1`，用量网关）/ `CLAUDESKTOP_THEME`（配色 key，见 `ThemeChoice`）
-//! / `CLAUDESKTOP_CODE_THEME`（代码配色 key，见 `CodeThemeChoice`）以及 `ACP_AGENT`。
+//! / `CLAUDESKTOP_CODE_THEME`（代码配色 key，见 `CodeThemeChoice`）/ `CLAUDESKTOP_CONTROL`
+//! （`1` / `true` / `yes` / `on` 开启本地控制接口，其余显式值关闭；端口和 Token 另见
+//! `CLAUDESKTOP_CONTROL_PORT` / `CLAUDESKTOP_CONTROL_TOKEN`）以及 `ACP_AGENT`。
 //! 设置页保存时写下的是当时界面上的值。
 
 use crate::model::ViewMode;
@@ -509,6 +511,9 @@ pub struct Settings {
     pub price_peaks: Option<Vec<crate::pricing::PeakWindow>>,
     /// 窗口不在前台时，回复完成 / 等待授权 / 出错发系统通知；默认开
     pub notifications: bool,
+    /// 本地控制接口（见 `control.rs`）：开着才在回环地址上监听并写 `control.json`。
+    /// 默认关——不监听端口、不起线程、不写发现文件
+    pub control_api: bool,
     /// 界面缩放倍率（1.0 = 标准），设置页即时生效并写回
     pub font_scale: f32,
     /// 界面字体族；空串 = 用内嵌的 Inter（默认）
@@ -657,6 +662,7 @@ impl Default for Settings {
             model_prices: None,
             price_peaks: None,
             notifications: yes(),
+            control_api: false,
             font_scale: crate::theme::FONT_SCALE_DEFAULT,
             font_family: String::new(),
             motion: MotionPref::default(),
@@ -1272,6 +1278,11 @@ impl Settings {
         }
         if let Some(v) = var("CLAUDESKTOP_GATEWAY") {
             self.usage_gateway = v.trim() != "0";
+        }
+        // 本地控制接口：只认 1/true/yes/on，其余显式值（含 0 / false）关闭
+        if let Some(v) = var("CLAUDESKTOP_CONTROL") {
+            self.control_api =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
         }
         if let Some(v) = var("CLAUDESKTOP_MAX_STEPS").and_then(|v| v.parse::<usize>().ok()) {
             self.max_steps =
@@ -2272,5 +2283,21 @@ mod tests {
         let overridden = Settings::default()
             .with_env_from(|k| (k == "CLAUDESKTOP_CODE_THEME").then(|| "gruvbox".into()));
         assert_eq!(overridden.code_theme, CodeThemeChoice::Gruvbox);
+    }
+
+    /// 本地控制接口默认关（零常态开销），`CLAUDESKTOP_CONTROL` 显式开启或关闭。
+    #[core::prelude::v1::test]
+    fn control_api_defaults_off_and_follows_env() {
+        assert!(!Settings::default().control_api);
+        for on in ["1", "true", "YES", "on"] {
+            let s = Settings::default()
+                .with_env_from(|k| (k == "CLAUDESKTOP_CONTROL").then(|| on.to_string()));
+            assert!(s.control_api, "{on} 应开启控制接口");
+        }
+        for off in ["0", "false", "off", "nope"] {
+            let s = Settings::default()
+                .with_env_from(|k| (k == "CLAUDESKTOP_CONTROL").then(|| off.to_string()));
+            assert!(!s.control_api, "{off} 应关闭控制接口");
+        }
     }
 }

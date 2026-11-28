@@ -9,6 +9,7 @@ mod chrome;
 mod complete_view;
 mod composer;
 mod content;
+mod control;
 mod gauge;
 mod git_branch;
 #[cfg(feature = "headless-screenshot")]
@@ -375,6 +376,13 @@ pub struct ChatApp {
     /// Windows 上退出有 `kill_children_on_exit` 的 job object 兜底，这里再显式收一次，
     /// 其他平台的进程守卫是空操作，全靠这里
     magpie_child: Option<std::process::Child>,
+    /// 本地控制接口（默认关，见 `app/control.rs`）：开着才有句柄
+    control_server: Option<crate::control::ControlServerHandle>,
+    /// `wait=true` 还没回话的控制请求
+    control_waiters: Vec<control::ControlWaiter>,
+    control_waiter_seq: u64,
+    /// 控制接口启动失败的原因（设置页那一行显示）
+    control_error: Option<String>,
 }
 
 /// 一种内核的运行状态。
@@ -404,6 +412,9 @@ pub(crate) struct KernelSlot {
 
 impl Drop for ChatApp {
     fn drop(&mut self) {
+        // 先停控制接口：等待中的请求当场收尾，不在窗口消失后继续挂着
+        self.fail_control_waiters(503, "应用正在退出");
+        drop(self.control_server.take());
         for slot in &self.kernels {
             if let Some(kernel) = &slot.1.kernel {
                 kernel.shutdown();
@@ -584,6 +595,8 @@ impl ChatApp {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |app, cx| {
                     ticks += 1;
+                    // 兜底：历史加载失败、排队消息没发出去之类没有内核事件可依赖的收尾
+                    app.notify_control_waiters();
                     app.maintain_requests(cx);
                     if ticks.is_multiple_of(30) {
                         // 兜底：错过「离开即收」触发点的空会话（比如被后台任务唤醒的）也收掉
@@ -809,6 +822,10 @@ impl ChatApp {
             next_suggestion: suggest::NextSuggestion::default(),
             last_active: [None, None],
             magpie_child: None,
+            control_server: None,
+            control_waiters: Vec::new(),
+            control_waiter_seq: 0,
+            control_error: None,
         };
         // 内容区缓存的失效规则：`ChatApp` 有任何变化都让它重画（只动输入区的走 `refresh_composer`）
         cx.observe_self(|this: &mut ChatApp, cx| {
@@ -900,6 +917,8 @@ impl ChatApp {
         if std::env::var_os("CLAUDESKTOP_HIBERNATE_BENCH").is_none() {
             app.magpie_bootstrap(cx);
         }
+        // 本地控制接口：设置里开着才监听（默认零开销）
+        app.sync_control_server(cx);
         app
     }
 
@@ -2260,6 +2279,7 @@ impl ChatApp {
                                 Some(format!("恢复这段对话失败：{error:#}。切回可重试。"));
                         }
                     }
+                    app.notify_control_waiters();
                     app.sync_sidebar(cx);
                     cx.notify();
                 });
@@ -2322,6 +2342,7 @@ impl ChatApp {
                         s.history_error = Some(format!("读取历史会话失败：{err}"));
                     }
                 }
+                app.notify_control_waiters();
                 cx.notify();
             })
             .ok();
@@ -3886,16 +3907,26 @@ impl ChatApp {
         choice: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        let active = self.active;
-        let kernel = self.session_kernel(active);
-        self.sessions[active].resolve_permission(item_idx, choice, kernel.as_ref());
+        self.resolve_permission_in(self.active, item_idx, choice, cx);
+    }
+
+    /// 按会话下标应答权限请求（控制接口操作非激活会话时走这里，不动输入框 / 焦点）。
+    pub(crate) fn resolve_permission_in(
+        &mut self,
+        idx: usize,
+        item_idx: usize,
+        choice: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let kernel = self.session_kernel(idx);
+        self.sessions[idx].resolve_permission(item_idx, choice, kernel.as_ref());
         // 接着跑的这一轮跟着到底，和发消息一致
-        self.sessions[active].follow_tail();
+        self.sessions[idx].follow_tail();
         if let Some(ChatItem::Permission { id, resolved: Some(label), .. }) =
-            self.sessions[active].transcript.get(item_idx)
+            self.sessions[idx].transcript.get(item_idx)
         {
             let record = Record::PermissionResolved { id: *id, label: label.to_string() };
-            self.persist(active, record);
+            self.persist(idx, record);
         }
         cx.notify();
     }
@@ -3931,16 +3962,26 @@ impl ChatApp {
         answer: claudesktop_core::QuestionAnswer,
         cx: &mut Context<Self>,
     ) {
-        let active = self.active;
-        let kernel = self.session_kernel(active);
-        self.sessions[active].resolve_question(item_idx, answer, kernel.as_ref());
+        self.answer_question_in(self.active, item_idx, answer, cx);
+    }
+
+    /// 按会话下标回答提问（控制接口操作非激活会话时走这里）。
+    pub(crate) fn answer_question_in(
+        &mut self,
+        idx: usize,
+        item_idx: usize,
+        answer: claudesktop_core::QuestionAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        let kernel = self.session_kernel(idx);
+        self.sessions[idx].resolve_question(item_idx, answer, kernel.as_ref());
         // 答完提问模型接着跑：和发消息一样回到底部
-        self.sessions[active].follow_tail();
+        self.sessions[idx].follow_tail();
         if let Some(ChatItem::Question { id, answer: Some(answer), .. }) =
-            self.sessions[active].transcript.get(item_idx)
+            self.sessions[idx].transcript.get(item_idx)
         {
             let record = Record::QuestionAnswered { id: *id, answer: answer.clone() };
-            self.persist(active, record);
+            self.persist(idx, record);
         }
         cx.notify();
     }
@@ -4128,12 +4169,19 @@ impl ChatApp {
 
     /// 停下当前会话这一轮。排队的消息退回输入框（对照 CLI：停下来通常是要改主意）。
     pub(crate) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
-        if self.refuse_managed(active, cx) {
-            return;
+        if self.stop_session_at(self.active, cx) {
+            self.unqueue(None, window, cx);
         }
-        let kernel = self.session_kernel(active);
-        let s = &mut self.sessions[active];
+    }
+
+    /// 停下第 `idx` 个会话这一轮（不动输入框）。控制接口操作非激活会话时走这里；
+    /// 返回 false = 被拒（托管子会话）。
+    pub(crate) fn stop_session_at(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
+        if self.refuse_managed(idx, cx) {
+            return false;
+        }
+        let kernel = self.session_kernel(idx);
+        let s = &mut self.sessions[idx];
         s.cancel_token += 1;
         s.busy = false;
         // 正在流式的思考块收起，不然停下后还挂着「思考中…」；压缩到一半的那行也收尾
@@ -4152,12 +4200,13 @@ impl ChatApp {
         }
         // 演示回放不落盘
         if let (Some(ms), Some(_)) = (thought, &kernel) {
-            self.persist(active, Record::Thought { elapsed_ms: ms });
+            self.persist(idx, Record::Thought { elapsed_ms: ms });
         }
         // 停下通常是要改主意：排着的压缩也撤掉，说明一句
-        self.sessions[active].drop_queued_compaction("已停下");
-        self.unqueue(None, window, cx);
+        self.sessions[idx].drop_queued_compaction("已停下");
+        self.notify_control_waiters();
         cx.notify();
+        true
     }
 
     /// 内核把一次 `task` 调用升格成一等子会话：界面跟着建一个只读 Session，
@@ -4355,6 +4404,8 @@ impl ChatApp {
                     s.requested = false;
                     s.restored |= s.resuming;
                     s.resuming = false;
+                    // 建会话失败：别把这条消息攥在手里等一个不会再来的 Started
+                    s.autoprompt = None;
                     s.pending_subagent = None;
                     s.note(format!("创建会话失败：{message}"));
                 }
@@ -4665,6 +4716,10 @@ impl ChatApp {
                 });
             })
             .detach();
+        }
+        // 控制接口的等待者只在非 chunk 事件上扫：流式 token 每秒几十次，不能每次都过一遍
+        if !is_chunk {
+            self.notify_control_waiters();
         }
         if !skip_notify {
             cx.notify();

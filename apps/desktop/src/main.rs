@@ -12,6 +12,7 @@
 mod app;
 mod assets;
 mod complete;
+mod control;
 mod demo;
 mod fonts;
 mod http;
