@@ -1339,6 +1339,28 @@ impl Session {
             || self.transcript.iter().any(|i| matches!(i, ChatItem::User { .. }))
     }
 
+    /// 离开时可以直接回收的空会话：没落盘、没有用户消息，也没挂着任何进行中的状态。
+    /// 改过名、建过 worktree、有排队消息 / 待应答的都留着。
+    /// 草稿、分屏、当前活跃这三样不在 `Session` 手里，由
+    /// `ChatApp::reclaim_blank_sessions` 补齐。
+    pub fn is_reclaimable_blank(&self) -> bool {
+        !self.ephemeral
+            && self.meta.is_none()
+            && !self.has_user_message()
+            && !self.busy
+            && !self.stopping
+            && !self.resuming
+            && !self.renamed
+            && self.worktree.is_none()
+            && self.worktree_busy.is_none()
+            && self.queued.is_empty()
+            && self.autoprompt.is_none()
+            && !self.compact_queued
+            && !self.kernel_rewinding
+            && !self.waiting_permission()
+            && !self.waiting_question()
+    }
+
     /// 项目和分支只在还没开始对话时提供切换；worktree 建立期间保留进度。
     pub fn show_context_bar(&self) -> bool {
         !self.is_chat() && (!self.has_user_message() || self.worktree_busy.is_some())
@@ -2226,6 +2248,58 @@ mod tests {
 
     // 注意：本文件顶层 `use gpui_kit::*` 会把 gpui 的 test 宏带进作用域，
     // 遮蔽内建 #[test]，必须用全路径（原文件其他测试同理）。
+
+    /// 空会话回收集：只收「没落盘、没用户消息、没挂着任何状态」的；
+    /// 用户投入过一点意图的都留着。草稿 / 分屏 / 活跃由 `ChatApp` 那一层补齐。
+    #[core::prelude::v1::test]
+    fn reclaimable_blank_only_before_any_intent() {
+        let blank =
+            || Session::of_kind(1, KernelChoice::Demo, PathBuf::from("/proj"), SessionKind::Code);
+        assert!(blank().is_reclaimable_blank());
+        // 已经向内核要过会话（Started 之前 requested 就是 true）仍算空会话
+        let mut s = blank();
+        s.requested = true;
+        s.ready = true;
+        assert!(s.is_reclaimable_blank());
+        // 用户改过名 / 建过 worktree：留着
+        let mut s = blank();
+        s.renamed = true;
+        assert!(!s.is_reclaimable_blank());
+        let mut s = blank();
+        s.worktree_busy = Some("claudesktop/1".into());
+        assert!(!s.is_reclaimable_blank());
+        // 任何进行中的状态都排除
+        for apply in [
+            (|s: &mut Session| s.busy = true) as fn(&mut Session),
+            |s| s.stopping = true,
+            |s| s.resuming = true,
+            |s| s.compact_queued = true,
+            |s| s.kernel_rewinding = true,
+            |s| s.ephemeral = true,
+        ] {
+            let mut s = blank();
+            apply(&mut s);
+            assert!(!s.is_reclaimable_blank());
+        }
+        // 发过消息 / 已落盘（回退到 0 轮的空壳要保留回填的草稿）：留着
+        let mut chat =
+            Session::of_kind(2, KernelChoice::Demo, PathBuf::from("/chat"), SessionKind::Chat);
+        chat.transcript.push(ChatItem::User {
+            text: "嗨".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        assert!(!chat.is_reclaimable_blank());
+        let mut saved = blank();
+        saved.meta = Some(
+            serde_json::from_str(
+                r#"{"id":"s","title":"t","cwd":".","agent":"a",
+                "created_ms":1,"updated_ms":2}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!saved.is_reclaimable_blank());
+    }
 
     /// 项目 / 分支顶盖只在 Code 空会话显示；开始对话后收起，建 worktree 期间例外。
     #[core::prelude::v1::test]

@@ -42,6 +42,13 @@ pub(crate) struct ChatDraft {
     pending_files: Vec<claudesktop_core::attach::TextAttachment>,
 }
 
+impl ChatDraft {
+    /// 草稿是空的：没字、没图片、没文本附件（回收空会话时据此保留有内容的会话）。
+    pub(crate) fn is_blank(&self) -> bool {
+        self.text.trim().is_empty() && self.pending.is_empty() && self.pending_files.is_empty()
+    }
+}
+
 impl ChatApp {
     /// 记下这块 Pane（同一会话最多一块：`Session::list` 只有一份）。
     pub(crate) fn register_chat_pane(&mut self, pane: WeakEntity<super::chat_pane::ChatPane>) {
@@ -199,6 +206,8 @@ impl ChatApp {
             self.chat_drafts.remove(&token);
         }
         if self.focused_chat != Some(token) {
+            // 这块关掉后它绑的空会话没人看了：顺手收掉
+            self.reclaim_blank_sessions(Some(token), cx);
             cx.notify();
             return;
         }
@@ -213,6 +222,8 @@ impl ChatApp {
             }
             self.restore_composer(next_token, window, cx);
         }
+        // 关掉的是挂着输入框的那块：它绑的空会话也一起收掉
+        self.reclaim_blank_sessions(Some(token), cx);
         cx.notify();
     }
 

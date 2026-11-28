@@ -575,6 +575,8 @@ impl ChatApp {
                     ticks += 1;
                     app.maintain_requests(cx);
                     if ticks.is_multiple_of(30) {
+                        // 兜底：错过「离开即收」触发点的空会话（比如被后台任务唤醒的）也收掉
+                        app.reclaim_blank_sessions(None, cx);
                         app.reclaim_idle_processes(cx);
                         if std::env::var_os("CLAUDESKTOP_HIBERNATE_BENCH").is_none() {
                             app.hibernate_idle_sessions(cx);
@@ -832,6 +834,11 @@ impl ChatApp {
         // 从磁盘恢复历史会话（演示回放模式下新会话不落盘，但历史照常显示）
         match SessionStore::open_default() {
             Ok(store) => {
+                // 上次退出没来得及收的 0 字节空会话：启动时清掉（只看文件长度，不读日志）
+                let pruned = store.prune_empty_orphans();
+                if pruned > 0 && std::env::var("CLAUDESKTOP_BENCH_STARTUP").is_ok() {
+                    eprintln!("[perf] pruned {pruned} empty sessions");
+                }
                 let listed_at = Instant::now();
                 let metas = store.list();
                 crate::perf_elapsed("store_list", listed_at);
@@ -1489,11 +1496,17 @@ impl ChatApp {
 
     /// 在某个空间里开一个新会话（用该空间的默认内核和目录），并切过去。
     fn open_in_space(&mut self, space: Space, cx: &mut Context<Self>) {
+        // 会话列表可能刚被删空（见 `delete_session`），这一路要能空着手走过来
+        let leaving = self.sessions.get(self.active).map(|s| s.token);
         let (kind, cwd) = self.space_defaults(space);
         let idx = self.open_session_of(kind, cwd, space.kind());
         self.active = idx;
         self.remember_space(space);
         self.refresh_composer(cx);
+        // 切空间留下的空会话顺手收掉（`switch_space` 里这一路没走 `activate_session`）
+        if leaving.is_some_and(|leaving| leaving != self.sessions[self.active].token) {
+            self.reclaim_blank_sessions(leaving, cx);
+        }
     }
 
     /// 命令面板的「新建聊天 / 新建代码会话」：先切到那个空间，再按那个空间的规矩新建
@@ -1507,6 +1520,7 @@ impl ChatApp {
 
     /// 新建一个会话并切过去（在当前空间里：聊天空间建聊天，代码空间按设置的默认内核）。
     pub(crate) fn add_session(&mut self, cx: &mut Context<Self>) {
+        let leaving = self.session().token;
         let space = self.space();
         if space == Space::Code {
             let dir = self.session().group_dir().to_path_buf();
@@ -1540,11 +1554,15 @@ impl ChatApp {
         self.remember_space(space);
         // 换会话了：上一条对话猜的灰字作废
         self.suggestion.clear();
+        if leaving != self.sessions[self.active].token {
+            self.reclaim_blank_sessions(Some(leaving), cx);
+        }
         cx.notify();
     }
 
     /// 在指定目录开（或复用）一个空 Code 会话；任务和项目即使同目录也不能混用。
     fn open_or_reuse_code_session(&mut self, dir: PathBuf, task: bool, cx: &mut Context<Self>) {
+        let leaving = self.session().token;
         let kind = self.settings.kernel_for_space(Space::Code);
         let blank = self.sessions.iter().position(|s| {
             !s.ephemeral
@@ -1572,6 +1590,9 @@ impl ChatApp {
         self.suggestion.clear();
         self.refresh_git_branch(idx, cx);
         self.refresh_composer(cx);
+        if leaving != self.sessions[self.active].token {
+            self.reclaim_blank_sessions(Some(leaving), cx);
+        }
         cx.notify();
     }
 
@@ -1803,6 +1824,101 @@ impl ChatApp {
         }
         let removed = self.sessions.remove(idx);
         self.cleanup_worktree_of(&removed, cx);
+    }
+
+    /// 真输入框（连同待发图片 / 文本附件）此刻是不是空的。
+    fn composer_input_blank(&self, cx: &App) -> bool {
+        self.input.read(cx).value().trim().is_empty()
+            && self.pending.is_empty()
+            && self.pending_files.is_empty()
+    }
+
+    /// 这个会话有没有还没发出去的草稿：在真输入框里（该输入框属于 `owners`），
+    /// 或切走时存进了 `chat_drafts`。
+    fn has_composer_draft(&self, token: u64, owners: &[u64], input_blank: bool) -> bool {
+        if owners.contains(&token) {
+            return !input_blank;
+        }
+        self.chat_drafts.get(&token).is_some_and(|draft| !draft.is_blank())
+    }
+
+    /// 收掉离开后不再需要的空会话（未落盘、没用户消息、没草稿、没开在分屏里）。
+    ///
+    /// `leaving` 是刚离开的那个会话：聚焦的那块 Pane 还挂着它的 token，下一帧才换绑，
+    /// 所以它不算「开在分屏里」（同一会话最多一块 Pane，其余并排的 Pane 照样挡住回收）。
+    /// 返回回收了几个。
+    pub(crate) fn reclaim_blank_sessions(
+        &mut self,
+        leaving: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        // 设置页盖着的时候不动：关掉设置页多半要回到原来的会话
+        if self.settings_open {
+            return 0;
+        }
+        let Some(active_token) = self.sessions.get(self.active).map(|s| s.token) else {
+            return 0;
+        };
+        let input_blank = self.composer_input_blank(cx);
+        // 真输入框里的草稿属于聚焦的那块 Pane；没有 Pane 聚焦时属于活跃会话。
+        // `activate_session` 里 `active` 已经换过去、Pane 还没换绑，把离开的那个也补上
+        let owners: Vec<u64> = match self.focused_chat {
+            Some(token) => vec![token],
+            None => {
+                let mut owners = vec![active_token];
+                if let Some(leaving) = leaving
+                    && leaving != active_token
+                {
+                    owners.push(leaving);
+                }
+                owners
+            }
+        };
+        let mut displayed: Vec<u64> = Vec::new();
+        for pane in self.chat_panes.iter().filter_map(|pane| pane.upgrade()) {
+            let token = pane.read(cx).token();
+            if leaving == Some(token) && self.focused_chat == Some(token) {
+                continue;
+            }
+            displayed.push(token);
+        }
+        // 先只记令牌：按下标边删边找会错位
+        let tokens: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.token != active_token
+                    && s.is_reclaimable_blank()
+                    && !displayed.contains(&s.token)
+                    && !self.has_composer_draft(s.token, &owners, input_blank)
+            })
+            .map(|s| s.token)
+            .collect();
+        if tokens.is_empty() {
+            return 0;
+        }
+        for token in &tokens {
+            self.chat_drafts.remove(token);
+            for slot in &mut self.last_active {
+                if *slot == Some(*token) {
+                    *slot = None;
+                }
+            }
+            if self.confirm_delete == Some(*token) {
+                self.confirm_delete = None;
+            }
+            if self.renaming == Some(*token) {
+                self.renaming = None;
+            }
+            if let Some(idx) = self.session_index(*token) {
+                self.drop_blank_session(idx, cx);
+            }
+        }
+        if let Some(idx) = self.index_of_token(active_token) {
+            self.active = idx;
+        }
+        self.sync_sidebar(cx);
+        tokens.len()
     }
 
     /// 在某种内核上开一个 Code 会话，返回下标（`rerun_on` / worktree 那几处用）。
@@ -2194,6 +2310,7 @@ impl ChatApp {
     /// 切到第 `i` 个会话（侧栏点击 / 快捷键共用）：重开会话的模型名从日志恢复了，
     /// 但窗口大小可能还没缓存过，顺带悄悄探测一次（见 [`Self::probe_context_window`]）。
     pub(crate) fn activate_session(&mut self, i: usize, cx: &mut Context<Self>) {
+        let leaving = self.sessions[self.active].token;
         self.active = i;
         let mut restored_blocks = false;
         if self.sessions[i].has_external_blocks() || self.sessions[i].blocks_error.is_some() {
@@ -2247,6 +2364,10 @@ impl ChatApp {
         }
         if restored_blocks {
             self.dispatch_queued(i, cx);
+        }
+        // 切走了：留在原地、一个字没发的空会话顺手收掉（有草稿 / 还开在别的分屏里的留着）
+        if leaving != self.sessions[self.active].token {
+            self.reclaim_blank_sessions(Some(leaving), cx);
         }
         cx.notify();
     }

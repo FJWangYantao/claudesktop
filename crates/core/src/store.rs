@@ -364,6 +364,23 @@ impl SessionStore {
         fs::remove_file(self.meta_path(id))
     }
 
+    /// 清掉启动时留下的 0 字节孤儿档：没有排队消息、没有 worktree，日志文件不存在或为空。
+    /// 只看 `fs::metadata` 的长度，不读日志内容（启动路径不加首帧开销）。
+    /// 有图片附件的会话一定有用户消息，日志不会是 0 字节。
+    pub fn prune_empty_orphans(&self) -> usize {
+        let mut removed = 0;
+        for meta in self.list() {
+            if !meta.queued.is_empty() || meta.worktree.is_some() {
+                continue;
+            }
+            let empty = fs::metadata(self.log_path(&meta.id)).map(|m| m.len() == 0).unwrap_or(true);
+            if empty && self.delete(&meta.id).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// 会话的图片附件目录：`<dir>/<id>.assets/`
     fn assets_dir(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.assets"))
@@ -594,6 +611,49 @@ mod tests {
 
     fn chunk(text: &str) -> Record {
         Record::Event { event: KernelEvent::AgentMessageChunk { text: text.into() } }
+    }
+
+    #[test]
+    fn prune_empty_orphans_keeps_sessions_with_content() {
+        let store = temp_store("prune");
+        // 0 字节孤儿：建了元信息和日志，一条没写
+        let (orphan, log) = store.create("空会话", ".".into(), "builtin:test").unwrap();
+        drop(log);
+        // 日志文件已经没了的孤儿：同样清掉
+        let (lost, log) = store.create("丢日志", ".".into(), "builtin:test").unwrap();
+        drop(log);
+        fs::remove_file(store.log_path(&lost.id)).unwrap();
+        // 有内容的：留着
+        let (kept, mut log) = store.create("有内容", ".".into(), "builtin:test").unwrap();
+        log.append(chunk("你好")).unwrap();
+        drop(log);
+        // 有排队消息的 0 字节日志：那是用户的待办，留着
+        let (queued, log) = store.create("排队", ".".into(), "builtin:test").unwrap();
+        drop(log);
+        let mut queued_meta = queued.clone();
+        queued_meta.queued =
+            vec![QueuedPromptMeta { text: "待发".into(), images: Vec::new(), files: Vec::new() }];
+        store.save_meta(&queued_meta).unwrap();
+        // 有 worktree 的：留着（目录里还有东西）
+        let (worktree, log) = store.create("worktree", ".".into(), "builtin:test").unwrap();
+        drop(log);
+        let mut worktree_meta = worktree.clone();
+        worktree_meta.worktree = Some(WorktreeMeta {
+            repo: ".".into(),
+            branch: "claudesktop/1".into(),
+            base: "main".into(),
+        });
+        store.save_meta(&worktree_meta).unwrap();
+
+        assert_eq!(store.prune_empty_orphans(), 2);
+        let ids: Vec<String> = store.list().into_iter().map(|meta| meta.id).collect();
+        assert!(!ids.contains(&orphan.id), "0 字节孤儿该清掉");
+        assert!(!ids.contains(&lost.id), "日志丢了的孤儿该清掉");
+        assert!(ids.contains(&kept.id));
+        assert!(ids.contains(&queued.id));
+        assert!(ids.contains(&worktree.id));
+        // 幂等：再跑一遍没有可清的了
+        assert_eq!(store.prune_empty_orphans(), 0);
     }
 
     #[test]
