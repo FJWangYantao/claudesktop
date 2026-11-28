@@ -216,6 +216,7 @@ mod tests {
                 agent: "explore".into(),
                 prompt: "原始子任务".into(),
                 items: vec![ChatItem::Agent("子任务结果".into())],
+                ..Default::default()
             },
         );
         s.open_groups.insert(1);

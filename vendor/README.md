@@ -61,6 +61,9 @@ gpui-kit 0.7.3 依赖的 gpui 快照（lib 名 `gpui`）。拷自 crates.io 发�
   **只接了 Windows**：`gpui-pre-platform`（Linux）不在 vendor 里，那边的
   `PrimitiveBatch` 少一个分支会编译不过——本项目只出 Windows 包，真有需要就照
   `vendor/gpui-pre-windows` 的写法补一份。
+- **渲染器驱动的加载动效**（`LoadingEffect`、`Window::paint_loading_indicator` /
+  `with_loading_shimmer`）。Scene 插入和缓存重放时记录实际可见的动效；Windows 在场景不脏时直接呈现，
+  无需下一帧回调或视图失效。滚动平移和裁切随图元重放。
 - **中文避头尾**（`src/text_system/line_wrapper.rs` 的 `is_cjk_break_forbidden`）：
   收尾标点（`，。、；：？！）」》` …）前不断行，开头标点（`（「《“` …）后不断行，`——` 中间不断开。
   上游在任意两个汉字之间都能断，逗号、右括号会落到行首。
@@ -109,6 +112,10 @@ markdown crate 换版本时：把新版发布包拷进来，重打上面的补�
 删掉本目录和根 `Cargo.toml` 的 patch 行。
 
 ## gpui-pre-windows 0.3.9
+
+- **加载着色器**（`loading_effect_vertex` / `loading_effect_fragment`）：使用保留的几何或字形图集，每次呈现只推进统一时钟；
+  同一 Scene 版本复用实例缓冲，设备恢复后重新上传。双块、呼吸点和扫光的周期分别为 3.2、1.4、2 秒，
+  时间对 112 秒取余后转 f32，防止长时间运行丢失亚帧精度。
 
 - **自定义效果的三条管线**（`src/prism_common.hlsl` / `prism_rim.hlsl` / `horizon_glow.hlsl` /
   `ascii_ripple.hlsl`，新文件；管线与纹理在 `src/directx_renderer.rs` 的 `PrismGpuResources`）：

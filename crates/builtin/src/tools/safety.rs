@@ -314,6 +314,35 @@ impl Action {
         }
     }
 
+    /// 这次读会不会读到本程序自己的凭据 / 配置（[`is_app_secret_path`]）。
+    /// `Read` 看目标文件；`Grep` / `Glob` 看搜索根：根就是数据目录本身（会把
+    /// `settings.json` 一起搜出来）或在 `mcp-auth/` 下才算——`sessions/`、`gateway/`
+    /// 这些排查日志照旧能读。
+    pub fn app_secret_target(&self) -> Option<&Path> {
+        let data_dir = claudesktop_core::default_data_dir().ok();
+        let data_dir = data_dir.as_deref();
+        // 路径相等也忽略大小写；搜数据目录的更上级目录同样拦（结果会带出凭据文件名）
+        let is_data_dir = |path: &Path| {
+            data_dir.is_some_and(|d| {
+                let (p, d) = (normalize(path), normalize(d));
+                starts_with_ignore_case(&p, &d) && starts_with_ignore_case(&d, &p)
+            })
+        };
+        let hit = |path: &Path| is_app_secret_path(path, data_dir) || is_data_dir(path);
+        let covers_data_dir = |root: &Path| {
+            data_dir.is_some_and(|d| starts_with_ignore_case(&normalize(d), &normalize(root)))
+        };
+        match self {
+            Self::Read { path, .. } if hit(path) => Some(path),
+            Self::Grep { root, .. } | Self::Glob { root, .. }
+                if hit(root) || covers_data_dir(root) =>
+            {
+                Some(root)
+            }
+            _ => None,
+        }
+    }
+
     /// 「总是允许」对应的规则；None = 不提供该选项。
     /// - 编辑：`edit`（仅工作目录内）
     /// - shell：`shell:<程序> [子命令]`，含管道 / 重定向 / 串联等的复合命令不提供
@@ -334,16 +363,15 @@ impl Action {
 
     /// 写 / 改文件将产生的改动（执行前算，供权限卡片和工具卡片展示）；
     /// 其他工具、预计会失败或文件不适合预览时返回 None。
-    pub fn preview(&self, cwd: &Path) -> Option<DiffView> {
+    pub fn preview_from(&self, cwd: &Path, old_text: Option<&str>) -> Option<DiffView> {
         match self {
             Self::Write { path, content } => {
-                let old = read_for_preview(path).ok()?;
-                Some(DiffView::compute(display(cwd, path), old.as_deref(), content))
+                Some(DiffView::compute(display(cwd, path), old_text, content))
             }
             Self::Edit { path, old, new, all } => {
-                let text = read_for_preview(path).ok()??;
-                let r = replace_in(&text, path, old, new, *all).ok()?;
-                Some(DiffView::compute(display(cwd, path), Some(&text), &r.text))
+                let text = old_text?;
+                let r = replace_in(text, path, old, new, *all).ok()?;
+                Some(DiffView::compute(display(cwd, path), Some(text), &r.text))
             }
             _ => None,
         }
@@ -395,7 +423,9 @@ impl Action {
             Self::Shell { command, timeout, cwd } => {
                 run_shell(command, cwd, *timeout, should_stop, progress)
             }
-            Self::ShellBackground { command, cwd, .. } => start_background(command, cwd, None),
+            Self::ShellBackground { command, cwd, .. } => {
+                start_background(command, cwd, None, should_stop)
+            }
             Self::ShellFollowup { id, instruction } => {
                 match crate::bgtasks::update_followup(id, instruction) {
                     Ok(text) => ToolOutput::ok(text, text),
@@ -450,8 +480,25 @@ impl Action {
 ///
 /// 模型的分类器再准也会被参数骗过去，这类「一句命令就能毁掉这台机器」的东西不交给它判。
 pub fn hard_block(action: &Action, cwd: &Path) -> Option<String> {
+    // 读本程序自己的凭据 / 配置（`settings.json`、`brave_key`、`mcp-auth/**` …）：
+    // 自动模式下不交给分类器，一律拦（否则 API Key 会被抄进对话）
+    if let Some(path) = action.app_secret_target() {
+        return Some(format!(
+            "Automatic mode never reads this program's own credentials and config (`{}`): they \
+             hold API keys and permission rules. Ask the user to look at it themselves, or have \
+             them paste only the non-secret part.",
+            path.display()
+        ));
+    }
     match action {
         Action::Shell { command, .. } | Action::ShellBackground { command, .. } => {
+            if let Some(target) = secret_read_target(command, cwd) {
+                return Some(format!(
+                    "Automatic mode never reads this program's own credentials and config \
+                     (`{target}`): they hold API keys and permission rules. Ask the user to look \
+                     at it themselves."
+                ));
+            }
             let target = critical_removal_target(command, cwd)?;
             Some(format!(
                 "Automatic mode blocks recursive removal of a critical path (`{target}`): \
@@ -473,6 +520,80 @@ pub fn hard_block(action: &Action, cwd: &Path) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 命令里在读本程序自己的凭据文件时返回那个目标。
+///
+/// 不去猜命令形状（`cat`、`Get-Content`、`[IO.File]::ReadAllText`、`node -e`、
+/// `cd …; cat …` 都能读）：先在整条命令里找「按路径段出现的数据目录名 + 凭据文件名」，
+/// 再对每个去壳后的 token 展开 `%VAR%` / `$env:VAR` 并逐段比对
+/// （[`is_app_secret_path`]）；`sessions/`、`gateway/` 这类排查日志不拦。
+pub(super) fn secret_read_target(command: &str, cwd: &Path) -> Option<String> {
+    let data_dir = claudesktop_core::default_data_dir().ok()?;
+    let dir_name = data_dir.file_name().map(|n| n.to_string_lossy().to_lowercase())?;
+    let lower = command.to_ascii_lowercase();
+    let names_secret = APP_SECRET_FILES
+        .iter()
+        .chain(APP_SECRET_DIRS.iter())
+        .any(|name| lower.contains(&name.to_ascii_lowercase()));
+    if !dir_name.is_empty() && contains_path_segment(&lower, &dir_name) && names_secret {
+        return Some(command.trim().to_string());
+    }
+    command
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '|' | '&')
+        })
+        .filter(|word| !word.is_empty() && !word.starts_with('-'))
+        .find_map(|word| {
+            let path =
+                expand_env(word).unwrap_or_else(|| resolve(cwd, word.trim_matches(['"', '\''])));
+            is_app_secret_path(&path, Some(&data_dir)).then(|| path.display().to_string())
+        })
+}
+
+/// `name` 在命令里是不是当路径段用的：前面是路径分隔符 / 盘符冒号 / 引号或行首，
+/// 后面是分隔符 / 空白 / 引号 / 行尾。避免把 `-p claudesktop`、`fix(claudesktop):`
+/// 这类项目名当成数据目录。
+fn contains_path_segment(lower: &str, name: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(name) {
+        let start = from + at;
+        let end = start + name.len();
+        let before_ok =
+            start == 0 || matches!(bytes[start - 1], b'/' | b'\\' | b':' | b'"' | b'\'');
+        let after_ok = end == bytes.len()
+            || bytes[end].is_ascii_whitespace()
+            || matches!(bytes[end], b'/' | b'\\' | b';' | b'&' | b'|' | b'"' | b'\'' | b',' | b')');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// 把 `%APPDATA%`、`$env:APPDATA`、`${env:APPDATA}`、`$HOME` 这类前缀展开成真实路径；
+/// 认不出环境变量就返回 None（当普通相对路径处理）。
+fn expand_env(token: &str) -> Option<std::path::PathBuf> {
+    let join = |var: &str, rest: &str| {
+        std::env::var_os(var)
+            .map(|v| std::path::PathBuf::from(v).join(rest.trim_start_matches(['/', '\\'])))
+    };
+    if let Some(inner) = token.strip_prefix('%') {
+        let (var, rest) = inner.split_once('%')?;
+        return join(var, rest);
+    }
+    if let Some(inner) = token.strip_prefix("${env:").or_else(|| token.strip_prefix("${")) {
+        let (var, rest) = inner.split_once('}')?;
+        return join(var, rest);
+    }
+    if let Some(inner) = token.strip_prefix("$env:").or_else(|| token.strip_prefix('$')) {
+        let end = inner.find(['/', '\\']).unwrap_or(inner.len());
+        return join(&inner[..end], &inner[end..]);
+    }
+    None
 }
 
 /// 明显只读的命令白名单：「自动」模式里命中就直接放行、不调分类器（见 `lib.rs` 的
@@ -579,8 +700,36 @@ pub(super) const PROTECTED_FILES: [&str; 24] = [
 pub(super) const PROTECTED_DIRS: [&str; 5] =
     [".git", ".cargo", ".config/git", ".ssh", ".claudesktop"];
 
+/// 本程序自己的凭据 / 配置文件（数据目录下）：读它们等于把 API Key 抄进对话。
+/// 只拦这些，不拦同目录的 `sessions/`、`gateway/` 日志（排查要用），也不拦项目的 `.env`。
+const APP_SECRET_FILES: [&str; 5] =
+    ["settings.json", "brave_key", "deepseek_key", "mcp.json", "auth.json"];
+/// 数据目录下整棵都要拦的子目录（MCP 授权令牌）
+const APP_SECRET_DIRS: [&str; 1] = ["mcp-auth"];
+
+/// 这个路径是不是本程序的凭据文件：在数据目录下，且是 [`APP_SECRET_FILES`] 之一
+/// 或位于 [`APP_SECRET_DIRS`] 之下。
+pub(crate) fn is_app_secret_path(path: &Path, data_dir: Option<&Path>) -> bool {
+    let Some(dir) = data_dir else { return false };
+    // 逐段比较且忽略大小写：Windows 路径不区分大小写，`strip_prefix` 区分，
+    // 换个大小写就绕过去了
+    let lower = |p: &Path| -> Vec<String> {
+        p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
+    };
+    let (path, dir) = (lower(&normalize(path)), lower(&normalize(dir)));
+    if dir.is_empty() || !path.starts_with(&dir) {
+        return false;
+    }
+    let rel = &path[dir.len()..];
+    let Some(first) = rel.first() else { return false };
+    if APP_SECRET_DIRS.iter().any(|d| d.eq_ignore_ascii_case(first)) {
+        return true;
+    }
+    rel.len() == 1 && APP_SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(first))
+}
+
 /// 这个路径是不是受保护的（写它要人工处理）。`data_dir` 是本程序的数据目录（整个受保护）。
-pub(super) fn protected_path(path: &Path, data_dir: Option<&Path>) -> bool {
+pub(crate) fn protected_path(path: &Path, data_dir: Option<&Path>) -> bool {
     let path = normalize(path);
     if let Some(dir) = data_dir
         && starts_with_ignore_case(&path, &normalize(dir))
@@ -620,7 +769,7 @@ pub(super) fn protected_path(path: &Path, data_dir: Option<&Path>) -> bool {
 }
 
 /// `path` 是否在 `dir` 下（逐段比较、不分大小写：Windows 上 `C:\Users\Me` 和 `c:\users\me` 是同一处）。
-pub(super) fn starts_with_ignore_case(path: &Path, dir: &Path) -> bool {
+pub(crate) fn starts_with_ignore_case(path: &Path, dir: &Path) -> bool {
     let lower = |p: &Path| -> Vec<String> {
         p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
     };

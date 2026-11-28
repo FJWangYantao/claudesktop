@@ -162,6 +162,7 @@ impl Session {
                 _ => {}
             }
         }
+        s.interrupt_running_tools();
         s.merge_permissions();
         // 关应用时这一轮还在跑：补一张卡片说清楚，并给「继续」（不然只剩几行「已中断」，不知道下一步）
         if unfinished {
@@ -235,12 +236,20 @@ impl Session {
 
     /// 本轮结束 / 停止 / 内核出错时，仍在等待的请求一律按「取消」收尾。
     pub fn cancel_pending_permissions(&mut self, kernel: Option<&Arc<dyn Kernel>>) {
+        self.cancel_permissions(kernel, true);
+    }
+
+    fn cancel_permissions(&mut self, kernel: Option<&Arc<dyn Kernel>>, include_children: bool) {
         let Some(kernel) = kernel else {
             return;
         };
         for item in self.transcript.iter_mut() {
-            if let ChatItem::Permission { id, resolved, .. } = item
+            if let ChatItem::Permission { id, resolved, tool, .. } = item
                 && resolved.is_none()
+                && (include_children
+                    || !tool
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("acp-subagent-") && id.contains('/')))
             {
                 let _ = kernel.resolve_permission(*id, None);
                 *resolved = Some("已取消".into());
@@ -253,7 +262,7 @@ impl Session {
     /// （内核那边的阻塞已经解开了，再点也送不进去）。
     pub fn cancel_pending_questions(&mut self) {
         for item in self.transcript.iter_mut() {
-            if let ChatItem::Question { answer: a @ None, .. } = item {
+            if let ChatItem::Question { answer: a @ None, subagent: None, .. } = item {
                 *a = Some(claudesktop_core::QuestionAnswer::Cancelled);
             }
         }
@@ -268,6 +277,22 @@ impl Session {
         if idx < self.transcript.len() {
             self.transcript.truncate(idx);
             self.body_cache.truncate(idx);
+            let remaining_tasks: std::collections::HashSet<_> = self
+                .transcript
+                .iter()
+                .filter_map(|item| match item {
+                    ChatItem::Tool(card) if card.task => card.id.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            self.subagents.retain(|task, _| remaining_tasks.contains(task.as_str()));
+            if self
+                .viewing_task
+                .as_ref()
+                .is_some_and(|task| !remaining_tasks.contains(task.as_str()))
+            {
+                self.viewing_task = None;
+            }
             self.diff_revision += 1;
             self.diff_epoch += 1;
         }
@@ -280,6 +305,7 @@ impl Session {
         self.plan_folded = false;
         // 上下文变短了，用量等下一轮第一步请求完内核再报
         self.context_tokens = 0;
+        self.context_breakdown = None;
         self.cache_hit = None;
     }
 
@@ -295,6 +321,30 @@ impl Session {
                     card.result = "已中断".into();
                 }
             }
+        }
+        for run in self.subagents.values_mut() {
+            run.finish_thinking();
+        }
+    }
+
+    /// ACP 子会话可在主轮结束后运行，由 agent 自己发它们的状态。
+    pub fn interrupt_foreground(&mut self, kernel: Option<&Arc<dyn Kernel>>) {
+        if matches!(self.kernel, KernelChoice::Acp(_)) {
+            self.cancel_permissions(kernel, false);
+            for item in self.transcript.iter_mut() {
+                if let ChatItem::Tool(card) = item
+                    && !card.task
+                    && card.phase == ToolPhase::Running
+                {
+                    card.phase = ToolPhase::Failed;
+                    if card.result.is_empty() {
+                        card.result = "已中断".into();
+                    }
+                }
+            }
+        } else {
+            self.cancel_pending_permissions(kernel);
+            self.interrupt_running_tools();
         }
     }
 
@@ -408,6 +458,7 @@ impl Session {
                 | KernelEvent::Status(_)
                 | KernelEvent::Notice(_)
                 | KernelEvent::UsageUpdated { .. }
+                | KernelEvent::ContextBreakdownUpdated { .. }
         ) {
             self.retry = None;
         }
@@ -428,6 +479,11 @@ impl Session {
                 }
                 self.acp_id = Some(session_id);
                 self.ready = true;
+                // 新开的会话（不是续接）从零开始：上一份五类拆分和上下文大小跟着作废
+                if !resumed {
+                    self.context_breakdown = None;
+                    self.context_tokens = 0;
+                }
                 // 续接成功是理所当然的，不往对话里写；接不上才要说（agent 看不到之前的内容了）
                 if std::mem::take(&mut self.resuming) && !resumed {
                     self.note("agent 不支持续接：已新开会话，agent 看不到之前的上下文");
@@ -503,16 +559,107 @@ impl Session {
                 self.buffer_chunk(text, true);
             }
             KernelEvent::SubagentStarted { task, agent, prompt } => {
-                *self.subagent(&task) =
-                    SubagentRun { agent: agent.into(), prompt: prompt.into(), items: Vec::new() };
+                let run = self.subagent(&task);
+                run.agent = agent.into();
+                run.prompt = prompt.into();
+                run.bump_content();
+                if self.next_subagent_view.as_deref() == Some(&task) {
+                    self.viewing_task = self.next_subagent_view.take();
+                }
             }
             KernelEvent::SubagentChunk { task, text, thought } => {
                 self.turn_streamed.push(&text);
-                self.subagent(&task).push_text(&text, thought);
+                let run = self.subagent(&task);
+                run.streamed.push(&text);
+                run.push_text(&text, thought);
+            }
+            KernelEvent::SubagentInstruction { task, text } => {
+                let run = self.subagent(&task);
+                run.finish_thinking();
+                run.items.push(ChatItem::User { text: text.into(), images: Vec::new(), files: Default::default() });
+                run.bump_content();
+            }
+            KernelEvent::SubagentActivityChanged { task, activity } => {
+                use claudesktop_core::SubagentActivity;
+                let run = self.subagent(&task);
+                run.activity = Some(activity);
+                run.outcome = None;
+                run.report_index = None;
+                if let Some(card) = self.tool_card(&task) {
+                    card.phase = match activity {
+                        SubagentActivity::Running | SubagentActivity::RequiresAction => ToolPhase::Running,
+                        SubagentActivity::Idle | SubagentActivity::Unknown => ToolPhase::Done,
+                    };
+                    card.result = SharedString::default();
+                }
+            }
+            KernelEvent::SubagentMessage { task, message, from_parent, text, append } => {
+                self.subagent(&task).update_message(message, from_parent, text, append);
+            }
+            KernelEvent::SubagentFinished {
+                task,
+                outcome,
+                report,
+                reason,
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+            } => {
+                if let Some(card) = self.tool_card(&task) {
+                    card.phase = tool_phase(outcome.tool_status());
+                    card.result = match (outcome, reason.as_str()) {
+                        (claudesktop_core::SubagentOutcome::Cancelled, _) => "已停止".into(),
+                        (claudesktop_core::SubagentOutcome::Failed, "max_tokens") => "报告被输出上限截断".into(),
+                        (claudesktop_core::SubagentOutcome::Failed, "max_turn_requests") => "子任务达到请求上限".into(),
+                        (claudesktop_core::SubagentOutcome::Failed, "no_final_report") => "子任务没有给出结果".into(),
+                        (claudesktop_core::SubagentOutcome::Failed, _) => "子任务未完成".into(),
+                        _ => report.as_deref().map(summarize_output).unwrap_or_default().into(),
+                    };
+                }
+                if let Some(run) = self.subagents.get_mut(&task) {
+                    run.streamed.clear();
+                    if input_tokens > 0 || output_tokens > 0 || reasoning_tokens > 0 {
+                        run.usage = TurnUsage {
+                            input: input_tokens,
+                            output: output_tokens,
+                            reasoning: reasoning_tokens,
+                            reported: true,
+                        };
+                    }
+                    run.finish(outcome, report);
+                }
+                for item in self.transcript.iter_mut() {
+                    match item {
+                        ChatItem::Permission { id, resolved, tool: Some(tool), .. }
+                            if resolved.is_none() && tool.split_once('/').is_some_and(|(owner, _)| owner == task) =>
+                        {
+                            if let Some(kernel) = kernel {
+                                let _ = kernel.resolve_permission(*id, None);
+                            }
+                            *resolved = Some("已取消".into());
+                        }
+                        ChatItem::Question { id, subagent: Some(owner), answer: answer @ None, .. }
+                            if owner == &task =>
+                        {
+                            let cancelled = claudesktop_core::QuestionAnswer::Cancelled;
+                            if let Some(kernel) = kernel {
+                                let _ = kernel.resolve_question(*id, cancelled.clone());
+                            }
+                            *answer = Some(cancelled);
+                        }
+                        _ => {}
+                    }
+                }
+                self.merge_permissions();
             }
             KernelEvent::ToolCallStarted { id, title, status, kind, parent } => {
                 self.finish_thinking();
                 let (name, arg) = tool_label(&kind, &title);
+                if kind == "subagent" && let Some(card) = self.tool_card(&id) {
+                    card.name = name;
+                    card.arg = arg;
+                    return None;
+                }
                 let card = ToolCard {
                     id: Some(id),
                     kind,
@@ -561,6 +708,7 @@ impl Session {
                     if let Some(output) = output {
                         card.output = output.into();
                     }
+                    self.bump_subagent_content(&id);
                 }
                 if changed_diffs {
                     self.diff_revision += 1;
@@ -576,6 +724,7 @@ impl Session {
                     && card.phase == ToolPhase::Running
                 {
                     card.output = output.into();
+                    self.bump_subagent_content(&id);
                 }
             }
             KernelEvent::ToolCallDiff { id, diff } => {
@@ -584,11 +733,13 @@ impl Session {
                     if card.phase == ToolPhase::Done {
                         self.diff_revision += 1;
                     }
+                    self.bump_subagent_content(&id);
                 }
             }
             KernelEvent::ToolCallContent { id, output } => {
                 if let Some(card) = self.tool_card(&id) {
                     card.content = output.into();
+                    self.bump_subagent_content(&id);
                 }
             }
             // 工具带回来的图片（`read_file` 读到的图、MCP 的多模态结果）：工具行里画缩略图。
@@ -599,6 +750,7 @@ impl Session {
                         .iter()
                         .filter_map(thumb_from_prompt_image)
                         .collect();
+                    self.bump_subagent_content(&id);
                 }
             }
             KernelEvent::PlanReplaced { entries } => {
@@ -622,14 +774,7 @@ impl Session {
             }
             KernelEvent::PermissionAuto { title, chosen, tool } => {
                 // 知道是哪个工具调用的：标在那一行上，不另起一行
-                let card = tool.and_then(|tool| {
-                    self.transcript.iter_mut().rev().find_map(|i| match i {
-                        ChatItem::Tool(card) if card.id.as_deref() == Some(tool.as_str()) => {
-                            Some(card)
-                        }
-                        _ => None,
-                    })
-                });
+                let card = tool.and_then(|tool| self.tool_card(&tool));
                 match card {
                     Some(card) => {
                         card.grant = Some(Grant { kind: GrantKind::Auto, label: chosen.into() })
@@ -654,11 +799,14 @@ impl Session {
                     keep: None,
                 });
             }
-            // 事件里的 `tool`（触发它的调用 ID）界面不用：提问不占工具行
-            KernelEvent::UserQuestion { id, questions, .. } => {
+            KernelEvent::UserQuestion { id, questions, tool } => {
                 self.finish_thinking();
+                let subagent = tool.as_deref().and_then(|tool| tool.split_once('/'))
+                    .filter(|(task, _)| self.subagents.contains_key(*task))
+                    .map(|(task, _)| task.to_owned());
                 self.transcript.push(ChatItem::Question {
                     id,
+                    subagent,
                     picks: vec![None; questions.len()],
                     multi_picks: vec![Vec::new(); questions.len()],
                     text_answers: vec![None; questions.len()],
@@ -686,9 +834,9 @@ impl Session {
                 self.finish_thinking();
                 self.busy = false;
                 self.stopping = false;
-                self.cancel_pending_permissions(kernel);
+                self.interrupt_foreground(kernel);
                 self.cancel_pending_questions();
-                self.interrupt_running_tools();
+                self.next_subagent_view = None;
                 self.fail(message);
             }
             KernelEvent::TurnEnded { stop_reason } => {
@@ -699,9 +847,9 @@ impl Session {
                 self.busy = false;
                 // 用户停下的：「已请求停止」已经说过了，不再补一行「本轮结束：cancelled」
                 let stopped = std::mem::take(&mut self.stopping) && stop_reason == "cancelled";
-                self.cancel_pending_permissions(kernel);
+                self.interrupt_foreground(kernel);
                 self.cancel_pending_questions();
-                self.interrupt_running_tools();
+                self.next_subagent_view = None;
                 // `waiting_for_task`：后台任务还在跑，输入区停靠条和任务回执已经说明了，
                 // 不再往对话里塞一行静态备注（旧日志里那条备注仍然按记录重放）
                 if !matches!(stop_reason.as_str(), "end_turn" | "waiting_for_task") && !stopped {
@@ -775,6 +923,16 @@ impl Session {
                 self.context_tokens = used;
                 self.context_size = (size > 0).then_some(size);
                 self.context_cost = cost;
+                // 外部内核只报总量，没有五类拆分：悬停卡退回单色
+                self.context_breakdown = None;
+            }
+            KernelEvent::ContextBreakdownUpdated { breakdown } => {
+                // 新建会话的基线只发拆分、不发用量：界面自己把合计记成上下文大小，
+                // 推着圆环在第一轮之前也有数；之后每步的真实用量照常覆盖
+                if self.context_tokens == 0 {
+                    self.context_tokens = breakdown.total();
+                }
+                self.context_breakdown = Some(breakdown);
             }
             KernelEvent::CompactionUpdated { compaction } => {
                 self.apply_acp_compaction(compaction);
@@ -792,6 +950,7 @@ impl Session {
                 reasoning_tokens,
                 context_tokens,
                 cache_read_tokens,
+                task,
             } => {
                 // 端点不报缓存时是 0，和「一点没命中」分不开，所以 0 也当不知道。
                 // 只看主会话自己的请求（带上下文大小的那种）：压缩、子会话的请求是另一份上下文，
@@ -809,6 +968,14 @@ impl Session {
                 if context_tokens > 0 {
                     self.context_tokens = context_tokens;
                 }
+                if let Some(task) = task {
+                    let run = self.subagent(&task);
+                    run.streamed.clear();
+                    run.usage.reported = true;
+                    run.usage.input = run.usage.input.saturating_add(input_tokens);
+                    run.usage.output = run.usage.output.saturating_add(output_tokens);
+                    run.usage.reasoning = run.usage.reasoning.saturating_add(reasoning_tokens);
+                }
             }
         }
         // 真的多了行（新步骤涌入）或这一轮结束，上一次手动点开的组才不再播弹簧；
@@ -825,6 +992,14 @@ impl Session {
             card.task = true;
         }
         self.subagents.entry(task.to_string()).or_default()
+    }
+
+    fn bump_subagent_content(&mut self, id: &str) {
+        if let Some((task, _)) = id.split_once('/')
+            && let Some(run) = self.subagents.get_mut(task)
+        {
+            run.bump_content();
+        }
     }
 
     /// 按 tool_call_id 找最近的工具行下标；子 agent 的调用（带 `task/` 前缀）不在这里。

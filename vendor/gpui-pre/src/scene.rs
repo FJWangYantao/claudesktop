@@ -53,6 +53,9 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     // claudesktop patch: 自定义着色器原语（首页背景 / 输入框棱镜描边）。
     pub prism_effects: Vec<PrismEffect>,
+    // claudesktop patch: recomputed from visible primitives, including cached replays.
+    loading_motion: bool,
+    revision: u64,
     // claudesktop patch: record a view before applying the viewport clip.
     recording: Option<SceneRecording>,
 }
@@ -82,10 +85,22 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.prism_effects.clear();
+        self.loading_motion = false;
+        self.revision = 0;
     }
 
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    /// Whether the visible scene contains time-driven loading effects.
+    pub fn has_loading_motion(&self) -> bool {
+        self.loading_motion
+    }
+
+    /// Identity of the finished frame for reusing uploaded instance buffers.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
@@ -175,6 +190,7 @@ impl Scene {
                 self.surfaces.push(surface.clone());
             }
             Primitive::PrismEffect(effect) => {
+                self.loading_motion |= matches!(effect, PrismEffect::Loading(_));
                 effect.set_order(order);
                 self.prism_effects.push(effect.clone());
             }
@@ -239,6 +255,9 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.shadows.sort_by_key(|shadow| shadow.order);
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
@@ -1138,6 +1157,44 @@ pub enum PrismEffect {
     Rim(PrismRim),
     Horizon(HorizonGlow),
     Ascii(AsciiRipple),
+    Loading(LoadingEffect),
+}
+
+/// claudesktop patch: layout records one instance per loading icon or glyph.
+/// The renderer supplies time separately so a finished scene can be presented again.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct LoadingEffect {
+    pub order: DrawOrder,
+    pub kind: LoadingEffectKind,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub base: crate::Rgba,
+    pub highlight: crate::Rgba,
+    pub tile: AtlasTile,
+    pub sweep_left: f32,
+    pub sweep_width: f32,
+    pub sweep_spread: f32,
+    pub pad: [f32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<LoadingEffect>() == 128);
+
+/// Layout shared by the application and the Windows loading shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+#[expect(missing_docs)]
+pub enum LoadingEffectKind {
+    Spinner,
+    Pulse,
+    Shimmer,
+}
+
+impl From<LoadingEffect> for Primitive {
+    fn from(effect: LoadingEffect) -> Self {
+        Primitive::PrismEffect(PrismEffect::Loading(effect))
+    }
 }
 
 /// [`crate::Window::paint_prism_rim`] 的参数，用户空间单位（`Window` 负责对齐设备像素）。
@@ -1216,6 +1273,7 @@ impl PrismEffect {
             Self::Rim(rim) => rim.order,
             Self::Horizon(horizon) => horizon.order,
             Self::Ascii(ripple) => ripple.order,
+            Self::Loading(effect) => effect.order,
         }
     }
 
@@ -1224,6 +1282,7 @@ impl PrismEffect {
             Self::Rim(rim) => rim.order = order,
             Self::Horizon(horizon) => horizon.order = order,
             Self::Ascii(ripple) => ripple.order = order,
+            Self::Loading(effect) => effect.order = order,
         }
     }
 
@@ -1232,6 +1291,7 @@ impl PrismEffect {
             Self::Rim(rim) => &rim.bounds,
             Self::Horizon(horizon) => &horizon.bounds,
             Self::Ascii(ripple) => &ripple.bounds,
+            Self::Loading(effect) => &effect.bounds,
         }
     }
 
@@ -1240,6 +1300,7 @@ impl PrismEffect {
             Self::Rim(rim) => &rim.content_mask,
             Self::Horizon(horizon) => &horizon.content_mask,
             Self::Ascii(ripple) => &ripple.content_mask,
+            Self::Loading(effect) => &effect.content_mask,
         }
     }
 
@@ -1249,6 +1310,7 @@ impl PrismEffect {
             Self::Rim(rim) => (&mut rim.bounds, &mut rim.content_mask),
             Self::Horizon(horizon) => (&mut horizon.bounds, &mut horizon.content_mask),
             Self::Ascii(ripple) => (&mut ripple.bounds, &mut ripple.content_mask),
+            Self::Loading(effect) => (&mut effect.bounds, &mut effect.content_mask),
         };
         bounds.origin.y += dy;
         mask.bounds.origin.y += dy;

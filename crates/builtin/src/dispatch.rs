@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// 写入和两侧快照共用锁。不同子会话和内核档案可能指向同一工作目录。
+pub(super) static FILE_WRITES: Mutex<()> = Mutex::new(());
+
+struct PreparedTool {
+    id: String,
+    action: Result<Action, String>,
+    title: String,
+    baseline: Option<Option<String>>,
+}
+
 impl Inner {
     /// 执行一次工具调用（含权限判定），并把进度报给 UI。
     pub(super) fn run_tool(
@@ -9,7 +19,7 @@ impl Inner {
         session: &str,
         cwd: &Path,
         call: &ToolCall,
-        stopped: &dyn Fn() -> bool,
+        flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
         // 聊天会话：不在名单里的工具一律回错误结果（模型照着续接前的文字瞎编、
         // 或者别家模型幻觉都会走到这里），不进 authorize
@@ -17,14 +27,10 @@ impl Inner {
             // 记下这一步用到了它：下一轮的工具预算排序把它排最前
             self.touch_tool(session, &call.function.name);
         }
-        if let Some(web) = self.chat_web_of(session)
-            && !tools::chat_allows(web, &call.function.name)
-        {
-            return ToolOutput::fail(
-                "This tool is not available in a chat conversation.",
-                "聊天里没有这个工具",
-            );
+        if let Some(output) = self.chat_tool_denial(session, &call.function.name) {
+            return output;
         }
+        let stopped = || flag.load(Ordering::SeqCst);
         // 待办清单不碰文件、不用授权，也不占一行工具：直接换掉界面上的计划（子会话没有这个工具）
         if call.function.name == tools::TODO_WRITE && self.tool_allowed(session, tools::TODO_WRITE)
         {
@@ -43,7 +49,7 @@ impl Inner {
         // 向用户提问：不碰文件、不用授权，也不占一行工具（卡片自己就是那一行）。
         // 子会话没有这个工具（没人看得到它的问题），`tool_allowed` 会拦住
         if call.function.name == tools::ASK_USER && self.tool_allowed(session, tools::ASK_USER) {
-            return self.ask_user(session, &call.function.arguments, stopped);
+            return self.ask_user(session, &call.function.arguments, &stopped);
         }
         // 找工具：不碰文件、不用授权，也不占一行工具行（它只换下一轮声明给模型的清单）。
         // 子会话不参与工具分层（工具按角色白名单给），直接回一句
@@ -89,8 +95,18 @@ impl Inner {
             }
             return self.forget_memory(session, cwd, &call.function.arguments);
         }
-        let (action, title) = self.start_tool(session, cwd, call);
-        self.finish_tool(session, cwd, call, action, &title, stopped)
+        let prepared = self.start_tool(session, cwd, call, None);
+        self.finish_tool(session, cwd, call, prepared, flag)
+    }
+
+    fn chat_tool_denial(&self, session: &str, name: &str) -> Option<ToolOutput> {
+        let web = self.chat_web_of(session)?;
+        (!tools::chat_allows(web, name)).then(|| {
+            ToolOutput::fail(
+                "This tool is not available in a chat conversation.",
+                "聊天里没有这个工具",
+            )
+        })
     }
 
     /// `tool_search`：把没直接声明的工具找出来，并加载进本会话（下一次请求起生效）。
@@ -401,7 +417,7 @@ impl Inner {
         session: &str,
         cwd: &Path,
         calls: &[ToolCall],
-        stopped: &(dyn Fn() -> bool + Sync),
+        flag: &Arc<AtomicBool>,
     ) -> Option<Vec<ToolOutput>> {
         let mut outputs = Vec::with_capacity(calls.len());
         let mut rest = calls;
@@ -415,7 +431,7 @@ impl Inner {
                 .count()
                 .min(PARALLEL_TOOLS);
             if n < 2 {
-                let output = self.run_tool(session, cwd, &rest[0], stopped);
+                let output = self.run_tool(session, cwd, &rest[0], flag);
                 let halt = output.stop_turn;
                 outputs.push(output);
                 rest = &rest[1..];
@@ -428,15 +444,29 @@ impl Inner {
             } else {
                 let (group, tail) = rest.split_at(n);
                 // 先按顺序报出全部工具行，界面上的顺序和模型的调用顺序一致
-                let started: Vec<_> =
-                    group.iter().map(|c| self.start_tool(session, cwd, c)).collect();
+                let mut task_ids = std::collections::HashSet::new();
+                let started: Vec<_> = group
+                    .iter()
+                    .map(|call| match self.chat_tool_denial(session, &call.function.name) {
+                        Some(output) => Err(output),
+                        None => {
+                            let duplicate =
+                                call.function.name == subagent::TASK && !task_ids.insert(&call.id);
+                            let id = duplicate.then(|| self.unique_subagent_id(session, None));
+                            Ok(self.start_tool(session, cwd, call, id))
+                        }
+                    })
+                    .collect();
                 outputs.extend(std::thread::scope(|s| {
                     let handles: Vec<_> = group
                         .iter()
                         .zip(started)
-                        .map(|(call, (action, title))| {
-                            s.spawn(move || {
-                                self.finish_tool(session, cwd, call, action, &title, stopped)
+                        .map(|(call, prepared)| {
+                            s.spawn(move || match prepared {
+                                Ok(prepared) => {
+                                    self.finish_tool(session, cwd, call, prepared, flag)
+                                }
+                                Err(output) => output,
                             })
                         })
                         .collect();
@@ -449,7 +479,7 @@ impl Inner {
                 }));
                 rest = tail;
             }
-            if stopped() {
+            if flag.load(Ordering::SeqCst) {
                 return None;
             }
         }
@@ -483,17 +513,25 @@ impl Inner {
     }
 
     /// 解析调用并报出工具行（改动类先带上 diff 预览）。
-    pub(super) fn start_tool(
+    fn start_tool(
         &self,
         session: &str,
         cwd: &Path,
         call: &ToolCall,
-    ) -> (Result<Action, String>, String) {
+        id: Option<String>,
+    ) -> PreparedTool {
         let name = &call.function.name;
+        let id = id.unwrap_or_else(|| {
+            if name == subagent::TASK {
+                self.unique_subagent_id(session, Some(&call.id))
+            } else {
+                call.id.clone()
+            }
+        });
         let action = if !self.tool_allowed(session, name) {
             Err(format!("Tool `{name}` is not available to this subagent"))
         } else if mcp::is_mcp_tool(name) {
-            self.mcp_action(name, &call.function.arguments)
+            self.mcp_action(session, name, &call.function.arguments)
         } else {
             Action::parse(name, &call.function.arguments, cwd)
         };
@@ -511,31 +549,52 @@ impl Inner {
         self.emit(
             Some(session),
             KernelEvent::ToolCallStarted {
-                id: call.id.clone(),
+                id: id.clone(),
                 title: title.clone(),
                 status: "pending".into(),
                 kind: kind.into(),
                 parent: None,
             },
         );
-        // 改动预览：先于权限请求发出，用户能看着 diff 决定是否放行
-        if let Some(diff) = action.as_ref().ok().and_then(|a| a.preview(cwd)) {
-            self.emit(Some(session), KernelEvent::ToolCallDiff { id: call.id.clone(), diff });
-        }
-        (action, title)
+        // 预览和冲突校验共用一份基线；等审批期间不持写锁。
+        let baseline = action.as_ref().ok().and_then(|action| {
+            let path = action.written_path()?;
+            let before = {
+                let _write = FILE_WRITES.lock().unwrap();
+                checkpoint::read_snapshot(path)
+            };
+            if let Some(diff) =
+                before.as_ref().and_then(|old| action.preview_from(cwd, old.as_deref()))
+            {
+                self.emit(Some(session), KernelEvent::ToolCallDiff { id: id.clone(), diff });
+            }
+            before
+        });
+        PreparedTool { id, action, title, baseline }
     }
 
     /// 执行内置工具；写文件 / 改文件前后各读一次，交给 UI 存检查点（回退时还原）。
-    pub(super) fn run_checkpointed(
+    fn run_checkpointed(
         &self,
         session: &str,
         call_id: &str,
         action: &Action,
         stopped: &dyn Fn() -> bool,
         keep: Option<&tools::KeepHunks>,
+        baseline: Option<Option<String>>,
     ) -> ToolOutput {
         let target = action.written_path().map(Path::to_path_buf);
+        let _write = target.as_ref().map(|_| FILE_WRITES.lock().unwrap());
+        if stopped() {
+            return ToolOutput::fail("cancelled", "已中断");
+        }
         let before = target.as_deref().and_then(checkpoint::read_snapshot);
+        if baseline.is_some() && baseline != before {
+            return ToolOutput::fail(
+                "The file changed after this tool call started. Read it again before editing.",
+                "文件已变化，请重新读取后修改",
+            );
+        }
         // 后台任务记在这个会话名下（事件里按会话分组）
         bgtasks::set_current(self.kernel_id, session);
         if let Action::ShellBackground { command, cwd, on_complete: Some(instruction) } = action {
@@ -553,6 +612,7 @@ impl Inner {
                 command,
                 cwd,
                 Some(bgtasks::Followup { instruction: instruction.clone(), origin }),
+                stopped,
             );
         }
         let output = action.run(
@@ -574,10 +634,19 @@ impl Inner {
     }
 
     /// 模型调的 MCP 工具 → 动作；服务器没连上或没有这个工具时的错误回给模型。
-    pub(super) fn mcp_action(&self, name: &str, arguments: &str) -> Result<Action, String> {
+    fn mcp_action(&self, session: &str, name: &str, arguments: &str) -> Result<Action, String> {
         let (server, tool, read_only) = self.mcp.lookup(name).ok_or_else(|| {
             format!("Unknown tool `{name}` (its MCP server may have disconnected)")
         })?;
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_none_or(|state| state.mcp_disabled.contains(&server))
+        {
+            return Err(format!("MCP server `{server}` is disabled for this session."));
+        }
         let args = if arguments.trim().is_empty() { "{}" } else { arguments };
         let arguments: serde_json::Value =
             serde_json::from_str(args).map_err(|e| format!("Invalid arguments for {name}: {e}"))?;
@@ -585,15 +654,19 @@ impl Inner {
     }
 
     /// 授权、执行，并报告结果。
-    pub(super) fn finish_tool(
+    fn finish_tool(
         &self,
         session: &str,
         cwd: &Path,
         call: &ToolCall,
-        action: Result<Action, String>,
-        title: &str,
-        stopped: &dyn Fn() -> bool,
+        prepared: PreparedTool,
+        flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
+        let stopped = || flag.load(Ordering::SeqCst);
+        if stopped() {
+            return ToolOutput::fail("cancelled", "已中断");
+        }
+        let PreparedTool { id, action, title, baseline } = prepared;
         let tool_input: Value =
             serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         let hook_input = |extra: Option<(&str, Value)>| {
@@ -624,7 +697,7 @@ impl Inner {
                 "插件钩子拦下",
             ),
             Ok(action) => {
-                let verdict = self.authorize(session, cwd, &action, title, &call.id, stopped);
+                let verdict = self.authorize(session, cwd, &action, &title, &id, &stopped);
                 match verdict {
                     Verdict::Allow | Verdict::Partial(_) => {
                         if stopped() {
@@ -633,7 +706,7 @@ impl Inner {
                         self.emit(
                             Some(session),
                             KernelEvent::ToolCallUpdated {
-                                id: call.id.clone(),
+                                id: id.clone(),
                                 title: None,
                                 status: Some("in_progress".into()),
                                 raw_output: None,
@@ -647,17 +720,26 @@ impl Inner {
                         };
                         match &action {
                             Action::Mcp { server, tool, arguments, .. } => {
-                                self.mcp.call(server, tool, arguments.clone(), stopped)
+                                self.mcp.call(server, tool, arguments.clone(), &stopped)
                             }
-                            Action::Task { prompt, agent, .. } => {
-                                self.run_task(session, cwd, &call.id, prompt, agent.as_deref())
-                            }
+                            Action::Task { prompt, agent, .. } => self.run_task(
+                                session,
+                                cwd,
+                                subagent::RunSpec {
+                                    task: &id,
+                                    agent: agent.as_deref(),
+                                    prompt,
+                                    context: None,
+                                },
+                                flag,
+                            ),
                             _ => self.run_checkpointed(
                                 session,
-                                &call.id,
+                                &id,
                                 &action,
-                                stopped,
+                                &stopped,
                                 keep.as_ref(),
+                                baseline,
                             ),
                         }
                     }
@@ -683,7 +765,7 @@ impl Inner {
             self.emit(
                 Some(session),
                 KernelEvent::ToolCallUpdated {
-                    id: call.id.clone(),
+                    id: id.clone(),
                     title: None,
                     status: Some(if output.ok { "completed" } else { "failed" }.into()),
                     raw_output: Some(output.summary.clone()),
@@ -702,25 +784,21 @@ impl Inner {
                         data: image.data.clone(),
                     })
                     .collect();
-                self.emit(
-                    Some(session),
-                    KernelEvent::ToolCallImages { id: call.id.clone(), images },
-                );
+                self.emit(Some(session), KernelEvent::ToolCallImages { id, images });
             }
         }
         output
     }
 
-    /// 子任务：开子会话跑完，最后一段回复当结果（见 `subagent` 模块）。在主会话这一轮的线程里阻塞着跑，
-    /// 取消标志用主会话这一轮的。
+    /// 子任务：开子会话执行，结束后把报告作为结果交给主会话。
     pub(super) fn run_task(
         &self,
         session: &str,
         cwd: &Path,
-        call_id: &str,
-        prompt: &str,
-        agent: Option<&str>,
+        spec: subagent::RunSpec<'_>,
+        parent_flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
+        let subagent::RunSpec { task: call_id, agent, prompt, context } = spec;
         let name = agent.unwrap_or(subagent::GENERAL);
         let scope = {
             let sessions = self.sessions.lock().unwrap();
@@ -735,10 +813,19 @@ impl Inner {
             );
         };
         let child = format!("{session}/{call_id}");
+        let request =
+            context.map_or_else(|| prompt.to_owned(), |context| context.follow_up(prompt));
         let flag = {
+            let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
-            let Some((flag, state)) = sessions.get(session).and_then(|parent| {
-                let flag = parent.turn.clone()?;
+            let Some((flag, state)) = sessions.get_mut(session).and_then(|parent| {
+                if parent_flag.load(Ordering::SeqCst)
+                    || !parent.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(turn, parent_flag))
+                    || parent.kind == SessionKind::Chat
+                {
+                    return None;
+                }
+                let flag = Arc::new(AtomicBool::new(false));
                 let state = SessionState {
                     cwd: parent.cwd.clone(),
                     // 跟着主会话走：`chat_web_of` / `is_chat` 按子会话自己的 ID 查这两项
@@ -753,7 +840,7 @@ impl Inner {
                         .unwrap_or_else(|| parent.model.clone()),
                     // 子任务跟主会话的档位走（用户中途换档也跟上）
                     thinking: parent.thinking,
-                    history: vec![ChatMessage::new("user", prompt)],
+                    history: vec![ChatMessage::new("user", request)],
                     history_storage: HistoryStorage::Resident,
                     history_generation: 0,
                     history_io: Arc::new(Mutex::new(())),
@@ -765,9 +852,13 @@ impl Inner {
                     started: true,
                     summary: None,
                     measured: None,
+                    tools_tokens: 0,
                     turn: Some(flag.clone()),
+                    parent_turn: Some(parent_flag.clone()),
+                    accepts_subagent_input: true,
                     turns: parent.turns,
                     agent: Some(agent.clone()),
+                    subagents: HashMap::new(),
                     // 项目级停用的 MCP 服务器子会话照样停用
                     mcp_disabled: parent.mcp_disabled.clone(),
                     plugins_enabled: parent.plugins_enabled.clone(),
@@ -787,46 +878,115 @@ impl Inner {
                     tool_last_step: parent.tool_last_step.clone(),
                     pending_steer: Default::default(),
                 };
+                parent.subagents.insert(
+                    call_id.to_owned(),
+                    subagent::RunRecord::new(agent.name.clone(), prompt.to_owned()),
+                );
                 Some((flag, state))
             }) else {
                 return ToolOutput::fail("cancelled", "已中断");
             };
             sessions.insert(child.clone(), state);
+            drop(sessions);
+            self.emit(
+                Some(session),
+                KernelEvent::SubagentStarted {
+                    task: call_id.to_owned(),
+                    agent: agent.name.clone(),
+                    prompt: prompt.to_owned(),
+                },
+            );
             flag
         };
-        self.emit(
-            Some(session),
-            KernelEvent::SubagentStarted {
-                task: call_id.to_string(),
-                agent: agent.name.clone(),
-                prompt: prompt.to_string(),
-            },
-        );
         let result = run_steps(self, &child, &flag);
-        self.sessions.lock().unwrap().remove(&child);
-        match result {
-            Steps::Stopped => ToolOutput::fail("cancelled", "已中断"),
-            Steps::Failed(message) => {
-                ToolOutput::fail(format!("The subagent failed: {message}"), "子任务出错")
-            }
-            Steps::Done { stop, reply } => {
-                // 量已经按步报进主会话的累计了（见 `run_steps` 里的 `report_usage`），这里不再报
-                self.run_hooks(
-                    session,
-                    cwd,
-                    HookEvent::SubagentStop,
-                    None,
-                    json!({"subagent_type": agent.name, "stop_reason": stop}),
-                );
-                if reply.trim().is_empty() {
-                    return ToolOutput::fail(
-                        format!("The subagent stopped ({stop}) without a final report."),
-                        "子任务没有给出结果",
-                    );
+        if let Some(state) = self.sessions.lock().unwrap().get_mut(&child) {
+            state.accepts_subagent_input = false;
+        }
+        let (mut outcome, mut reason, mut report, mut summary) = match result {
+            Steps::Stopped => (SubagentOutcome::Cancelled, "cancelled".into(), None, "已停止"),
+            Steps::Failed(message) => (SubagentOutcome::Failed, message, None, "子任务出错"),
+            Steps::Done { stop, reply } => match (stop.as_str(), reply.trim().is_empty()) {
+                ("end_turn", false) => (SubagentOutcome::Completed, stop, Some(reply), ""),
+                ("end_turn", true) => {
+                    (SubagentOutcome::Failed, "no_final_report".into(), None, "子任务没有给出结果")
                 }
-                let summary = subagent::summary(&reply);
-                ToolOutput::ok(reply, summary)
+                ("max_tokens", _) => (
+                    SubagentOutcome::Failed,
+                    stop,
+                    (!reply.trim().is_empty()).then_some(reply),
+                    "报告被输出上限截断",
+                ),
+                ("max_turn_requests", _) => {
+                    (SubagentOutcome::Failed, stop, None, "子任务达到请求上限")
+                }
+                ("cancelled", _) => (SubagentOutcome::Cancelled, stop, None, "已停止"),
+                _ => (
+                    SubagentOutcome::Failed,
+                    stop,
+                    (!reply.trim().is_empty()).then_some(reply),
+                    "子任务未完成",
+                ),
+            },
+        };
+        if !flag.load(Ordering::SeqCst) && outcome != SubagentOutcome::Cancelled {
+            self.run_hooks(
+                session,
+                cwd,
+                HookEvent::SubagentStop,
+                None,
+                json!({"subagent_type": agent.name, "stop_reason": reason}),
+            );
+        }
+        let pending = {
+            let _events = self.subagent_events.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            let pending = sessions.remove(&child).map_or(0, |state| state.pending_steer.len());
+            if parent_flag.load(Ordering::SeqCst) {
+                return ToolOutput::fail("cancelled", "已停止");
             }
+            if flag.load(Ordering::SeqCst) {
+                (outcome, reason, report, summary) =
+                    (SubagentOutcome::Cancelled, "cancelled".into(), None, "已停止");
+            }
+            let (input_tokens, output_tokens, reasoning_tokens) = if let Some(run) =
+                sessions.get_mut(session).and_then(|state| state.subagents.get_mut(call_id))
+            {
+                run.finished = true;
+                run.report.clone_from(&report);
+                (run.input_tokens, run.output_tokens, run.reasoning_tokens)
+            } else {
+                (0, 0, 0)
+            };
+            drop(sessions);
+            self.emit(
+                Some(session),
+                KernelEvent::SubagentFinished {
+                    task: call_id.to_owned(),
+                    outcome,
+                    reason: reason.clone(),
+                    report: report.clone(),
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                },
+            );
+            pending
+        };
+        if outcome != SubagentOutcome::Completed {
+            bgtasks::stop_session(self.kernel_id, &child);
+        }
+        if pending != 0 && outcome != SubagentOutcome::Cancelled {
+            self.emit(
+                Some(session),
+                KernelEvent::Notice(format!("子任务已结束，{pending} 条追加指令未送达。")),
+            );
+        }
+        let result = subagent::report_result(outcome, &reason, report.as_deref());
+        if outcome == SubagentOutcome::Completed {
+            let summary = subagent::summary(&result);
+            ToolOutput::ok(result, summary)
+        } else {
+            ToolOutput::fail(result, summary)
         }
     }
 }

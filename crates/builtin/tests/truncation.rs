@@ -142,6 +142,7 @@ impl Harness {
                 rules_path: None,
                 user_instructions: None,
                 context_windows: HashMap::new(),
+                max_output_tokens: HashMap::new(),
                 no_vision_models: Vec::new(),
                 mcp_config: None,
                 plugins: Vec::new(),

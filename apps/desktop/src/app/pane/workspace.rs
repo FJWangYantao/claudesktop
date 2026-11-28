@@ -13,7 +13,6 @@ use super::subagent_pane::SubagentPane;
 use super::{PaneHandle, PaneKind};
 use crate::app::ChatApp;
 use crate::app::content::{ContentView, TRANSCRIPT_SCROLLBAR_WIDTH};
-use crate::app::motion::LoopOverlay;
 use crate::theme::{PAPER, rgb};
 use gpui_base::dock::{
     DockArea, DockEvent, DockLayout, DockPlacement, PaneNode, PaneRef, PanelView,
@@ -142,12 +141,10 @@ impl ChatApp {
             self.focus_chat(token, window, cx);
             return;
         }
-        // 每一块都要自己的位置池 / 内容区 / 覆盖层：共用会互相清空转圈、也会抢滚动状态
-        let spots = crate::app::motion::LoopSpots::new();
+        // 每个对话面板保留自己的内容区缓存，分别绑定会话和滚动状态。
         let app = cx.entity().downgrade();
-        let content = cx.new(|_| ContentView::new(app.clone(), token, spots.clone()));
-        let overlay = cx.new(|_| LoopOverlay::new(spots));
-        let pane = cx.new(|cx| super::chat_pane::ChatPane::new(app, token, content, overlay, cx));
+        let content = cx.new(|_| ContentView::new(app.clone(), token));
+        let pane = cx.new(|cx| super::chat_pane::ChatPane::new(app, token, content, cx));
         self.register_chat_pane(pane.downgrade());
         // 直接和中间那块并排 Split：不受右侧文件 / 改动栏开合的影响
         // （塞进 Right 区域的话，右栏收着时新开的对话会藏在折叠栏里）
@@ -225,7 +222,6 @@ impl ChatApp {
         token: u64,
         focused: bool,
         content: Entity<ContentView>,
-        overlay: Entity<LoopOverlay>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -233,7 +229,7 @@ impl ChatApp {
         if self.settings_open && !focused {
             return div().size_full().into_any_element();
         }
-        let body = self.render_chat_body_with(token, focused, content, overlay, window, cx);
+        let body = self.render_chat_body_with(token, focused, content, window, cx);
         div()
             .relative()
             .size_full()
@@ -443,10 +439,8 @@ impl ChatApp {
                     return Arc::new(PaneHandle::new(cx.new(|cx| FilesPane::new(app, cx))));
                 };
                 let token = upgraded.read(cx).session().token;
-                let spots = crate::app::motion::LoopSpots::new();
-                let content = cx.new(|_| ContentView::new(app.clone(), token, spots.clone()));
-                let overlay = cx.new(|_| LoopOverlay::new(spots));
-                let pane = cx.new(|cx| ChatPane::new(app.clone(), token, content, overlay, cx));
+                let content = cx.new(|_| ContentView::new(app.clone(), token));
+                let pane = cx.new(|cx| ChatPane::new(app.clone(), token, content, cx));
                 let entered = pane.clone();
                 upgraded.update(cx, |app, _| {
                     app.register_chat_pane(entered.downgrade());
@@ -494,8 +488,7 @@ impl ChatApp {
         let token = self.session().token;
         let content = self.content_view.clone();
         content.update(cx, |view, cx| view.set_token(token, cx));
-        let overlay = self.loop_overlay.clone();
-        let pane = cx.new(|cx| ChatPane::new(app, token, content, overlay, cx));
+        let pane = cx.new(|cx| ChatPane::new(app, token, content, cx));
         self.register_chat_pane(pane.downgrade());
         // 第一块对话 Pane 默认就是焦距
         if self.focused_chat.is_none() {
@@ -789,7 +782,6 @@ impl ChatApp {
         token: u64,
         focused: bool,
         content: Entity<ContentView>,
-        overlay: Entity<LoopOverlay>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -807,7 +799,7 @@ impl ChatApp {
                 .min_h_0()
                 .w_full()
                 .when(app.session().has_user_message(), |d| d.bg(rgb(PAPER)))
-                .child(app.content_slot_with(content, overlay))
+                .child(app.content_slot_with(content))
                 .when(!app.settings_open, |d| d.child(composer));
             body.when(!app.settings_open, |d| app.with_file_drop(d, cx)).into_any_element()
         })

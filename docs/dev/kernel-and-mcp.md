@@ -93,10 +93,10 @@
   保留范围、筛选和展开键，返回按当前范围后台全读。新的用量入口一律走 `ChatApp::open_usage`。
 - 子 agent 在 `crates/builtin/src/subagent.rs`：`task` 工具开子会话（ID `主会话/调用 ID`），和主会话共用 `run_steps`；
   内置角色 `general-purpose` / `explore`（只读），何时派写在主会话提示词（`subagent::DELEGATION`）；子会话模型按「角色写的 → 设置 `subagent_model` → 跟主会话」取。
-  子会话的事件经 `subagent::forward` 转到主会话（工具行带 `parent`，回复 / 思考换成 `SubagentChunk`，
-  开头发 `SubagentStarted` 带任务说明；`history::rebuild` 都跳过）。同一步的几个 `task` 并行跑（`run_tools`）。
-  界面上子 agent 的事件按 task 调用 ID 收进 `Session::subagents`，不进 transcript；对话里只有一张子任务卡片，
-  点开是详情页（`app/subagent_view.rs`，`Session::viewing_task`）。
+  `KernelEvent::for_subagent` 把过程和审批归到主会话。`SubagentFinished` 记录终态、原因和报告，历史续接从这里读完整报告。
+  同一步的几个 `task` 并行跑。串行和并行都先校验聊天工具白名单。内置文本写工具校验准备时的文件内容，并把写盘及检查点快照放在同一把锁下。
+  子任务详情页能单独停止或在请求间追加指令。跨轮「重试」重新执行所选任务，「继续」使用该任务与已保存报告启动新一轮，运行中的工具调用在重开后按中断收尾。
+  子任务启动的普通后台命令归属主会话。子任务失败或停止时清理自己启动的后台命令，主会话关闭时清理归属它的全部命令。
 - 待办清单（`todo_write`）：内核在 `SessionState::todos` 记着当前清单（续接 / 回退从日志的 `PlanReplaced` 恢复）；
   还有没做完的项、连续 `TODO_REMIND_STEPS` 步没更新时，在那次请求的最后一条消息上临时挂提醒（不进历史，`todo_nudge`）；
   压缩时内核把当前清单附在摘要后面（`tools::summary_with_todos`），不靠总结的模型抄。

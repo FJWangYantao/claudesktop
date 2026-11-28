@@ -328,6 +328,14 @@ fn main() {
                                 "files" | "file-preview" | "changes" | "expanded" => {
                                     app.debug_right_panel(open.as_str(), window, cx)
                                 }
+                                #[cfg(feature = "headless-screenshot")]
+                                o if o.starts_with("subagent-") => {
+                                    app.debug_subagent_preview(open.as_str(), cx)
+                                }
+                                #[cfg(feature = "headless-screenshot")]
+                                o if o.starts_with("context-card") => {
+                                    app.debug_context_card(o, cx)
+                                }
                                 _ => {}
                             }
                             #[cfg(feature = "headless-screenshot")]
@@ -379,6 +387,21 @@ fn main() {
                                     window.draw(cx).clear(cx);
                                 });
                                 cx.background_executor().timer(Duration::from_millis(100)).await;
+                            }
+                            // 对照同一份已排好的场景，确认双块和扫光能在渲染端独立变化。
+                            // 配合 CLAUDESKTOP_OPEN=live-preview:parallel，值为第二张 PNG 的路径。
+                            if let Some(second) = std::env::var_os("CLAUDESKTOP_LOADING_COMPARE") {
+                                let (first, next) = cx.update(|window, _| {
+                                    let first = window.render_to_image().expect("渲染动画首帧失败");
+                                    // 同一次窗口借用中不泵消息，两张图之间没有任何界面更新。
+                                    std::thread::sleep(Duration::from_millis(173));
+                                    let next = window.render_to_image().expect("渲染动画第二帧失败");
+                                    (first, next)
+                                }).expect("动画验收窗口已关闭");
+                                first.save(&path).expect("保存动画首帧失败");
+                                next.save(second).expect("保存动画第二帧失败");
+                                let _ = cx.update(|_, cx| cx.quit());
+                                return;
                             }
                             if std::env::var("CLAUDESKTOP_SETTINGS_PREVIEW").as_deref() == Ok("refresh") {
                                 let mut ready = false;

@@ -6,7 +6,7 @@ license.workspace = true
 description = "Swappable agent kernel abstraction (ACP-first)"
 
 [dependencies]
-agent-client-protocol = { workspace = true, features = ["process"] }
+agent-client-protocol = { workspace = true, features = ["process", "unstable_subagents"] }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

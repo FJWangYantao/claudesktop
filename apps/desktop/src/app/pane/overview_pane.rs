@@ -369,10 +369,17 @@ impl ChatApp {
         });
 
         // ---------- 卡 4：子代理卡（有子代理才长出来） ----------
-        let mut subagents: Vec<(String, SharedString, SharedString)> = s
+        let mut subagents: Vec<(String, SharedString, SharedString, Option<String>)> = s
             .subagents
             .iter()
-            .map(|(id, run)| (id.clone(), run.agent.clone(), run.prompt.clone()))
+            .map(|(id, run)| {
+                let running = s
+                    .subagent_card(id)
+                    .is_some_and(|c| c.phase == crate::model::ToolPhase::Running);
+                let tokens =
+                    crate::app::subagent_view::task_token_meta(run, running).map(|(l, _)| l);
+                (id.clone(), run.agent.clone(), run.prompt.clone(), tokens)
+            })
             .collect();
         let agent_commands: Vec<String> =
             s.available_commands.iter().map(|c| c.name.clone()).collect();
@@ -407,7 +414,7 @@ impl ChatApp {
                     this.open_pane(PaneKind::Subagent, window, cx);
                 }));
             let mut list = div().v_flex().gap_0p5();
-            for (ix, (id, agent, prompt)) in subagents.into_iter().enumerate() {
+            for (ix, (id, agent, prompt, tokens)) in subagents.into_iter().enumerate() {
                 let row = card_action_row(("overview-subagent-row", ix))
                     .child(
                         div()
@@ -440,6 +447,16 @@ impl ChatApp {
                                     .child(prompt),
                             ),
                     )
+                    .when_some(tokens, |d, label| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(TEXT_META)
+                                .text_color(rgb(INK_SOFT))
+                                .font_features(tabular_nums())
+                                .child(label),
+                        )
+                    })
                     .child(Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_task(id.clone(), cx);

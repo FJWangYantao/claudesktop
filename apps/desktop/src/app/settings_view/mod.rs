@@ -570,6 +570,7 @@ impl ChatApp {
                 && a.menu_hidden == b.menu_hidden
                 && a.models == b.models
                 && a.context_windows == b.context_windows
+                && a.max_output_tokens == b.max_output_tokens
         };
         let provider = draft.builtin.profiles.len() != saved.builtin.profiles.len()
             || draft

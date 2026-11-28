@@ -55,7 +55,7 @@
      按块拼内容用 `diff::splice_ranges`。见「设计说明-逐块审查改动.md」第十节。
 3. [ ] **ACP 能力补齐（后续批次）**：前三批已完成文件与工具内容、其余会话更新、模型配置切换、Skills / 命令、早到通知回放、
    登录和 `elicitation` form 提问（单选 / 多选 / 文本 / 数字 / 布尔，保留字段 ID 与类型）。
-   下一批做实时终端、子代理、URL elicitation、更多预设和 Computer Use；真实付费 Harness、真实终端登录及其他操作系统另行实测。
+   已接入 ACP 子代理公告、过程、审批、活动状态与能力允许时的独立停止。后续做实时终端、URL elicitation、更多预设和 Computer Use。真实付费 Harness、真实终端登录及其他操作系统另行实测。
 4. [ ] **桌面之外：远程连接 / 定时任务 / Linux TUI**（较难，约 9～12 天）：三件事共用一层「无头会话层」
    （把 `apps/desktop/session.rs` 的状态机 + `ChatItem` 搬进 `crates/core`，去掉 `SharedString` / `ListState`），
    然后在它上面加三个壳：`claudesktop-cli run` + 系统计划任务、`claudesktop-cli serve`（默认只监听回环，远程靠 SSH 隧道）、

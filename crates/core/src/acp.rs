@@ -15,6 +15,8 @@
 //! 本实现完全复用 `agent-client-protocol` crate 的类型系统与连接层，
 //! 不手写 JSON-RPC——协议升级时跟随 crate 版本即可。
 
+mod subagents;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -35,8 +37,8 @@ use agent_client_protocol::schema::v1::{
     RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
     SelectedPermissionOutcome, SessionConfigKind, SessionConfigOptionCategory,
     SessionConfigSelectOptions, SessionModeState, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent, ToolCallContent,
-    WriteTextFileRequest, WriteTextFileResponse,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities, TextContent,
+    ToolCallContent, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::{AcpAgent, Agent, Client, ConnectionTo};
@@ -66,6 +68,9 @@ type PluginServers = Arc<Mutex<Vec<McpServer>>>;
 
 #[derive(Default)]
 struct AcpShared {
+    resumable: AtomicBool,
+    replaying: Mutex<HashSet<String>>,
+    subagents: Mutex<subagents::Subagents>,
     auth_methods: Mutex<Vec<AuthMethodView>>,
     configs: Mutex<HashMap<String, Vec<ConfigOptionView>>>,
     compactions: Mutex<HashMap<(String, String), CompactionView>>,
@@ -83,6 +88,30 @@ struct AcpShared {
     mode_thought: Mutex<HashMap<String, ConfigOptionView>>,
     /// `modes` 报的是思考强度的会话（权限模式交给 UI 的是空表）。
     thinking_mode_sessions: Mutex<HashSet<String>>,
+}
+
+impl AcpShared {
+    fn child(&self, session: &str) -> Option<subagents::Child> {
+        self.subagents.lock().unwrap().get(session).cloned()
+    }
+
+    fn emit_session(&self, sink: &EventSink, session: &str, event: KernelEvent) {
+        if let Some(child) = self.child(session) {
+            if let Some(event) = event.for_subagent(&child.task) {
+                emit(sink, Some(child.root), event);
+            }
+        } else {
+            emit(sink, Some(session.to_owned()), event);
+        }
+    }
+
+    fn take_early(&self, session: &str) -> Vec<SessionNotification> {
+        let mut pending = self.early.lock().unwrap();
+        let (ready, remaining) =
+            pending.drain(..).partition(|event| event.session_id.to_string() == session);
+        *pending = remaining;
+        ready
+    }
 }
 
 /// 由 `modes` 合成的思考配置项的 ID（真 agent 的 ID 不会长这样）。
@@ -231,7 +260,7 @@ pub struct AcpKernel {
     pending: PendingPermissions,
     elicitation: PendingElicitations,
     plugin_servers: PluginServers,
-    resumable: Arc<AtomicBool>,
+    shared: Arc<AcpShared>,
 }
 
 impl AcpKernel {
@@ -247,8 +276,8 @@ impl AcpKernel {
         let elicitation_for_thread = elicitation.clone();
         let plugin_servers: PluginServers = Arc::default();
         let servers_for_thread = plugin_servers.clone();
-        let resumable = Arc::new(AtomicBool::new(false));
-        let resumable_for_thread = resumable.clone();
+        let shared = Arc::new(AcpShared::default());
+        let shared_for_thread = shared.clone();
         emit(&sink, None, KernelEvent::Status(format!("启动 ACP 内核: {}", config.command)));
 
         let _handle: JoinHandle<()> = std::thread::Builder::new()
@@ -260,13 +289,13 @@ impl AcpKernel {
                     sink,
                     pending_for_thread,
                     servers_for_thread,
-                    resumable_for_thread,
+                    shared_for_thread,
                     elicitation_for_thread,
                 )
             })
             .map_err(|e| anyhow::anyhow!("spawn acp-kernel thread: {e}"))?;
 
-        Ok(Self { command_tx: tx, pending, elicitation, plugin_servers, resumable })
+        Ok(Self { command_tx: tx, pending, elicitation, plugin_servers, shared })
     }
 
     fn send_command(&self, command: KernelCommand) -> anyhow::Result<()> {
@@ -342,6 +371,26 @@ impl Kernel for AcpKernel {
             .unwrap()
             .retain(|_, (session_id, _)| session_id.as_deref() != Some(session));
         self.send_command(KernelCommand::Cancel { session: session.to_string() })
+    }
+
+    fn can_cancel_subagent(&self, session: &str, task: &str) -> bool {
+        self.shared.subagents.lock().unwrap().cancel_target(session, task).is_some()
+    }
+
+    fn cancel_subagent(&self, session: &str, task: &str) -> anyhow::Result<()> {
+        let child = self
+            .shared
+            .subagents
+            .lock()
+            .unwrap()
+            .cancel_target(session, task)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("该子任务当前不可单独停止"))?;
+        self.cancel(&child)
+    }
+
+    fn close_session(&self, session: &str) {
+        self.shared.subagents.lock().unwrap().close(session);
     }
 
     fn resolve_permission(&self, request_id: u64, option_id: Option<String>) -> anyhow::Result<()> {
@@ -436,7 +485,8 @@ impl Kernel for AcpKernel {
     }
 
     fn can_idle_shutdown(&self) -> bool {
-        self.resumable.load(Ordering::SeqCst)
+        self.shared.resumable.load(Ordering::SeqCst)
+            && !self.shared.subagents.lock().unwrap().has_running()
     }
 
     fn shutdown(&self) {
@@ -454,7 +504,7 @@ fn run_kernel(
     sink: EventSink,
     pending: PendingPermissions,
     plugin_servers: PluginServers,
-    resumable: Arc<AtomicBool>,
+    shared: Arc<AcpShared>,
     elicitation: PendingElicitations,
 ) {
     let sink_fatal = sink.clone();
@@ -479,10 +529,11 @@ fn run_kernel(
 
         // session/load 期间 agent 会重放历史；本地已有记录，这些重放直接丢弃。
         // 直到该会话发出下一轮提示才解除（不依赖通知与响应的到达顺序）。
-        let replaying: Arc<Mutex<HashSet<String>>> = Arc::default();
-        let replaying_updates = replaying.clone();
-        let shared = Arc::new(AcpShared::default());
         let shared_updates = shared.clone();
+        let shared_permissions = shared.clone();
+        let shared_read = shared.clone();
+        let shared_write = shared.clone();
+        let shared_elicitation = shared.clone();
 
         let default_cwd = config.cwd.clone();
         let auto_approve = config.auto_approve;
@@ -494,10 +545,14 @@ fn run_kernel(
             .on_receive_notification(
                 async move |notification: SessionNotification, _connection| {
                     let sid = notification.session_id.to_string();
-                    if replaying_updates.lock().unwrap().contains(&sid) {
+                    let child = shared_updates.child(&sid);
+                    let parent = child.as_ref().map_or(sid.as_str(), |child| child.root.as_str());
+                    if shared_updates.replaying.lock().unwrap().contains(parent)
+                        && !matches!(notification.update, SessionUpdate::SubagentUpdate(_))
+                    {
                         return Ok(());
                     }
-                    if !shared_updates.started.lock().unwrap().contains(&sid) {
+                    if !shared_updates.started.lock().unwrap().contains(parent) {
                         shared_updates.early.lock().unwrap().push(notification);
                         return Ok(());
                     }
@@ -532,9 +587,9 @@ fn run_kernel(
                                 kind: wire_name(&o.kind),
                             })
                             .collect();
-                        emit(
+                        shared_permissions.emit_session(
                             &sink_permission,
-                            Some(session),
+                            &session,
                             KernelEvent::PermissionRequest {
                                 id,
                                 title,
@@ -568,9 +623,9 @@ fn run_kernel(
                         .or_else(|| request.options.first());
                     match chosen {
                         Some(option) => {
-                            emit(
+                            shared_permissions.emit_session(
                                 &sink_permission,
-                                Some(session),
+                                &session,
                                 KernelEvent::PermissionAuto {
                                     chosen: option.name.clone(),
                                     title,
@@ -584,9 +639,9 @@ fn run_kernel(
                             ))
                         }
                         None => {
-                            emit(
+                            shared_permissions.emit_session(
                                 &sink_permission,
-                                Some(session),
+                                &session,
                                 KernelEvent::PermissionAuto {
                                     chosen: "(已取消：无选项)".into(),
                                     title,
@@ -606,9 +661,9 @@ fn run_kernel(
                     let session = request.session_id.to_string();
                     let path = request.path.to_string_lossy().into_owned();
                     if request.line == Some(0) {
-                        emit(
+                        shared_read.emit_session(
                             &sink_fs_read,
-                            Some(session),
+                            &session,
                             KernelEvent::FsRead {
                                 path: format!("{path} (line 从 1 开始)"),
                                 ok: false,
@@ -628,17 +683,17 @@ fn run_kernel(
                     match result {
                         Ok(content) => {
                             let content = read_text_range(&content, request.line, request.limit);
-                            emit(
+                            shared_read.emit_session(
                                 &sink_fs_read,
-                                Some(session),
+                                &session,
                                 KernelEvent::FsRead { path, ok: true },
                             );
                             responder.respond(ReadTextFileResponse::new(content))
                         }
                         Err(err) => {
-                            emit(
+                            shared_read.emit_session(
                                 &sink_fs_read,
-                                Some(session),
+                                &session,
                                 KernelEvent::FsRead {
                                     path: format!("{path} ({})", err.message),
                                     ok: false,
@@ -664,21 +719,21 @@ fn run_kernel(
                         && before != after
                     {
                         let change = KernelEvent::FileChanged { path: path.clone(), before, after };
-                        emit(&sink_fs_write, Some(session.clone()), change);
+                        shared_write.emit_session(&sink_fs_write, &session, change);
                     }
                     match result {
                         Ok(()) => {
-                            emit(
+                            shared_write.emit_session(
                                 &sink_fs_write,
-                                Some(session),
+                                &session,
                                 KernelEvent::FsWrite { path, ok: true },
                             );
                             responder.respond(WriteTextFileResponse::new())
                         }
                         Err(err) => {
-                            emit(
+                            shared_write.emit_session(
                                 &sink_fs_write,
-                                Some(session),
+                                &session,
                                 KernelEvent::FsWrite { path, ok: false },
                             );
                             responder.respond_with_error(
@@ -712,11 +767,12 @@ fn run_kernel(
                     let id = next_elicitation_id.fetch_add(1, Ordering::Relaxed);
                     let (tx, rx) = oneshot::channel::<ElicitationAction>();
                     pending_elicitation.lock().unwrap().insert(id, (session.clone(), tx));
-                    emit(
-                        &sink_elicitation,
-                        session,
-                        KernelEvent::UserQuestion { id, tool: None, questions },
-                    );
+                    let event = KernelEvent::UserQuestion { id, tool: None, questions };
+                    if let Some(session) = session {
+                        shared_elicitation.emit_session(&sink_elicitation, &session, event);
+                    } else {
+                        emit(&sink_elicitation, None, event);
+                    }
                     connection.spawn(async move {
                         let action = rx.await.unwrap_or(ElicitationAction::Cancel);
                         responder.respond(CreateElicitationResponse::new(action))
@@ -739,6 +795,7 @@ fn run_kernel(
                                             .compaction(CompactionCapabilities::new())
                                             .notices(NoticeCapabilities::new()),
                                     )
+                                    .subagents(SubagentCapabilities::new())
                                     .elicitation(
                                         ElicitationCapabilities::new()
                                             .form(ElicitationFormCapabilities::new()),
@@ -767,7 +824,7 @@ fn run_kernel(
                 };
                 let can_resume = caps.session_capabilities.resume.is_some();
                 let can_load = caps.load_session;
-                resumable.store(can_resume || can_load, Ordering::SeqCst);
+                shared.resumable.store(can_resume || can_load, Ordering::SeqCst);
                 let agent_name =
                     init.agent_info.map(|info| info.name).unwrap_or_else(|| "unknown-agent".into());
                 let auth_methods = auth_views(&init.auth_methods);
@@ -842,7 +899,7 @@ fn run_kernel(
                                         SessionOpenError::new(format!("session/resume: {e}"))
                                     })
                             } else if can_load {
-                                replaying.lock().unwrap().insert(session_id.clone());
+                                shared.replaying.lock().unwrap().insert(session_id.clone());
                                 let loaded = connection
                                     .send_request(
                                         LoadSessionRequest::new(session_id.clone(), cwd.clone())
@@ -851,7 +908,7 @@ fn run_kernel(
                                     .block_task()
                                     .await;
                                 if loaded.is_err() {
-                                    replaying.lock().unwrap().remove(&session_id);
+                                    shared.replaying.lock().unwrap().remove(&session_id);
                                 }
                                 loaded
                                     .map(|r| OpenedSession {
@@ -901,7 +958,7 @@ fn run_kernel(
                             }
                         }
                         KernelCommand::Prompt { session, prompt } => {
-                            replaying.lock().unwrap().remove(&session);
+                            shared.replaying.lock().unwrap().remove(&session);
                             shared.prompted.lock().unwrap().insert(session.clone());
                             // 在独立任务里等本轮结束：指令循环必须保持空闲，
                             // 否则一轮进行中的 Cancel / SetMode / 其他会话的提示
@@ -1256,6 +1313,80 @@ struct ToolContentView {
 /// 把 ACP `session/update` 通知映射为 [`KernelEvent`]。
 fn map_notification(sink: &EventSink, notification: &SessionNotification, shared: &AcpShared) {
     let session = notification.session_id.to_string();
+    match &notification.update {
+        SessionUpdate::SubagentUpdate(update) => {
+            let result = shared.subagents.lock().unwrap().update(&session, update);
+            if let Some((child, events)) = result {
+                for event in events {
+                    emit(sink, Some(child.root.clone()), event);
+                }
+                let replaying = shared.replaying.lock().unwrap().contains(&child.root);
+                for early in shared.take_early(&child.session) {
+                    if !replaying || matches!(early.update, SessionUpdate::SubagentUpdate(_)) {
+                        map_notification(sink, &early, shared);
+                    }
+                }
+            }
+            return;
+        }
+        SessionUpdate::SessionMessage(message) => {
+            let sender = message.sender_session_id.as_ref().map(ToString::to_string);
+            let recipient = message.recipient_session_id.as_ref().map(ToString::to_string);
+            let path = shared.subagents.lock().unwrap().message_route(
+                &session,
+                &message.message_id.to_string(),
+                sender.as_deref(),
+                recipient.as_deref(),
+            );
+            if let Some((child, from_parent, id)) = path
+                && !message.content.is_undefined()
+            {
+                let text = match &message.content {
+                    MaybeUndefined::Value(blocks) => content_summary(blocks),
+                    _ => String::new(),
+                };
+                emit(
+                    sink,
+                    Some(child.root),
+                    KernelEvent::SubagentMessage {
+                        task: child.task,
+                        message: id,
+                        from_parent,
+                        text,
+                        append: false,
+                    },
+                );
+            }
+            return;
+        }
+        SessionUpdate::SessionMessageChunk(message) => {
+            let sender = message.sender_session_id.as_ref().map(ToString::to_string);
+            let recipient = message.recipient_session_id.as_ref().map(ToString::to_string);
+            let path = shared.subagents.lock().unwrap().message_route(
+                &session,
+                &message.message_id.to_string(),
+                sender.as_deref(),
+                recipient.as_deref(),
+            );
+            if let Some((child, from_parent, id)) = path {
+                emit(
+                    sink,
+                    Some(child.root),
+                    KernelEvent::SubagentMessage {
+                        task: child.task,
+                        message: id,
+                        from_parent,
+                        text: content_summary(std::slice::from_ref(&message.content)),
+                        append: true,
+                    },
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+    let is_child = shared.child(&session).is_some();
+    let send = |event| shared.emit_session(sink, &session, event);
     let (tool_id, content, raw_output) = match &notification.update {
         SessionUpdate::ToolCall(call) => {
             (call.tool_call_id.to_string(), Some(call.content.as_slice()), call.raw_output.as_ref())
@@ -1282,7 +1413,7 @@ fn map_notification(sink: &EventSink, notification: &SessionNotification, shared
             let startup = first
                 && shared.agent_name.lock().unwrap().eq_ignore_ascii_case("pi-acp")
                 && (text.starts_with("## Context") || text.starts_with("pi v"));
-            if pre_prompt || startup {
+            if !is_child && (pre_prompt || startup) {
                 KernelEvent::Notice(text)
             } else {
                 KernelEvent::AgentMessageChunk { text }
@@ -1461,23 +1592,19 @@ fn map_notification(sink: &EventSink, notification: &SessionNotification, shared
         ))),
     };
     if let Some(event) = event {
-        emit(sink, Some(session.clone()), event);
+        send(event);
     }
 
     if let SessionUpdate::ToolCall(call) = &notification.update {
         let raw = raw_output.map(output_text);
         if raw.is_some() {
-            emit(
-                sink,
-                Some(session.clone()),
-                KernelEvent::ToolCallUpdated {
-                    id: call.tool_call_id.to_string(),
-                    title: None,
-                    status: None,
-                    raw_output: raw.as_deref().map(|t| truncate(t, 2000)),
-                    output: raw.as_deref().map(crate::output_preview),
-                },
-            );
+            send(KernelEvent::ToolCallUpdated {
+                id: call.tool_call_id.to_string(),
+                title: None,
+                status: None,
+                raw_output: raw.as_deref().map(|t| truncate(t, 2000)),
+                output: raw.as_deref().map(crate::output_preview),
+            });
         }
     }
 
@@ -1488,19 +1615,11 @@ fn map_notification(sink: &EventSink, notification: &SessionNotification, shared
     };
     if images_changed {
         let view = structured.unwrap_or_default();
-        emit(
-            sink,
-            Some(session.clone()),
-            KernelEvent::ToolCallContent {
-                id: tool_id.clone(),
-                output: crate::output_preview(&view.text),
-            },
-        );
-        emit(
-            sink,
-            Some(session.clone()),
-            KernelEvent::ToolCallImages { id: tool_id.clone(), images: view.images },
-        );
+        send(KernelEvent::ToolCallContent {
+            id: tool_id.clone(),
+            output: crate::output_preview(&view.text),
+        });
+        send(KernelEvent::ToolCallImages { id: tool_id.clone(), images: view.images });
     }
 
     for item in content.into_iter().flatten() {
@@ -1510,11 +1629,7 @@ fn map_notification(sink: &EventSink, notification: &SessionNotification, shared
                 diff.old_text.as_deref(),
                 &diff.new_text,
             );
-            emit(
-                sink,
-                Some(session.clone()),
-                KernelEvent::ToolCallDiff { id: tool_id.clone(), diff: view },
-            );
+            send(KernelEvent::ToolCallDiff { id: tool_id.clone(), diff: view });
         }
     }
 }
@@ -1727,15 +1842,7 @@ fn report_started(
                 Some(session_id.clone()),
                 KernelEvent::ConfigOptionsChanged { options: config_options },
             );
-            let early = {
-                let mut pending = shared.early.lock().unwrap();
-                let (early, remaining): (Vec<_>, Vec<_>) = pending
-                    .drain(..)
-                    .partition(|notification| notification.session_id.to_string() == session_id);
-                *pending = remaining;
-                early
-            };
-            for notification in early {
+            for notification in shared.take_early(&session_id) {
                 map_notification(sink, &notification, shared);
             }
         }

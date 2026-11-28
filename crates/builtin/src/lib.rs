@@ -23,6 +23,7 @@ mod approval;
 mod auto;
 mod bgtasks;
 mod compact;
+mod context_breakdown;
 mod dispatch;
 mod fetch;
 pub mod gateway;
@@ -87,11 +88,48 @@ fn make_provider(config: &ProviderConfig) -> std::sync::Arc<dyn ChatProvider> {
     }
 }
 
+/// 端点没报输出上限时按模型名兜底（只认得出家族的才放大，其余保守取 16K）。
+pub fn fallback_max_tokens(model: &str) -> u64 {
+    let m = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let has = |p: &str| m.contains(p);
+    if has("deepseek-v4") || has("deepseek-flash") || has("deepseek-pro") {
+        128_000
+    } else if has("deepseek-reasoner") || m.starts_with("r1") || has("-r1-") {
+        64_000
+    } else if has("deepseek") {
+        // V3 / V3.2 的官方上限：`deepseek-chat` 8K，思考模式 64K（端点会报，这里只防漏报）
+        8_192
+    } else if has("claude-3") {
+        // 3.5 / 3.7 sonnet 是 8K；3.0 的 opus / sonnet / haiku 只有 4K
+        if has("claude-3-5") || has("claude-3-7") { 8_192 } else { 4_096 }
+    } else if has("claude") {
+        // Claude 4 起（sonnet-4 / opus-4-5 / 各路 -5）都在 32K 以上
+        64_000
+    } else if has("gpt-") || has("o1") || has("o3") || has("o4") {
+        32_768
+    } else {
+        16_384
+    }
+}
+
+/// 把想要的输出上限夹进上下文余量：`输入 + 输出 ≤ 窗口`（输入留 10% + 1024 余量）。
+/// 夹不动时（窗口本身很小）至少给 4096，再小让它报错也比不发请求强。
+fn clamp_to_window(window: Option<u64>, input: u64, want: u64) -> u64 {
+    const RESERVE_PAD: u64 = 1_024;
+    const MIN_OUTPUT: u64 = 4_096;
+    let Some(window) = window.filter(|w| *w > 0) else {
+        return want;
+    };
+    let used = input.saturating_mul(11) / 10 + RESERVE_PAD;
+    let room = window.saturating_sub(used);
+    want.min(room.max(MIN_OUTPUT))
+}
+
 use claudesktop_core::plugin::{self, AgentDef, HookEvent, HookOutcome, Plugin, Skill};
 use claudesktop_core::{
     EventSink, Kernel, KernelEvent, ModeView, PartialGrant, PermissionHunks, PermissionOptionView,
     PlanEntryView, PromptImage, QuestionAnswer, Record, RoutedEvent, SessionKind, SessionSpec,
-    checkpoint,
+    SubagentDispatch, SubagentOutcome, SubagentRequest, checkpoint,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -154,6 +192,9 @@ pub struct BuiltinConfig {
     /// 端点报告的上下文窗口（模型 ID → token）：用量快到窗口时自动压缩；
     /// 查不到窗口的模型只在端点报「超出上下文」后压缩
     pub context_windows: HashMap<String, u64>,
+    /// 端点报告的单次输出上限（模型 ID → token）：请求时按模型下发 `max_tokens`。
+    /// 没报告的模型走 [`fallback_max_tokens`]
+    pub max_output_tokens: HashMap<String, u64>,
     /// 端点回过 400、确认看不了图片的模型（之后经 `set_no_vision_models` 更新）
     pub no_vision_models: Vec<String>,
     /// MCP 服务器配置文件（默认数据目录的 `mcp.json`）；None = 不接 MCP
@@ -193,6 +234,7 @@ impl BuiltinConfig {
             rules_path: default_rules_path(),
             user_instructions: instructions::default_user_file(),
             context_windows: HashMap::new(),
+            max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: default_mcp_config(),
             plugins: Vec::new(),
@@ -354,12 +396,20 @@ struct SessionState {
     summary: Option<String>,
     /// 端点最近一次报告的上下文大小：(token, 当时覆盖到的历史条数)；压缩后清空
     measured: Option<(u64, usize)>,
-    /// 进行中的一轮的取消标志（子会话用主会话这一轮的）
+    /// 最近一步实际声明的工具定义占多少 token（悬停卡的五类拆分用）
+    tools_tokens: u64,
+    /// 进行中的一轮的取消标志。子会话也有自己的标志，可单独取消。
     turn: Option<Arc<AtomicBool>>,
+    /// 子会话所属的主轮，用来区分取消后立即发起的新一轮。
+    parent_turn: Option<Arc<AtomicBool>>,
+    /// 子会话在决定收尾时关掉插话入口，避免刚接受的指令被丢在队列里。
+    accepts_subagent_input: bool,
     /// 第几轮（每发一条消息、每次手动压缩加一；子会话沿用主会话的）：用量网关的日志按它把请求归到轮
     turns: u64,
     /// 子会话的角色（`task` 开的，ID 是 `主会话/调用 ID`）；主会话为 None
     agent: Option<AgentDef>,
+    /// 已经派过的子任务。用于校验操作归属，并给重试和续跑提供上下文。
+    subagents: HashMap<String, subagent::RunRecord>,
     /// 项目级配置停用的 MCP 服务器名（`.claudesktop/settings.json` 的 `mcpDisabled`）
     mcp_disabled: Vec<String>,
     /// 项目级配置指定的插件范围（`pluginsEnabled`）；None = 用全部启用的插件
@@ -435,10 +485,15 @@ struct Inner {
     session_titles: bool,
     /// 见 [`BuiltinConfig::context_windows`]；界面取到模型列表后经 `set_context_windows` 更新
     context_windows: Mutex<HashMap<String, u64>>,
+    /// 见 [`BuiltinConfig::max_output_tokens`]；界面经 `set_max_output_tokens` 更新
+    max_output_tokens: Mutex<HashMap<String, u64>>,
     /// 见 [`BuiltinConfig::no_vision_models`]
     no_vision_models: Mutex<Vec<String>>,
     sessions: Mutex<HashMap<String, SessionState>>,
     next_session: AtomicU64,
+    next_subagent: AtomicU64,
+    /// 子任务事件与主轮取消按同一顺序发布。
+    subagent_events: Mutex<()>,
     rules: Mutex<PermissionRules>,
     /// MCP 服务器（所有会话共用）
     mcp: Arc<mcp::McpHub>,
@@ -485,7 +540,10 @@ impl AutoMode {
         {
             return provider.clone();
         }
-        let provider = make_provider(config);
+        let provider: Arc<dyn ChatProvider> = match config.protocol {
+            Protocol::Anthropic => Arc::new(AnthropicProvider::for_classifier(config.clone())),
+            _ => make_provider(config),
+        };
         *cached = Some((config.clone(), provider.clone()));
         provider
     }
@@ -538,7 +596,7 @@ enum Steps {
     /// 不然跑着的时候上下文用量要等整轮结束才涨。
     Done {
         stop: String,
-        /// 最后一段非空的回复
+        /// 结束步骤的正文（工具前的旁白不会当成报告）。
         reply: String,
     },
     /// 请求失败（超限时已经压缩重试过），已报给界面的只有压缩的结果
@@ -577,9 +635,37 @@ enum Reply {
 
 impl Inner {
     fn emit(&self, session: Option<&str>, event: KernelEvent) {
-        // 子会话的事件转到主会话（转哪些见 subagent::forward）
+        // 子会话的过程和审批转到主会话，生命周期事件由父任务发出。
         if let Some((parent, call)) = session.and_then(subagent::split_id) {
-            if let Some(event) = subagent::forward(call, event) {
+            let _events = self.subagent_events.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            let active = sessions
+                .get(session.unwrap_or_default())
+                .and_then(|child| child.turn.as_ref())
+                .is_some_and(|flag| !flag.load(Ordering::SeqCst));
+            if !active {
+                return;
+            }
+            if let KernelEvent::SteerInjected { text } = &event
+                && let Some(run) =
+                    sessions.get_mut(parent).and_then(|state| state.subagents.get_mut(call))
+            {
+                run.instructions.push(text.clone());
+            } else if let KernelEvent::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                ..
+            } = &event
+                && let Some(run) =
+                    sessions.get_mut(parent).and_then(|state| state.subagents.get_mut(call))
+            {
+                run.input_tokens = run.input_tokens.saturating_add(*input_tokens);
+                run.output_tokens = run.output_tokens.saturating_add(*output_tokens);
+                run.reasoning_tokens = run.reasoning_tokens.saturating_add(*reasoning_tokens);
+            }
+            drop(sessions);
+            if let Some(event) = event.for_subagent(call) {
                 self.emit(Some(parent), event);
             }
             return;
@@ -620,10 +706,9 @@ impl Inner {
     /// 这个会话能不能用这个工具（子会话按角色的工具清单）。
     fn tool_allowed(&self, session: &str, tool: &str) -> bool {
         let sessions = self.sessions.lock().unwrap();
-        sessions
-            .get(session)
-            .and_then(|s| s.agent.as_ref())
-            .is_none_or(|agent| subagent::allows(agent, tool))
+        sessions.get(session).is_some_and(|state| {
+            state.agent.as_ref().is_none_or(|agent| subagent::allows(agent, tool))
+        })
     }
 
     /// 这个会话是聊天会话时返回它的联网开关（`Some`），Code 会话返回 `None`。
@@ -1003,6 +1088,25 @@ impl Inner {
             .filter(|w| *w > 0)
     }
 
+    /// 某模型的单次输出上限：端点报告的优先，没报告时按模型名兜底，再按上下文余量夹紧。
+    /// `input` 是这次请求粗估的输入 token（留 10% + 1024 余量，至少给 4096）。
+    fn max_output(&self, model: &str, input: u64) -> u64 {
+        let tokens = self.max_output_tokens.lock().unwrap();
+        let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+        // 先按完整 ID 精确找（`commandcode-plan/...-flash` 和 `...-flash-fast` 上限不同），
+        // 找不到才按最后一段回退；同名多取最小值，保证不超限
+        let reported = tokens
+            .get(model)
+            .copied()
+            .or_else(|| {
+                let tail = name(model);
+                tokens.iter().filter(|(id, _)| name(id) == tail).map(|(_, n)| *n).min()
+            })
+            .filter(|n| *n > 0);
+        let want = reported.unwrap_or_else(|| fallback_max_tokens(model));
+        clamp_to_window(self.window(model), input, want)
+    }
+
     /// 下一次请求大约要带的 token：端点上次报告的 + 之后新加的消息（粗估）；没报告过就整个粗估。
     fn context_estimate(&self, session: &str) -> u64 {
         let sessions = self.sessions.lock().unwrap();
@@ -1070,6 +1174,21 @@ impl Inner {
         Some(warnings)
     }
 
+    /// 这一步请求的上下文五类拆分（`messages` 是真正发出去的那份，`tools` 是本步工具定义）。
+    fn context_breakdown(
+        &self,
+        session: &str,
+        messages: &[ChatMessage],
+        tools: u64,
+        real: u64,
+    ) -> claudesktop_core::ContextBreakdown {
+        let sessions = self.sessions.lock().unwrap();
+        match sessions.get(session) {
+            Some(state) => context_breakdown::of_state(state, messages, tools, real),
+            None => claudesktop_core::ContextBreakdown::default(),
+        }
+    }
+
     /// 把一次请求（或一次压缩）的用量报给界面。
     ///
     /// 工具循环每走一步就报一次，输入框旁的用量圆环跑着的时候就跟着涨；
@@ -1086,6 +1205,7 @@ impl Inner {
                 reasoning_tokens: u.reasoning_tokens,
                 context_tokens: context,
                 cache_read_tokens: u.cache_read_tokens,
+                task: None,
             },
         );
     }
@@ -1165,7 +1285,7 @@ impl Inner {
             }
         };
         // 和 commit() 一样持锁判断取消；一轮之内历史只有本线程在改，切点仍然有效
-        let (summary, context_tokens) = {
+        let (summary, context_tokens, breakdown) = {
             let mut sessions = self.sessions.lock().unwrap();
             let state = match sessions.get_mut(session) {
                 Some(state) if !stopped() => state,
@@ -1176,8 +1296,13 @@ impl Inner {
             let summary = tools::summary_with_todos(&summary, &state.todos);
             state.summary = Some(summary.clone());
             state.measured = None;
-            (summary, state.estimate_tokens())
+            // 被压掉的 read_file 结果自动退出文件明细
+            let breakdown = context_breakdown::after_compact(state, state.tools_tokens);
+            // 总分同源：压缩后的上下文大小就用拆分的合计（含工具定义），
+            // 否则卡片顶部的大数字会比下面五类之和小
+            (summary, breakdown.total(), breakdown)
         };
+        self.emit(Some(session), KernelEvent::ContextBreakdownUpdated { breakdown });
         self.emit(Some(session), KernelEvent::Compacted { summary, context_tokens });
         Ok(Some(usage.unwrap_or_default()))
     }
@@ -1378,9 +1503,12 @@ impl BuiltinKernel {
             max_steps,
             session_titles: config.session_titles,
             context_windows: Mutex::new(config.context_windows),
+            max_output_tokens: Mutex::new(config.max_output_tokens),
             no_vision_models: Mutex::new(config.no_vision_models),
             sessions: Mutex::default(),
             next_session: AtomicU64::new(1),
+            next_subagent: AtomicU64::new(1),
+            subagent_events: Mutex::new(()),
             rules: Mutex::new(PermissionRules::load(config.rules_path)),
             mcp,
             plugins: Mutex::new(Arc::new(config.plugins)),
@@ -1525,9 +1653,13 @@ impl BuiltinKernel {
             started: false,
             summary: history.summary,
             measured: None,
+            tools_tokens: 0,
             turn: None,
+            parent_turn: None,
+            accepts_subagent_input: false,
             turns: 0,
             agent: None,
+            subagents: history.subagents,
             mcp_disabled,
             plugins_enabled,
             memory_project: Vec::new(),
@@ -1549,6 +1681,31 @@ impl BuiltinKernel {
         for warning in state.reload_memory_for_turn(self.inner.memory_path.as_deref()) {
             self.inner.emit(Some(&session_id), KernelEvent::Notice(warning));
         }
+        // 新建会话就把静态基线报出去（系统提示词 + 工具定义 + 记忆）：圆环在第一轮之前也有数。
+        // 续接的会话历史里还有对话和文件，拿基线顶掉会少算，等下一轮的真实用量再来五类拆分
+        let baseline = if resumed {
+            None
+        } else {
+            let specs = if chat {
+                tools::chat_specs(state.web)
+            } else {
+                // 和 runner 的首次请求同一口径：新会话还没 tool_search 装载延迟工具，
+                // 只声明 Direct 的（MCP 工具、subagent 之类都是延迟的，搜到才进来）
+                let include = |name: &str| tools::exposure(name) == tools::Exposure::Direct;
+                let mut specs = tools::for_model_within(tools::specs(true), &[], &[]);
+                specs.extend(self.inner.mcp.specs_for(true, &state.mcp_disabled, include));
+                if include(subagent::TASK) {
+                    specs.push(
+                        subagent::spec(&self.inner.agents(state.plugins_enabled.as_deref())).into(),
+                    );
+                }
+                specs
+            };
+            let tools_tokens = context_breakdown::estimate_specs(&specs);
+            state.tools_tokens = tools_tokens;
+            let messages = state.system_messages();
+            Some(context_breakdown::of_state(&state, &messages, tools_tokens, 0))
+        };
         self.inner.sessions.lock().unwrap().insert(session_id.clone(), state);
         self.inner.emit(
             Some(&session_id),
@@ -1567,6 +1724,11 @@ impl BuiltinKernel {
                 resumed,
             },
         );
+        // 基线只发五类拆分；界面自己把 total 记成上下文大小，不伪造一条 0 用量的
+        // `UsageUpdated`（那会把「端点已报过用量」提前置真，压掉首轮的流式估算）
+        if let Some(breakdown) = baseline {
+            self.inner.emit(Some(&session_id), KernelEvent::ContextBreakdownUpdated { breakdown });
+        }
     }
 }
 
@@ -1764,21 +1926,7 @@ impl Kernel for BuiltinKernel {
     }
 
     fn cancel(&self, session: &str) -> anyhow::Result<()> {
-        // 持锁置位：与 commit() 的判断互斥，取消后这一轮的结果不会再写进历史；
-        // 没送出去的插话（输入框已清空）一并丢掉并提示，免得下一轮被幽灵注入
-        let (cancelled, dropped) = {
-            let mut sessions = self.inner.sessions.lock().unwrap();
-            match sessions.get_mut(session) {
-                Some(state) => match state.turn.take() {
-                    Some(flag) => {
-                        flag.store(true, Ordering::SeqCst);
-                        (true, state.pending_steer.drain(..).count())
-                    }
-                    None => (false, 0),
-                },
-                None => (false, 0),
-            }
-        };
+        let (cancelled, dropped) = self.inner.cancel_child_runs(session, false);
         if cancelled {
             self.inner
                 .emit(Some(session), KernelEvent::TurnEnded { stop_reason: "cancelled".into() });
@@ -1792,6 +1940,96 @@ impl Kernel for BuiltinKernel {
             );
         }
         Ok(())
+    }
+
+    fn can_cancel_subagent(&self, session: &str, task: &str) -> bool {
+        let child = format!("{session}/{task}");
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&child)
+            .and_then(|state| state.turn.as_ref())
+            .is_some_and(|flag| !flag.load(Ordering::SeqCst))
+    }
+
+    fn cancel_subagent(&self, session: &str, task: &str) -> anyhow::Result<()> {
+        let child = format!("{session}/{task}");
+        {
+            let _write = dispatch::FILE_WRITES.lock().unwrap();
+            let _events = self.inner.subagent_events.lock().unwrap();
+            let sessions = self.inner.sessions.lock().unwrap();
+            let flag = sessions
+                .get(&child)
+                .and_then(|state| state.turn.as_ref())
+                .ok_or_else(|| anyhow::anyhow!("子任务已经结束"))?;
+            flag.store(true, Ordering::SeqCst);
+        }
+        bgtasks::stop_session(self.inner.kernel_id, &child);
+        Ok(())
+    }
+
+    fn request_subagent(
+        &self,
+        session: &str,
+        task: &str,
+        request: SubagentRequest,
+    ) -> anyhow::Result<SubagentDispatch> {
+        if matches!(&request, SubagentRequest::FollowUp(text) if text.trim().is_empty()) {
+            anyhow::bail!("请输入追加指令");
+        }
+        let child = format!("{session}/{task}");
+        let (source, flag) = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            if let Some(state) = sessions.get_mut(&child)
+                && state.accepts_subagent_input
+                && state.turn.as_ref().is_some_and(|flag| !flag.load(Ordering::SeqCst))
+                && let SubagentRequest::FollowUp(text) = &request
+            {
+                state.pending_steer.push_back(claudesktop_core::UserPrompt::text(text));
+                return Ok(SubagentDispatch::Queued);
+            }
+            let state = sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("会话已关闭"))?;
+            if state.turn.is_some() {
+                anyhow::bail!("当前轮还在运行，结束后可重试或续跑");
+            }
+            let source = state
+                .subagents
+                .get(task)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("找不到子任务"))?;
+            let flag = Arc::new(AtomicBool::new(false));
+            state.turn = Some(flag.clone());
+            state.turns += 1;
+            (source, flag)
+        };
+        let inner = self.inner.clone();
+        let worker_session = session.to_owned();
+        let worker_flag = flag.clone();
+        let task = inner.unique_subagent_id(session, None);
+        let worker_task = task.clone();
+        let spawned =
+            std::thread::Builder::new().name("builtin-subagent".into()).spawn(move || {
+                subagent::run_requested(
+                    inner,
+                    &worker_session,
+                    &worker_task,
+                    source,
+                    request,
+                    worker_flag,
+                );
+            });
+        if let Err(error) = spawned {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            if let Some(state) = sessions.get_mut(session)
+                && state.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(turn, &flag))
+            {
+                state.turn = None;
+                state.turns = state.turns.saturating_sub(1);
+            }
+            return Err(error.into());
+        }
+        Ok(SubagentDispatch::Started { task })
     }
 
     fn resolve_permission(&self, request_id: u64, option_id: Option<String>) -> anyhow::Result<()> {
@@ -1870,6 +2108,10 @@ impl Kernel for BuiltinKernel {
         *self.inner.context_windows.lock().unwrap() = windows;
     }
 
+    fn set_max_output_tokens(&self, tokens: HashMap<String, u64>) {
+        *self.inner.max_output_tokens.lock().unwrap() = tokens;
+    }
+
     fn set_no_vision_models(&self, models: Vec<String>) {
         *self.inner.no_vision_models.lock().unwrap() = models;
     }
@@ -1911,6 +2153,7 @@ impl Kernel for BuiltinKernel {
         state.todos = rebuilt.todos;
         // 回退掉的轮次里 `tool_search` 加载的工具也撤掉，和重启后续接看到的一致
         state.loaded_tools = rebuilt.loaded_tools;
+        state.subagents = rebuilt.subagents;
         state.steps_since_todo = 0;
         state.restored = true;
         state.measured = None;
@@ -1977,8 +2220,8 @@ impl Kernel for BuiltinKernel {
 
     /// 会话结束（切走 / 关掉）时把它起的后台命令停掉：模型再也读不到输出了。
     fn close_session(&self, session: &str) {
+        self.inner.cancel_child_runs(session, true);
         bgtasks::stop_session(self.inner.kernel_id, session);
-        self.inner.close_history(session);
     }
 
     fn resume_background(&self, session: &str) -> anyhow::Result<bool> {
@@ -2051,6 +2294,35 @@ mod tests {
         let map: std::collections::HashMap<String, String> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn fallback_output_limits_follow_the_model_family() {
+        assert_eq!(fallback_max_tokens("deepseek-v4.1-flash"), 128_000);
+        assert_eq!(fallback_max_tokens("commandcode-plan/deepseek/deepseek-v4.1-flash"), 128_000);
+        assert_eq!(fallback_max_tokens("deepseek-reasoner"), 64_000);
+        assert_eq!(fallback_max_tokens("deepseek-chat"), 8_192);
+        assert_eq!(fallback_max_tokens("claude-3-5-sonnet"), 8_192);
+        assert_eq!(fallback_max_tokens("claude-3-opus"), 4_096);
+        assert_eq!(fallback_max_tokens("claude-opus-4-5"), 64_000);
+        assert_eq!(fallback_max_tokens("gpt-5.1"), 32_768);
+        // 认不出的保守取 16K
+        assert_eq!(fallback_max_tokens("some-local-7b"), 16_384);
+    }
+
+    /// 输出上限不能把输入顶出窗口：`grok-4.7` 这类「窗口 = 上限」的模型要夹下来。
+    #[test]
+    fn output_limit_is_clamped_to_the_remaining_window() {
+        // 1M 窗口、输入很小：给足 200K
+        assert_eq!(clamp_to_window(Some(1_000_000), 10_000, 200_000), 200_000);
+        // 1M 窗口、输入 800K：余量只剩约 119K（800K × 1.1 + 1024 后的剩余）
+        assert_eq!(clamp_to_window(Some(1_000_000), 800_000, 200_000), 118_976);
+        // 窗口 = 输出上限（grok-4.7）：输入也要留地方
+        assert_eq!(clamp_to_window(Some(256_000), 10_000, 256_000), 243_976);
+        // 夹到 0 以下时至少给 4K（让它报错也比发一个必然 400 的请求强）
+        assert_eq!(clamp_to_window(Some(10_000), 9_000, 200_000), 4_096);
+        // 不知道窗口就不夹
+        assert_eq!(clamp_to_window(None, 900_000, 200_000), 200_000);
     }
 
     #[test]
@@ -2133,7 +2405,11 @@ mod tests {
     #[test]
     fn auto_mode_classifies_with_question_answers_live_and_after_resume() {
         let cwd = std::env::temp_dir();
-        let mut provider = ProviderConfig { model: "test-classifier".into(), ..Default::default() };
+        let mut provider = ProviderConfig {
+            protocol: Protocol::Anthropic,
+            model: "test-classifier".into(),
+            ..Default::default()
+        };
         provider.params.thinking = suggest::short_thinking(provider.protocol, &provider.model);
         let mut config = BuiltinConfig::new(provider.clone(), cwd.clone());
         config.auto_mode =
@@ -2216,6 +2492,11 @@ mod tests {
         assert!(matches!(authorize(&resumed), Verdict::Allow));
         assert_eq!(probe.0.lock().unwrap().last().unwrap(), &live);
 
+        let steer = "只在当前目录检查";
+        inner.push_steered_message(&resumed, steer.into(), Vec::new());
+        assert!(matches!(authorize(&resumed), Verdict::Allow));
+        assert!(probe.0.lock().unwrap().last().unwrap().contains(steer));
+
         records.push(Record::Rewind {
             turn: 0,
             conversation: true,
@@ -2224,7 +2505,9 @@ mod tests {
         });
         kernel.rewind(&resumed, &records).unwrap();
         assert!(matches!(authorize(&resumed), Verdict::AutoDeny { .. }));
-        assert!(!probe.0.lock().unwrap().last().unwrap().contains("ask_user answer"));
+        let calls = probe.0.lock().unwrap();
+        let rewound = calls.last().unwrap();
+        assert!(!rewound.contains("ask_user answer") && !rewound.contains(steer), "{rewound}");
     }
 
     /// 骨架阶段的分节重构必须逐字节等于原来的拼法：节之间用空行连起来，每节自身不带

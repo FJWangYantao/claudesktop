@@ -6,14 +6,13 @@
 //! 不用像侧栏那样维护指纹。反过来，只影响输入区的刷新要用 `ChatApp::refresh_composer`，
 //! 别用 `cx.notify()`，否则又连对话一起重画。
 //! 内容区里的动画（展开、悬停淡入、平滑滚动）通知的是当前 view，也就是内容区自己；
-//! 常驻的循环动画（转圈、呼吸点、扫光）例外，由叠在上面的 `motion::LoopOverlay` 画（见 motion.rs 文件头）。
+//! 双块和扫光由渲染器推进相位，沿用内容区上一帧的排版。
 
-use super::chat::WheelMotion;
+use super::chat::{WheelMotion, wheel_motion_for};
 use super::widgets::edge_fade;
 use super::{ChatApp, motion};
 use crate::model::{ChatItem, ViewMode};
 use crate::session::{ListMetrics, Row, WheelScroll, scroll_handle_fades};
-use crate::settings::WheelMotionPref;
 use crate::theme::rgb;
 use crate::theme::*;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
@@ -33,18 +32,16 @@ pub(crate) struct ContentView {
     token: u64,
     /// 侧问 Pane 的内容区：只画对话流（跳过首页 / 设置 / 审查 / 子任务详情）
     side_chat: bool,
-    /// 这块内容区自己的循环动画位置池（见 `motion::LoopSpots`）
-    spots: motion::LoopSpots,
 }
 
 impl ContentView {
-    pub(super) fn new(app: WeakEntity<ChatApp>, token: u64, spots: motion::LoopSpots) -> Self {
-        Self { app, token, side_chat: false, spots }
+    pub(super) fn new(app: WeakEntity<ChatApp>, token: u64) -> Self {
+        Self { app, token, side_chat: false }
     }
 
     /// 侧问 Pane 的那一份：只画对话流，其他都跳过
-    pub(super) fn side(app: WeakEntity<ChatApp>, token: u64, spots: motion::LoopSpots) -> Self {
-        Self { app, token, side_chat: true, spots }
+    pub(super) fn side(app: WeakEntity<ChatApp>, token: u64) -> Self {
+        Self { app, token, side_chat: true }
     }
 
     /// 绑到另一个会话（多 `ChatPane` 里每块内容区各绑各的；单窗时跟着活跃会话走）
@@ -60,42 +57,35 @@ impl ContentView {
 impl Render for ContentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let token = self.token;
+        let content_view = cx.entity_id();
         let side_chat = self.side_chat;
-        // 构建这一遍时把位置池切到自己这份：别的内容区（第二个 ChatPane）同帧渲染也清不掉它
-        motion::with_loop_spots(&self.spots, || match self.app.upgrade() {
+        match self.app.upgrade() {
             Some(app) => app.update(cx, |app, cx| {
                 // 这一段里 `self.session()` 指向**这块 pane 的会话**（画完还原）；
                 // 侧问模式也只对这一段生效（渲染时机在 ChatPane::render 之后，不能靠外层置位）
                 let previous = app.side_chat_render;
                 app.side_chat_render = side_chat;
-                let out = app.with_active(token, |app| app.render_content(&self.spots, window, cx));
+                let out =
+                    app.with_active(token, |app| app.render_content(content_view, window, cx));
                 app.side_chat_render = previous;
                 out
             }),
             None => div().into_any_element(),
-        })
+        }
     }
 }
 
 impl ChatApp {
     /// 内容区在对话 Pane 里的位置：占满输入区以上的高度（按 style 排版，不按内容量），
-    /// 上面叠着画循环动画的覆盖层。内容区与覆盖层由调用方给（每个 Pane 一份）。
     pub(super) fn content_slot_with(
         &self,
         content: Entity<ContentView>,
-        overlay: Entity<motion::LoopOverlay>,
     ) -> impl IntoElement + use<> {
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(
-                image_cache(self.image_cache.clone())
-                    .size_full()
-                    .child(content.cached(StyleRefinement::default().size_full())),
-            )
-            .child(overlay)
+        div().relative().flex_1().min_h_0().w_full().child(
+            image_cache(self.image_cache.clone())
+                .size_full()
+                .child(content.cached(StyleRefinement::default().size_full())),
+        )
     }
 
     /// 设置页 / 模型清单的平滑滚动（指数逼近，参数见 `motion::WHEEL_*`）；模型清单有独立的内层滚动区。
@@ -223,7 +213,7 @@ impl ChatApp {
     /// 内容区：设置页、首页（问候 + 用量概览）或当前会话的对话列表。
     fn render_content(
         &mut self,
-        spots: &motion::LoopSpots,
+        content_view: EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -251,6 +241,7 @@ impl ChatApp {
         if !side_chat && self.settings_open {
             // 对话这会儿没在画：滚轮余量作废，别等关了设置再补上几秒前的那几格
             self.sessions[self.active].wheel = None;
+            self.task_view.clear_motion();
             self.step_settings_wheel(window);
             return v_flex().size_full().child(self.render_settings(window, cx)).into_any_element();
         }
@@ -283,12 +274,15 @@ impl ChatApp {
         }
         // 点开了子任务：详情页占内容区；那个子任务已经不在了（回退过）就回到对话
         if !side_chat && let Some(task) = self.sessions[active].viewing_task.clone() {
-            if let Some(page) = self.render_task_page(&task, window, cx) {
+            if let Some(page) = self.render_task_page(&task, content_view, window, cx) {
                 // 对话这会儿没在画，滚轮余量作废
                 self.sessions[active].wheel = None;
                 return page;
             }
             self.sessions[active].viewing_task = None;
+        }
+        if !side_chat {
+            self.task_view.clear_motion();
         }
         // 审查这一轮的改动：同样占内容区；会话换了、发了新消息、又跑起来了就回到对话
         if !side_chat && self.review_open() {
@@ -406,7 +400,7 @@ impl ChatApp {
                             this.transcript_scrolling = false;
                             this.scrolling_until = None;
                             if this.hovered_msg.is_some() {
-                                this.content_view.update(cx, |_, cx| cx.notify());
+                                App::notify(cx, content_view);
                             }
                         }
                     });
@@ -414,43 +408,13 @@ impl ChatApp {
             }
         }
         let state = self.sessions[active].list.clone();
-        let scrollbar = Scrollbar::vertical(&state).mode(ScrollbarMode::Scrolling);
-        let scrollbar = if !side_chat
-            && self.focused_chat == Some(self.sessions[active].token)
-            && self.window_handle.window_id() == window.window_handle().window_id()
-            && self.right_panel_controls()
-        {
-            // 跨过右侧 dock 绘制；纵向仍取本帧对话视口，输入框增高时拖动范围也跟着缩短。
-            deferred(
-                canvas(
-                    move |bounds, window, cx| {
-                        let origin = point(
-                            window.viewport_size().width - TRANSCRIPT_SCROLLBAR_WIDTH,
-                            bounds.top(),
-                        );
-                        let size = size(TRANSCRIPT_SCROLLBAR_WIDTH, bounds.size.height);
-                        let mut bar = scrollbar.viewport_from_layout().into_any_element();
-                        bar.prepaint_as_root(origin, size.into(), window, cx);
-                        bar
-                    },
-                    |_, mut bar, window, cx| bar.paint(window, cx),
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .into_any_element()
-        } else {
-            scrollbar.into_any_element()
-        };
-        // 列表在布局时才构建可见行，此时外层渲染已结束。每行沿用所属面板的会话和动画位置池。
+        let scrollbar = self.render_content_scrollbar(&state, side_chat, window);
+        // 列表在布局时才构建可见行，此时外层渲染已结束。每行沿用所属面板的会话。
         let token = self.sessions[active].token;
-        let spots = spots.clone();
         let scroll = list(
             state,
             cx.processor(move |this, ix, window, cx| {
-                spots.with_current(|| {
-                    this.with_active(token, |app| app.transcript_row(ix, view, window, cx))
-                })
+                this.with_active(token, |app| app.transcript_row(ix, view, window, cx))
             }),
         )
         .flex_1()
@@ -475,16 +439,24 @@ impl ChatApp {
                 let on_click = app.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                     if phase.capture() && click_area.contains(&event.position) {
-                        let _ = on_click.update(cx, |this, cx| {
-                            this.hover_settle_task = None;
-                            let cooling_down = this.scrolling_until.take().is_some();
-                            let wheel = this.sessions[this.active].wheel.take().is_some();
-                            let jump = this.jump.take().is_some();
-                            if wheel || jump || cooling_down {
-                                this.transcript_scrolling = false;
-                                this.content_view.update(cx, |_, cx| cx.notify());
-                            }
-                        });
+                        let stopped = on_click
+                            .update(cx, |this, _| {
+                                this.with_active(token, |this| {
+                                    this.hover_settle_task = None;
+                                    let cooling_down = this.scrolling_until.take().is_some();
+                                    let wheel = this.sessions[this.active].wheel.take().is_some();
+                                    let jump = this.jump.take().is_some();
+                                    let stopped = wheel || jump || cooling_down;
+                                    if stopped {
+                                        this.transcript_scrolling = false;
+                                    }
+                                    stopped
+                                })
+                            })
+                            .unwrap_or(false);
+                        if stopped {
+                            cx.notify(content_view);
+                        }
                     }
                 });
                 window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
@@ -501,44 +473,46 @@ impl ChatApp {
                     let pos = event.position;
                     let handled = app
                         .update(cx, |this, cx| {
-                            let motion = match this.settings.wheel_motion {
-                                _ if precise => WheelMotion::Direct,
-                                WheelMotionPref::Off => WheelMotion::Direct,
-                                WheelMotionPref::Short => WheelMotion::Short,
-                                WheelMotionPref::Smooth => WheelMotion::Smooth,
-                                WheelMotionPref::Follow if cx.reduce_motion() => {
+                            this.with_active(token, |this| {
+                                let motion = if side_chat {
                                     WheelMotion::Direct
+                                } else {
+                                    wheel_motion_for(
+                                        this.settings.wheel_motion,
+                                        precise,
+                                        cx.reduce_motion(),
+                                    )
+                                };
+                                let rest = this.scroll_tool_output(pos, dy);
+                                // 短程档三行一格走 64 逻辑像素。只缩短正文收到的位移。
+                                let outer = if motion == WheelMotion::Short {
+                                    rest * (px(64. / 3.) / line)
+                                } else {
+                                    rest
+                                };
+                                if crate::session::wheel_trace::enabled() {
+                                    crate::session::wheel_trace::record(
+                                        "input",
+                                        serde_json::json!({
+                                            "session": token,
+                                            "dy": (-dy).as_f32(),
+                                            "nested": (rest - dy).as_f32(),
+                                            "outer": (-outer).as_f32(),
+                                            "precise": event.delta.precise(),
+                                            "direct": motion == WheelMotion::Direct,
+                                            "short": motion == WheelMotion::Short,
+                                        }),
+                                    );
                                 }
-                                WheelMotionPref::Follow => WheelMotion::Smooth,
-                            };
-                            let rest = this.scroll_tool_output(pos, dy, cx);
-                            // 短程档三行一格走 64 逻辑像素。只缩短正文收到的位移。
-                            let outer = if motion == WheelMotion::Short {
-                                rest * (px(64. / 3.) / line)
-                            } else {
-                                rest
-                            };
-                            if crate::session::wheel_trace::enabled() {
-                                crate::session::wheel_trace::record(
-                                    "input",
-                                    serde_json::json!({
-                                        "session": this.sessions[this.active].token,
-                                        "dy": (-dy).as_f32(),
-                                        "nested": (rest - dy).as_f32(),
-                                        "outer": (-outer).as_f32(),
-                                        "precise": event.delta.precise(),
-                                        "direct": motion == WheelMotion::Direct,
-                                        "short": motion == WheelMotion::Short,
-                                    }),
-                                );
-                            }
-                            if outer != px(0.) {
-                                this.wheel_by(-outer, motion, cx);
-                            }
-                            true
+                                if outer != px(0.) {
+                                    this.wheel_by(-outer, motion);
+                                }
+                            })
                         })
-                        .unwrap_or(false);
+                        .is_ok();
                     if handled {
+                        // 恢复布局时会重建内容区，只让收到滚轮的实体失效。
+                        cx.notify(content_view);
                         cx.stop_propagation();
                     }
                 });
@@ -649,5 +623,41 @@ impl ChatApp {
             _ => row,
         };
         div().w_full().child(content).into_any_element()
+    }
+
+    /// 内容区竖向滚动条（主对话和子任务详情页共用；右侧停靠面板开着时跨过 dock 贴窗口右缘）。
+    pub(super) fn render_content_scrollbar(
+        &self,
+        state: &ListState,
+        side_chat: bool,
+        window: &mut Window,
+    ) -> AnyElement {
+        let scrollbar = Scrollbar::vertical(state).mode(ScrollbarMode::Scrolling);
+        if !side_chat
+            && self.focused_chat == Some(self.session().token)
+            && self.window_handle.window_id() == window.window_handle().window_id()
+            && self.right_panel_controls()
+        {
+            deferred(
+                canvas(
+                    move |bounds, window, cx| {
+                        let origin = point(
+                            window.viewport_size().width - TRANSCRIPT_SCROLLBAR_WIDTH,
+                            bounds.top(),
+                        );
+                        let size = size(TRANSCRIPT_SCROLLBAR_WIDTH, bounds.size.height);
+                        let mut bar = scrollbar.viewport_from_layout().into_any_element();
+                        bar.prepaint_as_root(origin, size.into(), window, cx);
+                        bar
+                    },
+                    |_, mut bar, window, cx| bar.paint(window, cx),
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+        } else {
+            scrollbar.into_any_element()
+        }
     }
 }

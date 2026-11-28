@@ -173,19 +173,15 @@ Tooltip / Switch / Tabs / theme / virtual_list / chart / dock 等 60 余个模�
   不在 `ChatApp` 键上下文下，派发的动作收不到。
 - **快捷键提示**：用 `ChatApp::kbd(KEY)`（gpui-kit `Kbd`），按键串取 `keys.rs` 里和绑定共用的常量，不写死文案。
 - **动效**一律走 `app/motion.rs`（都遵守「减少动态效果」= 系统「动画效果」或设置页「动画」）：
-  - 「进行中」使用统一的弹性双块 `motion::spinner()`（`canvas` + `paint_quad` 画两块圆角方块）和少量线性状态图标；
-    不使用卡通形象或品牌 Logo；左上角标题为「Kimi Code」，运行状态使用线性图标或统一双块。
-    思考中和底部进行中状态行的扫光用 `shimmer_text()`（按像素分档着色）。
-    内容区里的转圈和扫光只是占位格（prepaint 记位置），由叠在内容区上的 `motion::LoopOverlay` 画，节拍器只重画它、不重画整页对话；
-    侧栏运行中会话行用闪烁圆点（占位格记窗口坐标，由 `SidebarSpinners` 的 `canvas` 调 `motion::paint_pulse_dot` 绘制），其余内容区外小覆盖层（`bgtasks_view` / `composer`）用 `spinner_in_place`。
-    转圈换成结果图标用 `motion::settle` 淡入。**不用** gpui-kit 的 `Spinner` / `ShimmerText`：
-    动画每帧都要重画它所在的整个 view，这两个按满帧率重画 `ChatApp`（实测回合中单核 50%+）；
-    motion 版相位按全局时钟算，节拍器按 60 帧（16ms）跑。双块一个 3.2 秒一圈、8 个半步：
+  - 「进行中」用统一的弹性双块 `motion::spinner()`，思考中和底部状态行用 `shimmer_text()`，
+    侧栏运行中会话行用呼吸点。它们都提交为 Scene 图元，沿用所在视图的层级、裁切和滚动坐标。
+    字形沿用普通文本的排版与图集，每个字形只提交一次。D3D11 根据单调时钟在着色器里更新色彩和形状；
+    场景不变时直接呈现现有 Scene 和实例缓冲。动画消失、被裁掉或关掉后停止这种呈现。
+    双块一个 3.2 秒一圈、8 个半步：
     伸出去贴满一条边、顿一下、收回下一个角位（每步前 78% 位移、后 22% 定格），主块顺时针、
     副块是同一轨迹错开半圈（4 个半步），所以两块永远在对角、都在动，首尾相位完全一致，透明度不跳；
     两块几何上永不重叠，副块用 0.52 的同色透明度。圆角按短边取 0.28，伸长的条也不会被拉成胶囊。
-    绘制时按全局时钟取相位；限帧间隔从上一次发出重画通知（`LAST_LOOP_TICK`）算起，命令预览的布局耗时不会挤掉下一拍。
-    虚拟列表在布局阶段构建可见行；行回调需要重新绑定面板的会话与动画位置池，每次整块内容重建时才清空位置池。
+    转圈换成结果图标用 `motion::settle` 淡入。
   - 展开 / 收起：`reveal_progress(id, open, ..)` 拿弹簧进度，内容 `progress > 0` 时包进 `Reveal::new(id, progress, ..)`；
     列表里的一步**即使进度已是 1.0 也一直挂着 `Reveal`**（它要量过一次高度，收起首帧才不按 0 高塌一下）；
     自动收起（新行涌入、正文到达）用 `reveal_progress_when(.., animate=false)` 直接落位，
@@ -235,12 +231,10 @@ Tooltip / Switch / Tabs / theme / virtual_list / chart / dock 等 60 余个模�
   新增对话行状态时记得把它并进 `sync_sidebar` 的指纹。
   无头验收：`CLAUDESKTOP_OPEN=sidebar-project|sidebar-time` 切分组方式截图，
   加 `:flow` 走一遍添加 / 移除项目并断言。
-- **侧栏是缓存 view**（`SidebarView`，`.cached()`）：侧栏要显示新状态时，把它并进 `sync_sidebar` 的指纹，
-  否则侧栏不会跟着变。侧栏里会动的东西（运行中会话的闪烁圆点）不画在侧栏里，见 `sidebar.rs` 文件头。
+- **侧栏是缓存 view**（`SidebarView`，`.cached()`）：侧栏要显示新状态时，把它并进 `sync_sidebar` 的指纹。
 - **输入框上方的内容区也是缓存 view**（`ContentView`，见 `content.rs`）：`ChatApp` 每次 `cx.notify()` 都让它重画，
   打字时只有输入区重画。所以**只影响输入区的刷新**（补全、发送键、聚焦边框）用 `ChatApp::refresh_composer`，
-  不用 `cx.notify()`；画在 `ChatApp` 里的循环动画要包成单独的小 view（如侧栏闪烁圆点的 `SidebarSpinners`），
-  否则节拍器每拍通知 `ChatApp`，内容区跟着重画。
+  不用 `cx.notify()`。输入框随指针移动的棱镜边框也只通知自己的 view。
 
 ### gpui-kit 踩坑备忘
 
@@ -255,7 +249,7 @@ Tooltip / Switch / Tabs / theme / virtual_list / chart / dock 等 60 余个模�
   `.cached()` 的 view 在自己重画时会让里面嵌套的缓存 view 全部重画（`window.refreshing`），**嵌套缓存没用**。
   缓存 view 要定尺寸（从 style 排版，不按内容量），按内容长高的区域（输入框）缓存不了。
 - **`Animation::with_max_fps` 在 Windows 上不准**：靠计时器排下一帧，计时器按 15.6ms 一档取整再等垂直同步，
-  要 30 帧实际 21~25 帧，还和别的动画错开多出重画。限帧用 `motion.rs` 的节拍器（`on_next_frame` 数帧）。
+  要 30 帧实际 21~25 帧，还和别的动画错开多出重画。常驻纯装饰动效优先走渲染器的合成节拍。
 - `MotionReveal`（gpui-base）首次出现、还没量过高度时按 0 高排一帧，在虚拟列表里会跳；用 `motion::Reveal`。
 - **滚一格就重画整个 view、重排整页**（不是虚拟列表的滚动区）：所以滚动区里每帧要排的东西得便宜。
   内容宽度不定时 taffy 会按不同约束把整页来回排好几遍，用 `widgets.rs` 的 `MeasuredWidth` 给内容定宽；

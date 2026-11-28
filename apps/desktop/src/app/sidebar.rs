@@ -9,15 +9,12 @@
 //! （[`visible_members`]），当前 / 运行中 / 待查看的会话折叠了也照常露出来。
 //! 用不着又不想删的会话可以归档：收进列表末尾的「已归档」组（默认收起，元信息里记 `archived`）。
 //!
-//! 侧栏是独立的缓存 view（[`SidebarView`]）：对话区的转圈、流式输出每帧都在重画 `ChatApp`，
+//! 侧栏是独立的缓存 view（[`SidebarView`]）：流式输出时 `ChatApp` 会频繁重画，
 //! 侧栏几十行会话每行约 0.1ms，一起重画就是好几毫秒。缓存后只在侧栏用到的状态变了时重画
 //! （`ChatApp::render` 每帧比一次指纹，见 [`ChatApp::sync_sidebar`]）。
 //! 新加侧栏要显示的状态时，记得把它并进 `sync_sidebar` 的指纹，否则侧栏不会跟着变。
 //!
-//! 运行中那行的闪烁圆点不画在侧栏里（它每拍都要重画，会把整个侧栏一起带上——缓存 view 重画时
-//! 里面嵌套的缓存 view 也不复用），而是行里只留个占位、记下窗口坐标，由叠在上面的小 view
-//! [`SidebarSpinners`] 在 `canvas` 里直接按窗口坐标画（避免受顶栏 `CHROME_H` 偏移）。
-//! 它不画在 `ChatApp` 里：节拍器通知 `ChatApp` 会连内容区一起重画（见 content.rs）。
+//! 运行中圆点由 [`SidebarSpinners`] 按记录的坐标提交给渲染器，跟随侧栏开合平移和裁切。
 
 use super::chrome::CHROME_H;
 use super::menu::{MenuList, menu_item, menu_panel};
@@ -203,25 +200,17 @@ impl Render for SidebarSpinners {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let app = self.app.clone();
         canvas(
-            move |_, window, cx| {
-                let spots = app
-                    .upgrade()
-                    .map(|app| app.read(cx).sidebar_spinner_spots())
-                    .unwrap_or_default();
-                if !spots.is_empty() {
-                    motion::request_loop_tick(window);
-                }
-                spots
+            move |_, _, cx| {
+                app.upgrade().map(|app| app.read(cx).sidebar_spinner_spots()).unwrap_or_default()
             },
             |_, spots, window, _| {
                 if spots.is_empty() {
                     return;
                 }
-                let phase = motion::pulse_dot_phase();
                 let color = rgb(CORAL);
                 for (bounds, clip) in spots {
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                        motion::paint_pulse_dot(bounds, phase, color, window);
+                        motion::paint_pulse_dot(bounds, color, window);
                     });
                 }
             },

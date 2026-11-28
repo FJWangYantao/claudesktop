@@ -468,6 +468,9 @@ impl super::Inner {
 
     pub(crate) fn close_history(&self, session: &str) {
         let state = self.sessions.lock().unwrap().remove(session);
+        if let Some(flag) = state.as_ref().and_then(|state| state.turn.as_ref()) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let (Some(state), Some(root)) = (state, self.hibernation_dir.clone()) else {
             return;
         };

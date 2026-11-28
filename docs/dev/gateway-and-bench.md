@@ -19,6 +19,8 @@
   `CLAUDESKTOP_MEM_REPORT=1` 让 30 秒回收周期打一行 `[mem]`（各会话显示数据保留字节、
   资源登记表条数 / 字节 / 挤到磁盘缓存的条数，冷会话回收时另有 `session_evict` 行）。
   无头测量要保持窗口时用 `CLAUDESKTOP_SCREENSHOT_HOLD_MS=<毫秒>`（仅截图构建）；手动绘制必须 `window.draw(cx).clear(cx)` 清掉帧 arena。
+  用 `CLAUDESKTOP_OPEN=live-preview:parallel`、`CLAUDESKTOP_SCREENSHOT=<首帧 PNG>` 和
+  `CLAUDESKTOP_LOADING_COMPARE=<第二帧 PNG>` 可在隐藏窗口捕捉同一场景的两个动画相位，检查双块和扫光不经重新布局也会更新。
   自研休眠完整验收：release + `headless-screenshot` 后跑 `node tools/hibernate-bench.mjs --mode=all`
   （默认 50 会话、3 轮交替 A/B + 1800 秒混合；`--mode=smoke --sessions=4` 快查）。隔离数据 / 本地模拟端点 / 隐藏窗口，
   `CLAUDESKTOP_HIBERNATE_BENCH` 是仅截图构建可用的文件控制入口；采样按精确 PID，PB 峰值读 Windows 保存值，原始结果在 `.claudesktop/bench/`。

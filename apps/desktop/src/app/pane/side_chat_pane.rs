@@ -11,7 +11,6 @@
 use super::{ClaudesktopPane, PaneKind};
 use crate::app::ChatApp;
 use crate::app::content::ContentView;
-use crate::app::motion::{LoopOverlay, LoopSpots};
 use crate::theme::rgb;
 use crate::theme::*;
 use gpui_base::dock::{Panel, PanelEvent, PanelState};
@@ -27,7 +26,6 @@ pub(crate) struct SideChatPane {
     session: u64,
     focus_handle: FocusHandle,
     content: Entity<ContentView>,
-    overlay: Entity<LoopOverlay>,
     /// 这块 Pane 自己的输入框（不抢主窗那份）
     input: Entity<InputState>,
 }
@@ -61,13 +59,11 @@ impl SideChatPane {
         cx: &mut Context<Self>,
     ) -> Self {
         super::follow_hub(app.clone(), cx);
-        let spots = LoopSpots::new();
-        let content = cx.new(|_| ContentView::side(app.clone(), session, spots.clone()));
-        let overlay = cx.new(|_| LoopOverlay::new(spots));
+        let content = cx.new(|_| ContentView::side(app.clone(), session));
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("围绕主会话提问…"));
         // 回车即发送（和底栏的箭头按钮等价）
         subscribe_side_chat_enter(&input, session, window, cx);
-        Self { app, session, focus_handle: cx.focus_handle(), content, overlay, input }
+        Self { app, session, focus_handle: cx.focus_handle(), content, input }
     }
 
     /// 这块 Pane 的内容区（`observe_self` 里要通知它重画，见 `ChatApp::new`）
@@ -149,9 +145,8 @@ impl Render for SideChatPane {
         };
         let session = self.session;
         let content = self.content.clone();
-        let overlay = self.overlay.clone();
         let input = self.input.clone();
-        app.update(cx, |app, cx| app.render_side_chat(session, content, overlay, input, window, cx))
+        app.update(cx, |app, cx| app.render_side_chat(session, content, input, window, cx))
     }
 }
 
@@ -256,12 +251,11 @@ impl ChatApp {
         &mut self,
         session: u64,
         content: Entity<ContentView>,
-        overlay: Entity<LoopOverlay>,
         input: Entity<InputState>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let body = self.with_active(session, |app| app.content_slot_with(content, overlay));
+        let body = self.with_active(session, |app| app.content_slot_with(content));
         let busy = self.index_of_token(session).is_some_and(|idx| self.sessions[idx].busy);
         let send =
             div()

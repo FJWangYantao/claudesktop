@@ -3,6 +3,8 @@
 > 本文件从根 `AGENTS.md` 拆出（2026-11）。改 `crates/core/src/acp.rs` 或界面里的
 > ACP 相关面板（登录、提问、子任务）前先读这里。条目逐字搬过来。
 
+- **ACP 子会话**使用锁定版本的 `unstable_subagents` 能力。先按 `SubagentUpdate` 建立归属，再把子会话事件和审批归到父会话的子任务卡。会话间消息按消息 ID 更新。ACP 子会话可以在主轮结束后继续运行，只有明确声明 `cancel` 的子会话会显示独立停止操作。
+
 - **ACP 工具内容与文件委托**：`content` 和 `rawOutput` 是两条通道，分别落到 `ToolCallContent` 和
   `ToolCallUpdated`，不能让后到的原始输出覆盖资源文本；图片走 `ToolCallImages` + 资源表，Diff 走
   `ToolCallDiff` 并持久化。带 Diff 的工具卡也要画结构化内容和图片，图片数量进行高指纹。

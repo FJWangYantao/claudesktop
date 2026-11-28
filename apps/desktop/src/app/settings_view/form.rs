@@ -180,6 +180,7 @@ impl ChatApp {
             for p in &mut b.profiles {
                 p.models.clear();
                 p.context_windows.clear();
+                p.max_output_tokens.clear();
             }
             b
         };
@@ -588,14 +589,15 @@ impl ChatApp {
         self.start_fetch_models(if from_form { Fetch::Form } else { Fetch::Menu }, cx);
     }
 
-    /// 一轮结束或切到一个会话时：自研内核报告过上下文用量、但还不知道当前模型的窗口大小，
-    /// 就悄悄取一次模型列表（窗口大小随列表缓存在档案里）。每次启动最多试一次，失败不提示。
+    /// 一轮结束或切到一个会话时：自研内核报告过上下文用量、但还不知道当前模型的窗口大小
+    /// （或旧档案还没存下输出上限），就悄悄取一次模型列表。每次启动最多试一次，失败不提示。
     pub(crate) fn probe_context_window(&mut self, idx: usize, cx: &mut Context<Self>) {
         let s = &self.sessions[idx];
         if self.context_probed
             || s.kernel != KernelChoice::Builtin
             || s.context_tokens == 0
-            || self.settings.builtin.context_window(&s.model_label).is_some()
+            || (self.settings.builtin.context_window(&s.model_label).is_some()
+                && self.settings.builtin.output_limit(&s.model_label).is_some())
         {
             return;
         }
@@ -675,8 +677,13 @@ impl ChatApp {
                             if let Some(kernel) =
                                 &app.kernel_of(&KernelChoice::Builtin)
                             {
-                                let windows = &app.settings.builtin.current().context_windows;
-                                kernel.set_context_windows(windows.clone().into_iter().collect());
+                                let profile = app.settings.builtin.current();
+                                kernel.set_context_windows(
+                                    profile.context_windows.clone().into_iter().collect(),
+                                );
+                                kernel.set_max_output_tokens(
+                                    profile.max_output_tokens.clone().into_iter().collect(),
+                                );
                             }
                         }
                     }
@@ -855,12 +862,12 @@ impl ChatApp {
                                 if saved == app.settings.builtin.active
                                     && let Some(kernel) = app.kernel_of(&KernelChoice::Builtin)
                                 {
+                                    let profile = &app.settings.builtin.profiles[saved];
                                     kernel.set_context_windows(
-                                        app.settings.builtin.profiles[saved]
-                                            .context_windows
-                                            .clone()
-                                            .into_iter()
-                                            .collect(),
+                                        profile.context_windows.clone().into_iter().collect(),
+                                    );
+                                    kernel.set_max_output_tokens(
+                                        profile.max_output_tokens.clone().into_iter().collect(),
                                     );
                                 }
                             }

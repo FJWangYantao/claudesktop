@@ -47,6 +47,8 @@ struct Task {
     command: String,
     /// 会话 ID：界面上按会话分组，会话换了就不显示别的会话的任务
     session: String,
+    /// 起命令的子会话，用于限制同批子任务的访问并在取消时收尾。
+    child_session: Option<String>,
     /// 起它的内核（同时有几个内核时事件只发给自己的）
     kernel: u64,
     started: Instant,
@@ -256,7 +258,11 @@ pub fn start(
     command: &str,
     cwd: &std::path::Path,
     followup: Option<Followup>,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    if stopped() {
+        return Err("cancelled".into());
+    }
     let mut child = crate::tools::background_command(command)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -300,11 +306,16 @@ pub fn start(
         *next += 1;
         id
     };
-    let (kernel, session) = CURRENT.with(|c| c.borrow().clone());
+    let (kernel, launcher) = CURRENT.with(|c| c.borrow().clone());
+    let (session, child_session) = match crate::subagent::split_id(&launcher) {
+        Some((parent, _)) => (parent.to_string(), Some(launcher)),
+        None => (launcher, None),
+    };
     let task = Arc::new(Task {
         id: id.clone(),
         command: command.to_string(),
         session,
+        child_session,
         kernel,
         started: Instant::now(),
         child: child.clone(),
@@ -318,6 +329,11 @@ pub fn start(
     let watch = task;
     {
         let mut tasks = table().tasks.lock().unwrap();
+        if stopped() {
+            drop(tasks);
+            crate::tools::kill_tree(&mut child.lock().unwrap());
+            return Err("cancelled".into());
+        }
         // 表满：先丢最早的已完成任务
         if tasks.len() >= MAX_TASKS {
             let done = tasks
@@ -481,12 +497,12 @@ pub fn cancel_followup(id: &str) -> bool {
     true
 }
 
-/// 这个会话（含它的子会话）是否还有运行中的后台命令。
+/// 这个会话是否还有运行中的后台命令，包含子任务交接给它的命令。
 pub fn has_running(kernel: u64, session: &str) -> bool {
     table().tasks.lock().unwrap().values().any(|task| {
-        let owned = task.session == session
-            || task.session.strip_prefix(session).is_some_and(|rest| rest.starts_with('/'));
-        task.kernel == kernel && owned && *task.state.lock().unwrap() == State::Running
+        task.kernel == kernel
+            && task.session == session
+            && *task.state.lock().unwrap() == State::Running
     })
 }
 
@@ -497,7 +513,10 @@ pub fn stop_session(kernel: u64, session: &str) {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, t)| t.kernel == kernel && t.session == session)
+        .filter(|(_, t)| {
+            t.kernel == kernel
+                && (t.session == session || t.child_session.as_deref() == Some(session))
+        })
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
@@ -581,7 +600,9 @@ fn owned(id: &str) -> Result<Arc<Task>, String> {
         .filter(|t| {
             CURRENT.with(|c| {
                 let owner = c.borrow();
-                t.kernel == owner.0 && t.session == owner.1
+                t.kernel == owner.0
+                    && (t.session == owner.1
+                        || t.child_session.as_deref() == Some(owner.1.as_str()))
             })
         })
         .ok_or_else(|| format!("本会话没有这个后台任务：{id}"))

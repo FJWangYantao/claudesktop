@@ -1,11 +1,5 @@
 //! 后台任务的界面：输入区顶盖的停靠条、顶栏的状态胶囊与它的弹层。
 //!
-//! 两条硬约束（见 `docs/dev/gpui-ui.md`）：
-//! ① 转圈放在自己的小 view（[`BgSpinner`]）里：每帧只重画那 12px，不驱动 `ChatApp`
-//!    和正文区重画；停靠条不在内容区里，不能用 `motion::spinner()`（它靠 `LoopOverlay` 画）。
-//! ② 只有真的影响这一块时才 `refresh_composer`（只重画输入区），运行中的任务有无翻转才
-//!    `sync_sidebar`；不要在这里无脑 `cx.notify()`。
-//!
 //! 数据来自内核的整表快照（`KernelEvent::BackgroundTasks`）。任务的秒数用本地锚点走
 //! （内核只在有输出时才刷新快照）；任务结束后先停靠 4 秒，对话里另有永久回执。
 
@@ -120,15 +114,6 @@ pub(super) struct BgLinger {
     pub until: Instant,
 }
 
-/// 停靠条里那个 12px 的转圈：自己一个 view，每帧只重画自己。
-pub(crate) struct BgSpinner;
-
-impl Render for BgSpinner {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        super::motion::spinner_in_place()
-    }
-}
-
 /// 顶栏胶囊的弹层内容：独立 entity，`ChatApp` 或输入框变了才跟着重画。
 pub(super) struct BgTasksContent {
     app: Entity<ChatApp>,
@@ -189,20 +174,15 @@ impl ChatApp {
             .collect()
     }
 
-    /// 侧栏用：这个会话（含子会话）还有没有在跑的后台命令。
+    /// 侧栏用：这个会话还有没有在跑的后台命令，包含子任务交接过来的命令。
     pub(crate) fn session_has_running_bg(&self, idx: usize) -> bool {
         let Some(session) = self.sessions.get(idx) else { return false };
         let Some(id) = session.acp_id.as_deref() else { return false };
         let key = session.kernel.key();
-        self.kernels.iter().filter(|(slot_key, _)| *slot_key == key).any(|(_, slot)| {
-            slot.tasks.iter().any(|task| {
-                // 子会话用 `父/子` 的写法认（和 `bgtasks::has_running` 一致），
-                // 不能只 `starts_with`：`…-10` 会被当成 `…-1` 的子会话
-                task.running
-                    && (task.session == id
-                        || task.session.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')))
-            })
-        })
+        self.kernels
+            .iter()
+            .filter(|(slot_key, _)| *slot_key == key)
+            .any(|(_, slot)| slot.tasks.iter().any(|task| task.running && task.session == id))
     }
 
     /// 收到新快照后更新本地状态；返回侧栏是否需要重画（有会话的运行中状态翻转）。
@@ -325,7 +305,7 @@ impl ChatApp {
                 .min_w_0()
                 .px_2p5()
                 .py_1()
-                .when(running > 0, |d| d.child(self.bg_spinner.clone()))
+                .when(running > 0, |d| d.child(super::motion::spinner()))
                 .when(running == 0, |d| d.child(Icon::new(icon).size_3().text_color(rgb(color))))
                 .child(
                     div()

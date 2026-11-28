@@ -230,6 +230,10 @@ impl Record {
                 | KernelEvent::ToolCallContent { .. }
                 | KernelEvent::SubagentStarted { .. }
                 | KernelEvent::SubagentChunk { .. }
+                | KernelEvent::SubagentInstruction { .. }
+                | KernelEvent::SubagentActivityChanged { .. }
+                | KernelEvent::SubagentMessage { .. }
+                | KernelEvent::SubagentFinished { .. }
                 | KernelEvent::PlanReplaced { .. }
                 | KernelEvent::PermissionAuto { .. }
                 | KernelEvent::PermissionRequest { .. }
@@ -444,7 +448,10 @@ impl SessionLog {
 
     /// 与合并中的块同类则并入，返回合并后长度。
     fn try_merge(&mut self, event: &KernelEvent) -> Option<usize> {
-        use KernelEvent::{AgentMessageChunk as M, AgentThoughtChunk as T, SubagentChunk as S};
+        use KernelEvent::{
+            AgentMessageChunk as M, AgentThoughtChunk as T, SubagentChunk as S,
+            SubagentMessage as D,
+        };
         match (self.pending.as_mut()?, event) {
             (M { text: buf }, M { text }) | (T { text: buf }, T { text }) => {
                 buf.push_str(text);
@@ -454,6 +461,13 @@ impl SessionLog {
             (S { task: a, text: buf, thought: x }, S { task: b, text, thought: y })
                 if a == b && x == y =>
             {
+                buf.push_str(text);
+                Some(buf.len())
+            }
+            (
+                D { task: a, message: i, from_parent: x, text: buf, .. },
+                D { task: b, message: j, from_parent: y, text, append: true },
+            ) if a == b && i == j && x == y => {
                 buf.push_str(text);
                 Some(buf.len())
             }
@@ -536,6 +550,7 @@ fn is_chunk(event: &KernelEvent) -> bool {
         KernelEvent::AgentMessageChunk { .. }
             | KernelEvent::AgentThoughtChunk { .. }
             | KernelEvent::SubagentChunk { .. }
+            | KernelEvent::SubagentMessage { .. }
     )
 }
 

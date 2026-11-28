@@ -56,6 +56,12 @@ pub enum Color {
     Heat2,
     Heat3,
     Heat4,
+    /// 上下文悬停卡的五类点阵：系统提示词 / 工具 / 文件 / 对话 / 记忆
+    CtxSystem,
+    CtxTools,
+    CtxFiles,
+    CtxConversation,
+    CtxMemory,
     Green,
     Red,
     Danger,
@@ -97,6 +103,11 @@ pub struct Palette {
     pub heat2: Shade,
     pub heat3: Shade,
     pub heat4: Shade,
+    pub ctx_system: Shade,
+    pub ctx_tools: Shade,
+    pub ctx_files: Shade,
+    pub ctx_conversation: Shade,
+    pub ctx_memory: Shade,
     pub green: Shade,
     pub red: Shade,
     pub danger: Shade,
@@ -139,6 +150,11 @@ impl Palette {
             Color::Heat2 => self.heat2,
             Color::Heat3 => self.heat3,
             Color::Heat4 => self.heat4,
+            Color::CtxSystem => self.ctx_system,
+            Color::CtxTools => self.ctx_tools,
+            Color::CtxFiles => self.ctx_files,
+            Color::CtxConversation => self.ctx_conversation,
+            Color::CtxMemory => self.ctx_memory,
             Color::Green => self.green,
             Color::Red => self.red,
             Color::Danger => self.danger,
@@ -181,6 +197,11 @@ const KIMI: Palette = Palette {
     heat2: s(0xB8DAFF, 0x183D66),
     heat3: s(0x6BB0FF, 0x1A5FB4),
     heat4: s(0x1783FF, 0x3B9AFF),
+    ctx_system: s(0xD06B8A, 0xE08CA6),
+    ctx_tools: s(0x6C5CE7, 0x9585FF),
+    ctx_files: s(0x2E9E5B, 0x4FC97F),
+    ctx_conversation: s(0x1783FF, 0x3B9AFF),
+    ctx_memory: s(0xC98A1B, 0xE0AA4A),
     green: s(0x0E7A38, 0x3FB950),
     red: s(0xC0392B, 0xF85149),
     danger: s(0xC0392B, 0xDA3633),
@@ -221,6 +242,11 @@ const WARM: Palette = Palette {
     heat2: s(0xEBB39C, 0x7A4632),
     heat3: s(0xD97757, 0xB85F42),
     heat4: s(0xAE5236, 0xE3866A),
+    ctx_system: s(0xB0526F, 0xE08CA6),
+    ctx_tools: s(0x7A5AA6, 0xB49BDA),
+    ctx_files: s(0x6B8F52, 0xA8C98C),
+    ctx_conversation: s(0xC4693F, 0xE0895F),
+    ctx_memory: s(0xB58927, 0xE0B45C),
     green: s(0x7A9A65, 0x94B07E),
     red: s(0xC0504D, 0xE5726C),
     danger: s(0xC0504D, 0xB8433F),
@@ -426,6 +452,11 @@ const GITHUB: Palette = Palette {
     heat2: s(0x40C463, 0x006D32),
     heat3: s(0x30A14E, 0x26A641),
     heat4: s(0x216E39, 0x39D353),
+    ctx_system: s(0xBF3989, 0xF778BA),
+    ctx_tools: s(0x8250DF, 0xD2A8FF),
+    ctx_files: s(0x1A7F37, 0x3FB950),
+    ctx_conversation: s(0x0969DA, 0x58A6FF),
+    ctx_memory: s(0x9A6700, 0xD29922),
     green: s(0x1A7F37, 0x3FB950),
     red: s(0xCF222E, 0xFF7B72),
     danger: s(0xCF222E, 0xDA3633),
@@ -628,6 +659,9 @@ pub const CLEAR: u32 = 0x00000000;
 pub const CODE_BG: Color = Color::CodeBg;
 /// 用量热力图：0 = 空白格，1..=4 由浅到深（深色下由暗到亮）的强调色
 pub const HEAT: [Color; 5] = [SAND_ACTIVE, Color::Heat1, Color::Heat2, Color::Heat3, Color::Heat4];
+/// 上下文悬停卡五类点阵的颜色，顺序：系统提示词 / 工具 / 文件 / 对话 / 记忆
+pub const CTX: [Color; 5] =
+    [Color::CtxSystem, Color::CtxTools, Color::CtxFiles, Color::CtxConversation, Color::CtxMemory];
 
 // ---------- 交互态 ----------
 // 同一种底上的悬停永远是同一个颜色；不要再用 LINE / PAPER / 透明度充当悬停。

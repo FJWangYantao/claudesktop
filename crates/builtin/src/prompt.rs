@@ -120,6 +120,13 @@ pub(crate) fn prompt_sections(
     };
     let delegation =
         if agent.is_none() { format!("{}\n", subagent::DELEGATION) } else { String::new() };
+    let questions = if agent.is_none() {
+        "When a decision is really the user's (which of two approaches, whether to overwrite \
+         something they own, anything irreversible), call `ask_user` with 2-4 concrete options. \
+         Do not use it for anything a tool can find out, and do not ask the same question twice.\n"
+    } else {
+        ""
+    };
     // 中途汇报只给主会话：子会话的话用户看不到，也不能提问（`subagent::prompt_section`），
     // 两边的指令会打架
     let progress = if agent.is_none() {
@@ -143,10 +150,7 @@ pub(crate) fn prompt_sections(
              not a build after every step. {todo}\
              Tool calls that change things may need the user's approval; \
              if one is denied, do not retry it.\n\
-             When a decision is really the user's (which of two approaches, whether to overwrite \
-             something they own, anything irreversible), call `ask_user` with 2-4 concrete options \
-             instead of guessing or picking one yourself. Do not use it for anything a tool can find \
-             out, and do not ask the same question twice.\n\
+             {questions}\
              {delegation}\
              {BACKGROUND}\n\
              Keep replies concise. Answer in the user's language. Use Markdown for structure and code.\n\

@@ -30,7 +30,7 @@ pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
 }
 
 /// 一段文字的 token：ASCII 4 字符 ≈ 1 token，非 ASCII 每字符按 1.5 记。
-fn estimate_text(text: &str) -> u64 {
+pub(crate) fn estimate_text(text: &str) -> u64 {
     let mut ascii = 0u64;
     let mut wide = 0u64;
     for c in text.chars() {

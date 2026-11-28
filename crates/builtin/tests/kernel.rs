@@ -3,10 +3,10 @@
 //! 真实端点测试默认忽略：
 //! `CLAUDESKTOP_BASE_URL=… CLAUDESKTOP_MODEL=… CLAUDESKTOP_API_KEY=… cargo test -p claudesktop-builtin -- --ignored`
 
-use claudesktop_builtin::{BuiltinConfig, BuiltinKernel, Protocol, ProviderConfig};
+use claudesktop_builtin::{BuiltinConfig, BuiltinKernel, Protocol, ProviderConfig, RequestParams};
 use claudesktop_core::{
     EventSink, Kernel, KernelEvent, McpState, Record, RoutedEvent, SessionKind, SessionSpec,
-    UserPrompt,
+    SubagentDispatch, SubagentOutcome, SubagentRequest, UserPrompt,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -284,6 +284,7 @@ impl Harness {
                 rules_path: None,
                 user_instructions: None,
                 context_windows,
+                max_output_tokens: HashMap::new(),
                 no_vision_models: Vec::new(),
                 mcp_config,
                 plugins: Vec::new(),
@@ -410,7 +411,8 @@ fn streams_reasoning_text_usage_and_ends_turn() {
                 output_tokens: 14,
                 reasoning_tokens: 8,
                 context_tokens: 20,
-                cache_read_tokens: 0
+                cache_read_tokens: 0,
+                task: None,
             }
         )),
         1,
@@ -2134,6 +2136,7 @@ fn combines_openai_usage_chunks_without_clearing_input_at_the_tail() {
                 reasoning_tokens: 25,
                 context_tokens: 1050,
                 cache_read_tokens: 900,
+                task: None,
             }
         )),
         1
@@ -2507,6 +2510,7 @@ fn anthropic_protocol_streams_and_runs_tools() {
                 reasoning_tokens,
                 context_tokens,
                 cache_read_tokens,
+                ..
             } => Some((
                 *input_tokens,
                 *output_tokens,
@@ -2522,16 +2526,34 @@ fn anthropic_protocol_streams_and_runs_tools() {
         [(9, 12, 0, 21, 0), (30, 5, 0, 35, 0)],
         "每走一步报一次，最后一步的输入 + 输出就是上下文大小"
     );
+    // 五类拆分：开会话时先报一次基线，此后每步一次；最后一份合计等于真实上下文
+    let breakdowns: Vec<_> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| match &r.event {
+            KernelEvent::ContextBreakdownUpdated { breakdown } => Some(breakdown.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(breakdowns.len(), 3, "基线 + 两步");
+    let last = breakdowns.last().unwrap();
+    assert_eq!(last.total(), 35);
+    assert!(last.system_prompt > 0 && last.tools > 0);
+    // 本地估的远大于真实总量（35）时按比例缩，缩成 0 的文件不留在明细里
+    assert!(last.files.iter().all(|file| file.tokens > 0));
+    assert!(breakdowns[0].files.is_empty(), "新建会话的基线只有系统提示词 / 工具 / 记忆");
     assert_eq!(
         h.count(
             |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn")
         ),
         1
     );
-    // 请求体：system 顶层抽出 + max_tokens 必填 + 工具结果合并进 user 轮
+    // 请求体：system 顶层抽出 + max_tokens 必填（按模型兜底：`claude-*` 取 64K）+ 工具结果合并进 user 轮
     let first = body(&bodies, 0);
     assert_eq!(first["model"], "claude-mock");
-    assert_eq!(first["max_tokens"], 16384);
+    assert_eq!(first["max_tokens"], 64000);
     assert!(first["system"][0]["text"].as_str().unwrap().contains("coding agent"));
     assert_eq!(first["messages"][0]["role"], "user");
     assert_eq!(first["messages"][0]["content"][0]["type"], "text");
@@ -2549,6 +2571,35 @@ fn anthropic_protocol_streams_and_runs_tools() {
     assert_eq!(assistant[0]["signature"], "sig-1");
     assert_eq!(assistant[1]["type"], "tool_use");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OpenAI 兼容 / Responses 没显式设输出上限时不能硬塞 `max_tokens`
+///（推理模型只认 `max_completion_tokens`，带上会 400）；设了才原样发。
+#[test]
+fn openai_protocol_only_sends_max_tokens_when_configured() {
+    let (base, bodies) = serve(vec![happy_stream("好")]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("你好")).unwrap();
+    h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+    let first = body(&bodies, 0);
+    assert!(first.get("max_tokens").is_none(), "{first}");
+
+    let (base, bodies) = serve(vec![happy_stream("好")]);
+    let h = Harness::with_config(
+        ProviderConfig {
+            base_url: base,
+            api_key: Some("test-key".into()),
+            model: "acme-1".into(),
+            params: RequestParams { max_tokens: Some(1_234), ..Default::default() },
+            ..Default::default()
+        },
+        workdir("openai-max-tokens"),
+    );
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("你好")).unwrap();
+    h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+    assert_eq!(body(&bodies, 0)["max_tokens"], 1_234);
 }
 
 /// 图片附件：OpenAI 兼容协议上线时带 data URL 的分段 content。
@@ -3046,6 +3097,7 @@ fn chat_kernel(
             rules_path: None,
             user_instructions: None,
             context_windows: HashMap::new(),
+            max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: None,
             plugins: Vec::new(),
@@ -3155,9 +3207,26 @@ fn task_runs_a_subagent_and_returns_its_report() {
     // 子会话每步的用量都并进主会话这一轮，但不带上下文大小（那个是主会话自己的）；
     // 子会话走了两步（读文件、交报告），所以有两条
     assert_eq!(
-        h.count(|e| matches!(e, KernelEvent::UsageUpdated { context_tokens: 0, .. })),
+        h.count(|e| matches!(
+            e,
+            KernelEvent::UsageUpdated { context_tokens: 0, task: Some(t), .. } if t == "t1"
+        )),
         2,
-        "子会话两步的用量，不带上下文大小"
+        "子会话两步的用量，不带上下文大小且标明归属子任务"
+    );
+    assert_eq!(
+        h.count(|e| matches!(
+            e,
+            KernelEvent::SubagentFinished {
+                task,
+                outcome: SubagentOutcome::Completed,
+                input_tokens,
+                output_tokens,
+                ..
+            } if task == "t1" && *input_tokens > 0 && *output_tokens > 0
+        )),
+        1,
+        "子任务结束事件携带累计 token 数"
     );
 
     // 子会话的请求：角色的系统提示词、只有清单里的工具、上下文里只有任务本身
@@ -3222,6 +3291,7 @@ fn subagents_use_the_configured_subagent_model() {
             rules_path: None,
             user_instructions: None,
             context_windows: HashMap::new(),
+            max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: None,
             plugins: Vec::new(),
@@ -3280,6 +3350,12 @@ fn subagent_asks_in_the_main_session_and_stops_with_it() {
     h.wait(
         "cancelled",
         |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "cancelled"),
+    );
+    assert_eq!(
+        h.count(|event| matches!(event, KernelEvent::SubagentFinished {
+        task, outcome: SubagentOutcome::Cancelled, ..
+    } if task == "t1")),
+        1
     );
     assert!(h.kernel.send_prompt(&sid, UserPrompt::text("再来")).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
@@ -3683,6 +3759,324 @@ fn tasks_in_the_same_step_run_in_parallel() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn dispatch_task(id: &str) -> Reply {
+    tool_call(
+        id,
+        "task",
+        serde_json::json!({
+            "description": "检查样本", "prompt": "Inspect the sample and report."
+        }),
+    )
+}
+
+fn task_result(request: &serde_json::Value, id: &str) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .and_then(|message| message["content"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn chat_parallel_dispatch_checks_the_same_tool_allowlist() {
+    let (base, bodies) = serve(vec![
+        tool_calls(&[
+            (
+                "task-call",
+                "task",
+                serde_json::json!({"description": "查样本", "prompt": "Inspect the sample"}),
+            ),
+            ("read-call", "list_dir", serde_json::json!({"path": "."})),
+        ]),
+        happy_stream("工具不可用。"),
+    ]);
+    let events: Arc<Mutex<Vec<RoutedEvent>>> = Arc::default();
+    let kernel = chat_kernel(base, Arc::clone(&events), None, true);
+    kernel.new_session(1, SessionSpec { cwd: None, kind: SessionKind::Chat }).unwrap();
+    let sid = session_id(&events);
+    kernel.send_prompt(&sid, UserPrompt::text("查一下样本")).unwrap();
+    wait_turn_end(&events);
+    let next = body(&bodies, 1);
+    for id in ["task-call", "read-call"] {
+        assert!(task_result(&next, id).contains("not available in a chat conversation"));
+    }
+    assert!(!events.lock().unwrap().iter().any(|entry| matches!(
+        entry.event,
+        KernelEvent::SubagentStarted { .. } | KernelEvent::ToolCallStarted { .. }
+    )));
+    kernel.shutdown();
+}
+
+#[test]
+fn subagent_output_limit_returns_an_explicit_partial_report() {
+    let (base, bodies) = serve(vec![
+        dispatch_task("task-limit"),
+        Reply::Sse {
+            lines: vec![delta("content", "半截报告"), finish("length"), "data: [DONE]".into()],
+            gap_ms: 5,
+        },
+        happy_stream("收到不完整的结果"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    h.wait("subagent partial report", |event| {
+        matches!(event, KernelEvent::SubagentFinished {
+        task, outcome: SubagentOutcome::Failed, reason, report: Some(report), ..
+    } if task == "task-limit" && reason == "max_tokens" && report == "半截报告")
+    });
+    h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    assert_eq!(h.tool_status("task-limit").as_deref(), Some("failed"));
+    assert!(task_result(&body(&bodies, 2), "task-limit").contains("Partial report:\n半截报告"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn subagent_step_limit_does_not_return_a_tool_preamble_as_report() {
+    let (base, bodies) = serve(vec![
+        dispatch_task("task-limit"),
+        tool_call("read-first", "read_file", serde_json::json!({"path":"absent.txt"})),
+        quiet_tool_call("read-again", "read_file", serde_json::json!({"path":"absent.txt"})),
+        happy_stream("收到失败原因"),
+    ]);
+    let h = Harness::with_steps(base, 2);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    assert_eq!(h.tool_status("task-limit").as_deref(), Some("failed"));
+    let result = task_result(&body(&bodies, 3), "task-limit");
+    assert!(result.contains("max_turn_requests") && !result.contains("我先看看"), "{result}");
+    h.kernel.shutdown();
+}
+
+#[test]
+fn canceling_one_subagent_keeps_its_sibling_and_parent_running() {
+    let delayed_report = || Reply::Sse {
+        lines: vec![delta("content", "子任务结果"), finish("stop"), "data: [DONE]".into()],
+        gap_ms: 350,
+    };
+    let (base, _) = serve_concurrent(vec![
+        tool_calls(&[
+            (
+                "stop-this",
+                "task",
+                serde_json::json!({"description":"停止这个", "prompt":"Inspect A"}),
+            ),
+            (
+                "keep-this",
+                "task",
+                serde_json::json!({"description":"保留这个", "prompt":"Inspect B"}),
+            ),
+        ]),
+        delayed_report(),
+        delayed_report(),
+        happy_stream("主轮正常收尾"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("并行查样本")).unwrap();
+    h.wait_n("both children have requested the provider", 2, |event| {
+        matches!(event, KernelEvent::SubagentChunk { .. })
+    });
+    assert!(h.kernel.can_cancel_subagent(&sid, "stop-this"));
+    h.kernel.cancel_subagent(&sid, "stop-this").unwrap();
+    h.wait("parent ended normally", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"));
+    assert_eq!(
+        h.count(|event| matches!(event, KernelEvent::SubagentFinished {
+        task, outcome: SubagentOutcome::Cancelled, ..
+    } if task == "stop-this")),
+        1
+    );
+    assert_eq!(h.tool_status("keep-this").as_deref(), Some("completed"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn running_subagent_accepts_user_instructions_between_requests() {
+    let (base, bodies) = serve(vec![
+        dispatch_task("task-steer"),
+        Reply::Sse {
+            lines: vec![delta("content", "先给一版"), finish("stop"), "data: [DONE]".into()],
+            gap_ms: 350,
+        },
+        happy_stream("按追加指令交报告"),
+        happy_stream("主轮结束"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("开始")).unwrap();
+    h.wait("child starts streaming", |event| matches!(event, KernelEvent::SubagentChunk { .. }));
+    assert_eq!(
+        h.kernel
+            .request_subagent(&sid, "task-steer", SubagentRequest::FollowUp("只汇报样本 B".into()))
+            .unwrap(),
+        SubagentDispatch::Queued
+    );
+    h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    assert!(body(&bodies, 2)["messages"].to_string().contains("只汇报样本 B"));
+    assert_eq!(task_result(&body(&bodies, 3), "task-steer"), "按追加指令交报告");
+    assert_eq!(
+        h.count(|event| matches!(event, KernelEvent::SubagentInstruction { task, text }
+        if task == "task-steer" && text == "只汇报样本 B")),
+        1
+    );
+    h.kernel.shutdown();
+}
+
+#[test]
+fn reopened_parent_keeps_full_subagent_report_and_can_continue_or_retry() {
+    let report = "样本结论\n保留的具体证据";
+    let (base, bodies) = serve(vec![
+        dispatch_task("task-reopen"),
+        happy_stream(report),
+        happy_stream("主轮已收到"),
+        happy_stream("历史上下文校验"),
+        happy_stream("续跑结果"),
+        happy_stream("重试结果"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    let turn_end = |event: &KernelEvent| matches!(event, KernelEvent::TurnEnded { .. });
+    h.wait("original turn", turn_end);
+    let mut records = vec![Record::user("查样本")];
+    records.extend(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry.session.as_deref() == Some(sid.as_str())
+                    && Record::worth_keeping(&entry.event)
+            })
+            .map(|entry| Record::Event { event: entry.event.clone() }),
+    );
+    h.kernel.close_session(&sid);
+    h.kernel.resume_session(2, &sid, SessionSpec::default(), &records).unwrap();
+    let resumed = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::Started { token: 2, session_id, resumed: true, .. } => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    h.kernel.send_prompt(&resumed, UserPrompt::text("从历史中找证据")).unwrap();
+    h.wait_n("restored turn", 2, turn_end);
+    assert!(body(&bodies, 3)["messages"].to_string().contains("保留的具体证据"));
+
+    let follow_up = h
+        .kernel
+        .request_subagent(&resumed, "task-reopen", SubagentRequest::FollowUp("复核具体证据".into()))
+        .unwrap();
+    let SubagentDispatch::Started { task } = follow_up else { panic!("expected a new attempt") };
+    h.wait_n("follow-up turn", 3, turn_end);
+    let continued = body(&bodies, 4)["messages"].to_string();
+    assert!(
+        continued.contains("复核具体证据") && continued.contains("保留的具体证据"),
+        "{continued}"
+    );
+    assert_eq!(h.tool_status(&task).as_deref(), Some("completed"));
+
+    let retry = h.kernel.request_subagent(&resumed, "task-reopen", SubagentRequest::Retry).unwrap();
+    let SubagentDispatch::Started { task: retry } = retry else { panic!("expected a retry") };
+    h.wait_n("retry turn", 4, turn_end);
+    assert_ne!(retry, task);
+    assert_eq!(
+        body(&bodies, 5)["messages"].as_array().unwrap().last().unwrap()["content"],
+        "Inspect the sample and report."
+    );
+    assert_eq!(h.tool_status(&retry).as_deref(), Some("completed"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn completed_subagent_hands_off_background_command_and_closing_parent_cleans_it() {
+    let command = if cfg!(windows) { "Start-Sleep -Seconds 15" } else { "sleep 15" };
+    let (base, _) = serve(vec![
+        dispatch_task("task-bg"),
+        tool_call("launch", "shell_background", serde_json::json!({"command": command})),
+        happy_stream("命令留在后台"),
+        happy_stream("回到主轮"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("启动后台样本")).unwrap();
+    let (permission, _) = h.permission(1);
+    h.kernel.resolve_permission(permission, Some("allow_once".into())).unwrap();
+    h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    let id = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::BackgroundTasks { tasks } => tasks
+                .iter()
+                .find(|task| task.session == sid && task.command == command && task.running)
+                .map(|task| task.id.clone()),
+            _ => None,
+        })
+        .expect("parent owns the running command");
+    h.kernel.close_session(&sid);
+    h.wait(
+        "parent gets command exit",
+        |event| matches!(event, KernelEvent::BackgroundExited { id: ended, .. } if ended == &id),
+    );
+    h.wait("background command stopped", |event| {
+        matches!(event, KernelEvent::BackgroundTasks { tasks }
+        if tasks.iter().any(|task| task.id == id && !task.running))
+    });
+    h.kernel.shutdown();
+}
+
+#[test]
+fn parallel_subagents_reject_a_stale_write_and_keep_the_checkpoint() {
+    let hdir = workdir("subagent-write-conflict");
+    let file = hdir.join("notes.txt");
+    std::fs::write(&file, "original").unwrap();
+    let (base, _) = serve_concurrent(vec![
+        tool_calls(&[
+            ("task-a", "task", serde_json::json!({"description":"改 A", "prompt":"Edit A"})),
+            ("task-b", "task", serde_json::json!({"description":"改 B", "prompt":"Edit B"})),
+        ]),
+        tool_call("first", "write_file", serde_json::json!({"path":"notes.txt", "content":"one"})),
+        tool_call("second", "write_file", serde_json::json!({"path":"notes.txt", "content":"two"})),
+        happy_stream("处理了结果"),
+        happy_stream("处理了结果"),
+        happy_stream("主轮结束"),
+    ]);
+    let h = Harness::with_cwd(base, hdir);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("并行处理样本")).unwrap();
+    let (first, _) = h.permission(1);
+    let (second, _) = h.permission(2);
+    h.kernel.resolve_permission(first, Some("allow_once".into())).unwrap();
+    h.wait("first write", |event| matches!(event, KernelEvent::FileChanged { .. }));
+    let written = std::fs::read_to_string(&file).unwrap();
+    h.kernel.resolve_permission(second, Some("allow_once".into())).unwrap();
+    h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+    assert_eq!(h.count(|event| matches!(event, KernelEvent::FileChanged { before: Some(before), after: Some(after), .. }
+        if before == "original" && after == &written)), 1);
+    assert_eq!(
+        h.count(
+            |event| matches!(event, KernelEvent::ToolCallUpdated { raw_output: Some(summary), .. }
+        if summary == "文件已变化，请重新读取后修改")
+        ),
+        1
+    );
+    h.kernel.shutdown();
+}
+
 /// 项目级配置（`.claudesktop/settings.json`）：默认模型、MCP 停用。
 #[test]
 fn project_settings_override_model_and_disable_mcp() {
@@ -3913,6 +4307,7 @@ fn session_title_comes_from_a_second_request() {
             rules_path: None,
             user_instructions: None,
             context_windows: HashMap::new(),
+            max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: None,
             plugins: Vec::new(),

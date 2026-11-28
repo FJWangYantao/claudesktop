@@ -458,7 +458,7 @@ impl ChatApp {
                     .px_1()
                     .text_size(TEXT_SMALL)
                     .text_color(rgb(INK_SOFT))
-                    .child(super::motion::spinner_in_place())
+                    .child(super::motion::spinner())
                     .child(
                         div()
                             .min_w_0()
@@ -715,7 +715,7 @@ impl ChatApp {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.focus_input(window, cx)),
             ))
-            .children(self.render_context_gauge())
+            .children(self.render_context_gauge(cx))
             // 模型名（尤其带端点标签的）比别的 chip 长得多：允许压窄、末尾打省略号
             .child(self.render_model_picker(window, cx))
             // 发送键不参与收缩：一行排不下时先让 chip 让路，它永远在最右边

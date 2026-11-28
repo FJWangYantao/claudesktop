@@ -277,12 +277,6 @@ pub struct ChatApp {
     image_cache: Entity<image_cache::DecodedImageCache>,
     /// 输入框上方的内容区（缓存 view，`ChatApp` 每次通知都让它重画，见 `content.rs`）
     content_view: Entity<ContentView>,
-    /// 内容区里的转圈 / 呼吸点 / 扫光叠在这上面画（见 motion.rs 文件头）
-    loop_overlay: Entity<motion::LoopOverlay>,
-    /// 内容区这一遍记下的循环动画位置（每块内容区一份，见 `motion::LoopSpots`）。
-    /// 现在只有一块内容区，所以这里只是把同一份池子留给 Phase 1 的 `ChatPane` 复用。
-    #[allow(dead_code)]
-    loop_spots: motion::LoopSpots,
     /// 输入框外沿用棱镜描边跟着指针（见 prism_rim.rs 文件头：只通知它自己）
     rim_view: Entity<prism_rim::ComposerRimView>,
     /// 根视图写、描边 view 读的指针位置
@@ -298,8 +292,8 @@ pub struct ChatApp {
     composer_top: widgets::MeasuredTop,
     /// 首页整页的滚动位置（「请求」页签据此只排视口附近的几轮）
     home_scroll: ScrollHandle,
-    /// 子任务详情页的滚动位置（每次打开从顶上看起）
-    task_scroll: ScrollHandle,
+    /// 子任务详情页的虚拟列表、滚动跟随与追加指令输入框（滚动机制对齐主页面）
+    task_view: subagent_view::TaskViewState,
     /// 设置页右侧内容（和用量页）的滚动位置（用量页的请求明细同样只排视口附近的几轮）
     settings_scroll: ScrollHandle,
     /// 设置页外层和模型清单的滚轮平滑目标
@@ -366,7 +360,6 @@ pub struct ChatApp {
     /// 已启动内核的后台任务快照（停靠条 / 顶栏胶囊 / 侧栏微标共用的界面状态）
     pub(crate) bg: bgtasks_view::BgTasksUi,
     /// 停靠条里那个只重画自己的转圈
-    bg_spinner: Entity<bgtasks_view::BgSpinner>,
     /// magpie 网关 sidecar（设置页「magpie 网关」启动的 `magpie serve`）。
     /// Windows 上退出有 `kill_children_on_exit` 的 job object 兜底，这里再显式收一次，
     /// 其他平台的进程守卫是空操作，全靠这里
@@ -659,8 +652,6 @@ impl ChatApp {
         .detach();
 
         let weak = cx.entity().downgrade();
-        // 循环动画位置池：内容区和叠在它上面的覆盖层共用这一份（见 motion.rs 的 LoopSpots）
-        let spots = motion::LoopSpots::new();
         // 棱镜描边：指针状态由根视图写、描边 view 读（见 prism_rim.rs 文件头）
         let rim_pointer =
             std::rc::Rc::new(std::cell::RefCell::new(prism_rim::RimPointer::default()));
@@ -755,14 +746,11 @@ impl ChatApp {
             sidebar_spinners: Default::default(),
             sidebar_spinners_view: cx.new(|_| SidebarSpinners::new(weak.clone())),
             bg: bgtasks_view::BgTasksUi::initial(),
-            bg_spinner: cx.new(|_| bgtasks_view::BgSpinner),
             image_cache: image_cache::DecodedImageCache::new(cx),
-            loop_spots: spots.clone(),
             content_view: cx.new(|_| {
                 // 会话还没读出来（下面才恢复历史）：先绑 0，`init_workspace` 里再对齐
-                ContentView::new(weak.clone(), 0, spots.clone())
+                ContentView::new(weak.clone(), 0)
             }),
-            loop_overlay: cx.new(|_| motion::LoopOverlay::new(spots)),
             rim_view,
             rim_pointer,
             home_backdrop,
@@ -771,7 +759,7 @@ impl ChatApp {
             home_w: Default::default(),
             composer_top: Default::default(),
             home_scroll: ScrollHandle::new(),
-            task_scroll: ScrollHandle::new(),
+            task_view: subagent_view::TaskViewState::default(),
             settings_scroll: ScrollHandle::new(),
             settings_wheel: None,
             model_wheel: None,
@@ -3005,6 +2993,7 @@ impl ChatApp {
             s.resuming = false;
             s.restored = true;
             s.autoprompt = None;
+            s.pending_subagent = None;
             s.note(format!("续接会话失败：{err}"));
         }
     }
@@ -3963,10 +3952,9 @@ impl ChatApp {
         // 正在流式的思考块收起，不然停下后还挂着「思考中…」；压缩到一半的那行也收尾
         s.flush_stream();
         s.finish_thinking();
-        s.interrupt_running_tools();
+        s.interrupt_foreground(kernel.as_ref());
         s.settle_compaction(CompactState::Failed("已停止".into()));
         let thought = s.take_thought_done();
-        s.cancel_pending_permissions(kernel.as_ref());
         match (&kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) => {
                 // 等内核回这一轮的结束（见 Session::stopping）；发取消失败就不等了
@@ -4057,7 +4045,9 @@ impl ChatApp {
                     self.sessions.iter_mut().find(|s| s.kernel == kind && s.token == token)
                 {
                     s.requested = false;
+                    s.restored |= s.resuming;
                     s.resuming = false;
+                    s.pending_subagent = None;
                     s.note(format!("创建会话失败：{message}"));
                 }
             }
@@ -4273,6 +4263,9 @@ impl ChatApp {
                     if matches!(event, KernelEvent::Started { .. }) {
                         self.flush_pending_thinking(idx, kernel.as_deref());
                         self.flush_pending_web(idx, kernel.as_deref());
+                        if let Some((task, request)) = self.sessions[idx].pending_subagent.take() {
+                            self.request_subagent_action(idx, task, request, cx);
+                        }
                         if !self.queued_compaction(idx) {
                             self.dispatch_queued(idx, cx);
                         }
@@ -4670,6 +4663,12 @@ impl Render for ChatApp {
                 }),
             )
             .children(frame_probe);
+        // 无头截图：CLAUDESKTOP_OPEN=context-card:* 时把用量卡直接摆在左下角
+        #[cfg(feature = "headless-screenshot")]
+        let root = match self.context_card_preview(cx) {
+            Some(card) => root.child(card),
+            None => root,
+        };
         // 快捷键（见 keys.rs）
         self.with_key_actions(root, cx)
     }

@@ -1,13 +1,11 @@
 //! 对话 Pane：把原来的主内容区（内容区 + 输入框）装进一个可拖拽的 Panel。
 //!
-//! 内容区（[`super::super::content::ContentView`]）和循环动画覆盖层是这个 Pane **自己的**
-//! 一份，所以同帧渲染时两块内容区互不清空对方的转圈位置（见 `motion::LoopSpots`）。
+//! 每个 Pane 绑定各自独立的内容区（[`super::super::content::ContentView`]）。
 //! 会话记录本体仍归 `ChatApp`，这里只负责把它画出来。
 
 use super::{ClaudesktopPane, PaneKind};
 use crate::app::ChatApp;
 use crate::app::content::ContentView;
-use crate::app::motion::LoopOverlay;
 use gpui_base::dock::{Panel, PanelEvent, PanelState};
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::*;
@@ -19,8 +17,6 @@ pub(crate) struct ChatPane {
     focus_handle: FocusHandle,
     /// 这块对话自己的内容区缓存 view（主窗只有一块时就是 `ChatApp` 的那一份）
     content: Entity<ContentView>,
-    /// 叠在内容区上画转圈 / 扫光的覆盖层（和 `content` 共用一份位置池）
-    overlay: Entity<LoopOverlay>,
     /// 焦点不在这块时,输入框里的草稿存在这儿（同一时刻只有一块挂着真正的输入框）
     #[allow(dead_code)] // 单活跃 Composer 的草稿热切换（本分支下一笔）
     draft: String,
@@ -31,12 +27,11 @@ impl ChatPane {
         app: WeakEntity<ChatApp>,
         token: u64,
         content: Entity<ContentView>,
-        overlay: Entity<LoopOverlay>,
         cx: &mut Context<Self>,
     ) -> Self {
         // 跟 hub 事件走：弹出窗里没人替它重画（见 `pane::follow_hub`）
         super::follow_hub(app.clone(), cx);
-        Self { app, token, focus_handle: cx.focus_handle(), content, overlay, draft: String::new() }
+        Self { app, token, focus_handle: cx.focus_handle(), content, draft: String::new() }
     }
 
     /// 这块对话的内容区（`observe_self` 里要通知它重画，见 `ChatApp::new`）
@@ -143,11 +138,10 @@ impl Render for ChatPane {
         };
         let token = self.token;
         let content = self.content.clone();
-        let overlay = self.overlay.clone();
         app.update(cx, |app, cx| {
             // 焦点在这块才挂真输入框（同一时刻只有一块），其余画占位卡
             let focused = app.focused_chat == Some(token) || app.focused_chat.is_none();
-            app.render_chat_pane_view(token, focused, content, overlay, window, cx)
+            app.render_chat_pane_view(token, focused, content, window, cx)
         })
     }
 }

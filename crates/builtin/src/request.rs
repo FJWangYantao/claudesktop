@@ -95,6 +95,12 @@ pub(crate) struct WireTools<'a> {
     pub protocol: Protocol,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum CacheControl {
+    Ephemeral,
+}
+
 impl Serialize for WireTools<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut sequence = serializer.serialize_seq(Some(self.client.len() + self.server.len()))?;
@@ -135,12 +141,7 @@ impl Serialize for WireTool<'_> {
                 map.serialize_entry("description", description)?;
             }
             if self.last {
-                #[derive(Serialize)]
-                struct CacheControl {
-                    #[serde(rename = "type")]
-                    kind: &'static str,
-                }
-                map.serialize_entry("cache_control", &CacheControl { kind: "ephemeral" })?;
+                map.serialize_entry("cache_control", &CacheControl::Ephemeral)?;
             }
         } else {
             map.serialize_entry("type", "function")?;

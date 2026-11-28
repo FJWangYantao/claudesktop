@@ -1,6 +1,6 @@
 //! 用本地会话日志（[`Record`]）重建发给模型的对话历史。
 //!
-//! 日志只存了 UI 需要的内容：工具调用只有标题、状态和一行摘要，没有完整
+//! 常规工具日志只存了 UI 需要的内容：调用只有标题、状态和一行摘要，没有完整
 //! 参数与输出。所以重建成纯文本的 user / assistant 交替消息，工具调用写成
 //! `[tool] 标题 → 状态：摘要` 行并入 assistant 消息；系统提示词会告诉模型
 //! 这些是摘要，需要细节就重新读。
@@ -18,7 +18,16 @@ const HISTORY_MAX_CHARS: usize = 200_000;
 
 enum Segment {
     Text(String),
-    Tool { id: String, title: String, status: String, output: String },
+    Tool(ToolSummary),
+}
+
+#[derive(Default)]
+struct ToolSummary {
+    id: String,
+    title: String,
+    status: String,
+    output: String,
+    subagent: bool,
 }
 
 #[derive(Default)]
@@ -34,11 +43,9 @@ impl Assistant {
         }
     }
 
-    fn tool(&mut self, id: &str) -> Option<(&mut String, &mut String, &mut String)> {
+    fn tool(&mut self, id: &str) -> Option<&mut ToolSummary> {
         self.segments.iter_mut().rev().find_map(|s| match s {
-            Segment::Tool { id: i, title, status, output } if i == id => {
-                Some((title, status, output))
-            }
+            Segment::Tool(tool) if tool.id == id => Some(tool),
             _ => None,
         })
     }
@@ -49,10 +56,10 @@ impl Assistant {
         for seg in self.segments.drain(..) {
             match seg {
                 Segment::Text(t) => out.push_str(&t),
-                Segment::Tool { title, status, output, .. } => {
+                Segment::Tool(ToolSummary { title, status, output, .. }) => {
                     // 没等到结果的调用（上次退出时还在进行 / 等权限）
                     let (status, output) = match status.as_str() {
-                        "completed" | "failed" => (status, output),
+                        "completed" | "failed" | "cancelled" => (status, output),
                         _ => ("interrupted".to_string(), String::new()),
                     };
                     if !out.is_empty() && !out.ends_with('\n') {
@@ -85,6 +92,8 @@ pub struct Rebuilt {
     /// 内核通过 `tool_search` 额外声明给模型的工具（见 `Record::ToolLoadout`；回退掉的不算）。
     /// 续接和回退都拿它恢复，加载过的工具才不会丢、回退掉的才不会留着。
     pub loaded_tools: Vec<String>,
+    /// 本会话已派发的子任务；新日志单独记录了最终报告。
+    pub subagents: std::collections::HashMap<String, crate::subagent::RunRecord>,
 }
 
 /// 日志 → 对话历史。
@@ -97,6 +106,9 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
     // 提问的 id → 问了什么（`QuestionAnswered` 只记选了几号，摘要要回到这里拿）
     let mut questions: std::collections::HashMap<u64, Vec<QuestionView>> = Default::default();
     let mut assistant = Assistant::default();
+    let mut subagents = std::collections::HashMap::new();
+    // 旧日志没有终态事件。可用对应成功摘要核对最后一段子会话正文。
+    let mut legacy_reports = std::collections::HashMap::<String, String>::new();
     // 有进行中的一轮（最后一条用户消息之后还没结束）
     let mut in_turn = false;
     for record in claudesktop_core::iter_effective(records) {
@@ -120,6 +132,41 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                 // 也不改变这一轮的位置（模型当时并没有被唤起）
                 KernelEvent::BackgroundExited { .. } => {}
                 KernelEvent::AgentMessageChunk { text } => assistant.text(text),
+                KernelEvent::SubagentStarted { task, agent, prompt } => {
+                    if let Some(tool) = assistant.tool(task) {
+                        tool.subagent = true;
+                    }
+                    subagents.insert(
+                        task.clone(),
+                        crate::subagent::RunRecord::new(agent.clone(), prompt.clone()),
+                    );
+                }
+                KernelEvent::SubagentInstruction { task, text } => {
+                    if let Some(run) = subagents.get_mut(task) {
+                        run.instructions.push(text.clone());
+                    }
+                }
+                KernelEvent::SubagentChunk { task, text, thought } => {
+                    if subagents.get(task).is_some_and(|run| !run.finished) {
+                        if *thought {
+                            legacy_reports.remove(task);
+                        } else {
+                            legacy_reports.entry(task.clone()).or_default().push_str(text);
+                        }
+                    }
+                }
+                KernelEvent::SubagentFinished { task, outcome, reason, report, .. } => {
+                    legacy_reports.remove(task);
+                    if let Some(run) = subagents.get_mut(task) {
+                        run.finished = true;
+                        run.report.clone_from(report);
+                    }
+                    if let Some(tool) = assistant.tool(task) {
+                        tool.status = outcome.tool_status().into();
+                        tool.output =
+                            crate::subagent::report_result(*outcome, reason, report.as_deref());
+                    }
+                }
                 // 运行中插话：内核当时就当成一条新的用户消息追加了，续接时按同样的位置重建
                 KernelEvent::SteerInjected { text } => {
                     messages.extend(assistant.take());
@@ -129,14 +176,16 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                     in_turn = true;
                 }
                 // 子任务里的调用是子会话的事，主会话只看 task 那一行的结果
-                KernelEvent::ToolCallStarted { parent: Some(_), .. } => {}
+                KernelEvent::ToolCallStarted { parent: Some(task), .. } => {
+                    legacy_reports.remove(task);
+                }
                 KernelEvent::ToolCallStarted { id, title, status, .. } => {
-                    assistant.segments.push(Segment::Tool {
+                    assistant.segments.push(Segment::Tool(ToolSummary {
                         id: id.clone(),
                         title: title.clone(),
                         status: status.clone(),
-                        output: String::new(),
-                    })
+                        ..Default::default()
+                    }))
                 }
                 KernelEvent::ToolCallUpdated {
                     id,
@@ -145,15 +194,33 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                     raw_output,
                     ..
                 } => {
-                    if let Some((title, status, output)) = assistant.tool(id) {
+                    if let Some(tool) = assistant.tool(id) {
                         if let Some(t) = new_title {
-                            *title = t.clone();
+                            tool.title = t.clone();
+                        }
+                        let run = tool.subagent.then(|| subagents.get_mut(id)).flatten();
+                        if run.as_ref().is_some_and(|run| run.finished) {
+                            continue;
                         }
                         if let Some(s) = new_status {
-                            *status = s.clone();
+                            tool.status = s.clone();
                         }
                         if let Some(o) = raw_output {
-                            *output = o.clone();
+                            tool.output = o.clone();
+                            if let Some(run) = run
+                                && tool.status == "completed"
+                            {
+                                let report = legacy_reports
+                                    .remove(id)
+                                    .filter(|text| {
+                                        !text.trim().is_empty()
+                                            && crate::subagent::summary(text) == *o
+                                    })
+                                    .unwrap_or_else(|| o.clone());
+                                tool.output.clone_from(&report);
+                                run.report = Some(report);
+                                run.finished = true;
+                            }
                         }
                     }
                 }
@@ -169,12 +236,12 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                 }
                 // 待办清单写成一行工具摘要，续接后模型还知道做到哪了
                 KernelEvent::PlanReplaced { entries } => {
-                    assistant.segments.push(Segment::Tool {
-                        id: String::new(),
+                    assistant.segments.push(Segment::Tool(ToolSummary {
                         title: crate::tools::TODO_WRITE.into(),
                         status: "completed".into(),
                         output: crate::tools::todo_summary(entries),
-                    });
+                        ..Default::default()
+                    }));
                     todos = entries.clone();
                 }
                 KernelEvent::Compacted { summary: text, .. } => {
@@ -192,12 +259,12 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                 // 没答完的那一轮续接后是 `interrupted`，模型知道当时停在那里
                 KernelEvent::UserQuestion { id, questions: asked, .. } => {
                     questions.insert(*id, asked.clone());
-                    assistant.segments.push(Segment::Tool {
+                    assistant.segments.push(Segment::Tool(ToolSummary {
                         id: format!("ask_user/{id}"),
                         title: crate::tools::ASK_USER.into(),
                         status: "pending".into(),
-                        output: String::new(),
-                    });
+                        ..Default::default()
+                    }));
                 }
                 // 思考、权限请求不进上下文
                 _ => {}
@@ -213,15 +280,15 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                     }
                     None => "问了一下".to_string(),
                 };
-                if let Some((_, status, output)) = assistant.tool(&key) {
+                if let Some(tool) = assistant.tool(&key) {
                     // 和实时一致（`Inner::ask_user`）：选了 / 让模型定算成功，自己说 / 取消算失败
-                    *status = match answer {
+                    tool.status = match answer {
                         QuestionAnswer::Choices { .. }
                         | QuestionAnswer::ModelDecides
                         | QuestionAnswer::Form { .. } => "completed".into(),
                         QuestionAnswer::SelfAnswer | QuestionAnswer::Cancelled => "failed".into(),
                     };
-                    *output = summary;
+                    tool.output = summary;
                 }
             }
             Record::PermissionResolved { .. }
@@ -241,7 +308,7 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
     }
     messages.extend(assistant.take());
     crate::trim_user_inputs(&mut user_inputs);
-    Rebuilt { summary, messages: trim(messages), user_inputs, todos, loaded_tools }
+    Rebuilt { summary, messages: trim(messages), user_inputs, todos, loaded_tools, subagents }
 }
 
 /// 超出上限时从最早的轮次丢，并保证从一条用户消息开始。
@@ -524,15 +591,20 @@ mod tests {
             done("t1/c1", "1 行"),
             ev(KernelEvent::SubagentChunk {
                 task: "t1".into(),
-                text: "秘密是 42".into(),
+                text: "秘密是 42\n证据来自 notes.txt".into(),
                 thought: false,
             }),
             done("t1", "秘密是 42"),
+            started("t1", "Read other.txt", None),
+            done("t1", "普通工具复用了调用 ID"),
             ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
         ];
         let msgs = rebuild(&records).messages;
         assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[1].text().unwrap(), "[tool] Task 找秘密 → completed：秘密是 42");
+        assert_eq!(
+            msgs[1].text().unwrap(),
+            "[tool] Task 找秘密 → completed：秘密是 42\n证据来自 notes.txt\n[tool] Read other.txt → completed：普通工具复用了调用 ID"
+        );
     }
 
     #[test]

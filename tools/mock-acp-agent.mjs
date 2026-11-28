@@ -44,6 +44,8 @@ let sessionCount = 0;
 // 会话 → 开会话时客户端交过来的 MCP 服务名
 const mcpServers = new Map();
 const sessionConfigs = new Map();
+const subagentParents = new Map();
+let subagentsSupported = false;
 let nextId = 0;
 
 function makeConfig(currentModel) {
@@ -356,6 +358,7 @@ rl.on('line', (line) => {
   const { id, method, params } = msg;
   switch (method) {
     case 'initialize':
+      subagentsSupported = params?.clientCapabilities?.subagents != null;
       reply(id, {
         protocolVersion: params?.protocolVersion ?? 1,
         // MOCK_RESUME=resume → 声明 sessionCapabilities.resume；=load → 声明 loadSession
@@ -461,6 +464,27 @@ rl.on('line', (line) => {
         runContentTurn(id, params?.sessionId);
         break;
       }
+      if (text === 'subagents' && subagentsSupported) {
+        const parent = params.sessionId;
+        const child = `${parent}/reader`;
+        subagentParents.set(child, parent);
+        update(parent, { sessionUpdate: 'subagent_update', sessionId: child, title: '调研样本',
+          description: '核对报告', capabilities: { cancel: {} }, state: { state: 'running' } });
+        update(child, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '子任务进展' } });
+        update(child, { sessionUpdate: 'tool_call', toolCallId: 'read', title: 'Read fixture', kind: 'read', status: 'pending' });
+        request('session/request_permission', {
+          sessionId: child,
+          toolCall: { toolCallId: 'read', title: 'Read fixture' },
+          options: [{ optionId: 'read-once', name: '允许一次', kind: 'allow_once' }],
+        }).then(() => {
+          update(child, { sessionUpdate: 'tool_call_update', toolCallId: 'read', status: 'completed' });
+          update(parent, { sessionUpdate: 'session_message', messageId: 'report', senderSessionId: child,
+            recipientSessionId: parent, content: [{ type: 'text', text: '样本' }] });
+          update(parent, { sessionUpdate: 'session_message_chunk', messageId: 'report', content: { type: 'text', text: '通过' } });
+          reply(id, { stopReason: 'end_turn' });
+        });
+        break;
+      }
       if (text.startsWith('range:')) {
         const parts = text.slice('range:'.length).split(':');
         const limit = Number(parts.pop());
@@ -512,6 +536,11 @@ rl.on('line', (line) => {
       break;
     }
     case 'session/cancel':
+      if (subagentParents.has(params?.sessionId)) {
+        update(subagentParents.get(params.sessionId), { sessionUpdate: 'subagent_update', sessionId: params.sessionId,
+          state: { state: 'idle', stopReason: 'cancelled' } });
+        break;
+      }
       // mock 轮次极短，取消无需特殊处理
       break;
     default:

@@ -6,11 +6,14 @@
 
 use super::{ClaudesktopPane, PaneKind};
 use crate::app::ChatApp;
+use crate::app::subagent_view::{task_status, task_token_meta};
+use crate::model::{ChatItem, ToolPhase};
 use crate::theme::rgb;
 use crate::theme::*;
 use gpui_base::dock::{Panel, PanelEvent, PanelState};
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub(crate) struct SubagentPane {
@@ -42,7 +45,9 @@ impl ClaudesktopPane for SubagentPane {
     fn badge(&self, cx: &App) -> Option<SharedString> {
         let app = self.app.upgrade()?;
         let app = app.read(cx);
-        let count = app.session().subagents.len();
+        let count = app.session().transcript.iter().filter(|item| {
+            matches!(item, ChatItem::Tool(card) if card.task && card.phase == ToolPhase::Running)
+        }).count();
         (count > 0).then(|| SharedString::from(count.to_string()))
     }
 }
@@ -78,7 +83,7 @@ impl ChatApp {
     /// 子代理 Pane 的正文：列当前会话的全部子代理，点一条在对话区打开它的过程。
     ///
     /// 详情页**不在这里画**：`content.rs` 已经在 `viewing_task` 有值时接管内容区了，
-    /// 两处各画一份会共用 `task_scroll`、元素 id 也撞车（和审查页同一个坑）。
+    /// 两处各画一份会共用 `task_view`、元素 id 也撞车（和审查页同一个坑）。
     pub(crate) fn render_subagent_tab(
         &mut self,
         _window: &mut Window,
@@ -94,45 +99,54 @@ impl ChatApp {
                 .child("还没有子代理：内核把活分出去时，这里会列出来")
                 .into_any_element();
         }
-        // 稳定的顺序：按 task id 排，避免 HashMap 每帧换位置
-        let mut runs: Vec<(String, SharedString, SharedString)> = session
-            .subagents
-            .iter()
-            .map(|(id, run)| (id.clone(), run.agent.clone(), run.prompt.clone()))
-            .collect();
-        runs.sort_by(|a, b| a.0.cmp(&b.0));
-        let rows = runs.into_iter().map(|(id, agent, prompt)| {
-            let task = id.clone();
-            div()
-                .id(ElementId::Name(format!("subagent-row-{id}").into()))
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(HOVER)))
-                .child(Icon::new(IconAll::GitBranch).size_3p5().text_color(rgb(INK_SOFT)))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(TEXT_SMALL)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(if agent.is_empty() { "子代理".into() } else { agent }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(TEXT_SMALL)
-                        .text_color(rgb(INK_SOFT))
-                        .child(prompt),
-                )
-                .child(Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)))
-                .on_click(cx.listener(move |this, _, _, cx| this.open_task(task.clone(), cx)))
+        let rows = session.transcript.iter().rev().filter_map(|item| {
+            let ChatItem::Tool(card) = item else { return None };
+            let task = card.id.as_ref().filter(|_| card.task)?.clone();
+            let run = session.subagents.get(&task)?;
+            let title = if card.arg.is_empty() { "子代理".into() } else { card.arg.clone() };
+            let tokens = task_token_meta(run, card.phase == ToolPhase::Running);
+            Some(
+                div()
+                    .id(ElementId::Name(format!("subagent-row-{task}").into()))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .child(Icon::new(IconAll::GitBranch).size_3p5().text_color(rgb(INK_SOFT)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(TEXT_SMALL)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(TEXT_SMALL)
+                            .text_color(rgb(INK_SOFT))
+                            .child(task_status(card, Some(run))),
+                    )
+                    .when_some(tokens, |d, (label, _)| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(TEXT_SMALL)
+                                .text_color(rgb(INK_SOFT))
+                                .font_features(tabular_nums())
+                                .child(label),
+                        )
+                    })
+                    .child(Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_task(task.clone(), cx))),
+            )
         });
         div().v_flex().size_full().p_2().children(rows).into_any_element()
     }

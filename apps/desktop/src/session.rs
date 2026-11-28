@@ -5,8 +5,9 @@ use crate::model::*;
 use crate::settings::KernelChoice;
 use crate::usage::Streamed;
 use claudesktop_core::{
-    AvailableCommandView, CompactionView, ConfigOptionView, ContextUsageView, CostView, DiffView,
-    Kernel, KernelEvent, ModeView, Record, SessionKind, SessionLog, SessionMeta,
+    AvailableCommandView, CompactionView, ConfigOptionView, ContextBreakdown, ContextUsageView,
+    CostView, DiffView, Kernel, KernelEvent, ModeView, Record, SessionKind, SessionLog,
+    SessionMeta,
 };
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -212,6 +213,11 @@ pub struct Session {
     /// 上下文里的 token（最近一次请求结束时内核报告的；0 = 不知道，输入框旁不显示用量）。
     /// 自研内核每走完一步工具循环就更新一次，跑着的时候也跟着涨
     pub context_tokens: u64,
+    /// 上下文五类拆分（自研内核报的；ACP 外部内核和续接的会话没有，悬停卡降级成单色）。
+    /// 和 `context_tokens` 一起更新
+    pub context_breakdown: Option<ContextBreakdown>,
+    /// 悬停卡里的文件分项展开了（按会话记：切走再切回来还是原样）
+    pub context_files_open: bool,
     /// 正在从日志重放：新的思考块不计时（用时从日志里的 `Record::Thought` 取）
     replaying: bool,
     /// 刚收尾的那段思考的用时，等调用方取走写进日志（[`Session::take_thought_done`]）
@@ -248,6 +254,8 @@ pub struct Session {
     pub subagents: HashMap<String, SubagentRun>,
     /// 正在看哪个子任务的详情页（task 调用 ID）；None = 看对话。只在内存里
     pub viewing_task: Option<String>,
+    pub pending_subagent: Option<(String, claudesktop_core::SubagentRequest)>,
+    pub next_subagent_view: Option<String>,
     /// 最新一轮在审查页里撤回过块：下一条消息发出时附上说明（见 `claudesktop_core::review::review_note`）。
     /// 只是「要不要去读日志」的提示，说明本身从日志现算
     pub review_pending: bool,
@@ -321,15 +329,52 @@ pub struct SubagentRun {
     pub prompt: SharedString,
     /// 按发生顺序：`Thinking` / `Agent` / `Tool`
     pub items: Vec<ChatItem>,
+    #[serde(default)]
+    pub outcome: Option<claudesktop_core::SubagentOutcome>,
+    #[serde(default)]
+    pub report_index: Option<usize>,
+    #[serde(default)]
+    pub activity: Option<claudesktop_core::SubagentActivity>,
+    #[serde(default)]
+    messages: HashMap<String, usize>,
+    /// 本子任务累计消耗的 token（实时来自 `UsageUpdated { task: Some(..) }`，重放来自 `SubagentFinished`）
+    #[serde(default)]
+    pub usage: TurnUsage,
+    /// 端点尚未上报本步用量时的流式输出估算（只在内存里）
+    #[serde(skip)]
+    pub streamed: Streamed,
+    /// 子任务内容变更序号（供详情页自动跟底待命态 & 「回到底部」未读点判断）
+    #[serde(skip)]
+    pub content_seq: u64,
 }
 
 impl SubagentRun {
+    pub fn bump_content(&mut self) {
+        self.content_seq = self.content_seq.wrapping_add(1);
+    }
+
+    /// 子任务当前总消耗 token 及是否为端点准数（`false` = 仅流式估算）。
+    pub fn live_total_tokens(&self, running: bool) -> (u64, bool) {
+        let reported_total = self.usage.input.saturating_add(self.usage.output);
+        if self.usage.reported || reported_total > 0 {
+            let extra = if running { self.streamed.tokens() } else { 0 };
+            (reported_total.saturating_add(extra), true)
+        } else if running {
+            (self.streamed.tokens(), false)
+        } else {
+            (0, false)
+        }
+    }
+
     fn push_text(&mut self, text: &str, thought: bool) {
+        self.bump_content();
+        let last = self.items.len().checked_sub(1);
+        let keyed = last.is_some_and(|last| self.messages.values().any(|index| *index == last));
         match (self.items.last_mut(), thought) {
             (Some(ChatItem::Thinking { text: buf, streaming: true, .. }), true) => {
                 buf.push_str(text)
             }
-            (Some(ChatItem::Agent(buf)), false) => buf.push_str(text),
+            (Some(ChatItem::Agent(buf)), false) if !keyed => buf.push_str(text),
             _ => {
                 self.finish_thinking();
                 self.items.push(if thought {
@@ -342,6 +387,7 @@ impl SubagentRun {
     }
 
     fn push_tool(&mut self, card: ToolCard) {
+        self.bump_content();
         self.finish_thinking();
         self.items.push(ChatItem::Tool(card));
     }
@@ -352,6 +398,65 @@ impl SubagentRun {
         }
     }
 
+    fn finish(&mut self, outcome: claudesktop_core::SubagentOutcome, report: Option<String>) {
+        self.bump_content();
+        self.finish_thinking();
+        if let Some(report) = report.as_deref()
+            && let Some(ChatItem::Agent(last)) = self.items.last_mut()
+            && last.ends_with(report)
+        {
+            last.truncate(last.len() - report.len());
+            if last.trim().is_empty() {
+                self.items.pop();
+            }
+        }
+        for item in &mut self.items {
+            if let ChatItem::Tool(card) = item
+                && card.phase == ToolPhase::Running
+            {
+                card.phase = ToolPhase::Failed;
+                card.result = "已中断".into();
+            }
+        }
+        self.outcome = Some(outcome);
+        self.report_index = report.map(|text| {
+            let index = self.items.len();
+            self.items.push(ChatItem::Agent(text));
+            index
+        });
+    }
+
+    fn update_message(&mut self, id: String, from_parent: bool, text: String, append: bool) {
+        self.bump_content();
+        self.finish_thinking();
+        let index = *self.messages.entry(id).or_insert_with(|| {
+            let index = self.items.len();
+            self.items.push(if from_parent {
+                ChatItem::User {
+                    text: SharedString::default(),
+                    images: Vec::new(),
+                    files: Default::default(),
+                }
+            } else {
+                ChatItem::Agent(String::new())
+            });
+            index
+        });
+        match self.items.get_mut(index) {
+            Some(ChatItem::User { text: previous, .. }) => {
+                *previous = if append { format!("{previous}{text}") } else { text }.into();
+            }
+            Some(ChatItem::Agent(previous)) => {
+                if append {
+                    previous.push_str(&text);
+                } else {
+                    *previous = text;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 调用了几次工具。
     pub fn steps(&self) -> usize {
         self.items.iter().filter(|i| matches!(i, ChatItem::Tool(_))).count()
@@ -359,7 +464,12 @@ impl SubagentRun {
 
     /// 交回主会话的报告：最后一段回复（后面没再调工具）。
     pub fn report(&self) -> Option<&str> {
-        match self.items.last() {
+        let item = if self.outcome.is_some() {
+            self.report_index.and_then(|index| self.items.get(index))
+        } else {
+            self.items.last()
+        };
+        match item {
             Some(ChatItem::Agent(text)) if !text.trim().is_empty() => Some(text),
             _ => None,
         }
@@ -392,6 +502,13 @@ const STREAM_FLUSH_RAMP: usize = 8 * 1024;
 const STREAM_FLUSH_LONG: usize = 64 * 1024;
 
 impl Session {
+    pub fn subagent_card(&self, task: &str) -> Option<&ToolCard> {
+        self.transcript.iter().rev().find_map(|item| match item {
+            ChatItem::Tool(card) if card.task && card.id.as_deref() == Some(task) => Some(card),
+            _ => None,
+        })
+    }
+
     #[cfg(test)]
     pub fn new(token: u64, kernel: KernelChoice, cwd: PathBuf) -> Self {
         Self::of_kind(token, kernel, cwd, SessionKind::Code)
@@ -504,6 +621,8 @@ impl Session {
             turn_summaries: HashMap::new(),
             plan_folded: false,
             context_tokens: 0,
+            context_breakdown: None,
+            context_files_open: false,
             replaying: false,
             thought_done: None,
             retry: None,
@@ -521,6 +640,8 @@ impl Session {
             seen_seq: 0,
             subagents: HashMap::new(),
             viewing_task: None,
+            pending_subagent: None,
+            next_subagent_view: None,
             review_pending: false,
             changes_open: HashSet::new(),
             undo: None,
@@ -597,10 +718,59 @@ pub fn edge_fades(top: Pixels, remaining: Pixels, rem: Pixels) -> (Pixels, Pixel
 impl Session {
     /// 上下两条渐隐的高度（连续，见 [`edge_fades`]）。
     pub fn scroll_fades(&self, rem: Pixels) -> (Pixels, Pixels) {
-        let offset = self.list.scroll_px_offset_for_scrollbar().y;
-        let max = self.list.max_offset_for_scrollbar().y.max(px(0.));
-        edge_fades(-offset, max + offset, rem)
+        list_scroll_fades(&self.list, rem)
     }
+}
+
+/// 虚拟列表上下两条渐隐的高度（连续，见 [`edge_fades`]）。
+pub fn list_scroll_fades(list: &ListState, rem: Pixels) -> (Pixels, Pixels) {
+    let offset = list.scroll_px_offset_for_scrollbar().y;
+    let max = list.max_offset_for_scrollbar().y.max(px(0.));
+    edge_fades(-offset, max + offset, rem)
+}
+
+/// 距虚拟列表末尾还有多少像素（按当前已量 + 估算的高度算）。
+pub fn list_distance_to_end(list: &ListState) -> Pixels {
+    let offset = list.scroll_px_offset_for_scrollbar().y;
+    let max = list.max_offset_for_scrollbar().y.max(px(0.));
+    (max + offset).max(px(0.))
+}
+
+/// 钉住虚拟列表中的某一行（点开/收起卡片时防止视口跳走）。
+pub fn pin_list_row(
+    pin: &mut Option<RowPin>,
+    follow: &mut ScrollFollow,
+    list: &ListState,
+    row: usize,
+) {
+    follow.detach_for_pin(list);
+    if let Some(bounds) = list.bounds_for_item(row) {
+        *pin =
+            Some(RowPin { ix: row, screen_top: bounds.top(), until: Instant::now() + PIN_WINDOW });
+    }
+}
+
+/// 每帧在列表定位之后调用：把被钉住的行拉回原位。
+pub fn step_pin_list(
+    pin_slot: &mut Option<RowPin>,
+    list: &ListState,
+    wheel_active: bool,
+    now: Instant,
+) -> bool {
+    let Some(pin) = *pin_slot else { return false };
+    if now >= pin.until || list.is_scrollbar_dragging() || wheel_active {
+        *pin_slot = None;
+        return false;
+    }
+    let Some(bounds) = list.bounds_for_item(pin.ix) else {
+        *pin_slot = None;
+        return false;
+    };
+    let dy = bounds.top() - pin.screen_top;
+    if dy.abs() > px(0.5) {
+        list.scroll_by(dy);
+    }
+    true
 }
 
 /// 跟随判定的滞回带：距底这么多以内、并且是往下滚回来的，就重新吸附。
@@ -655,39 +825,14 @@ impl Session {
     }
 
     fn pin_at_row(&mut self, row: usize) {
-        self.list.pause_following_tail();
-        // 用户主动点开卡片：强跟随窗口作废，否则松手后几帧里还会被拽回底部
-        self.follow.force_until = None;
-        self.follow.armed = false;
-        self.follow.away = self.follow.away || self.distance_to_end() > FOLLOW_ATTACH;
-        if let Some(bounds) = self.list.bounds_for_item(row) {
-            self.pin = Some(RowPin {
-                ix: row,
-                screen_top: bounds.top(),
-                until: Instant::now() + PIN_WINDOW,
-            });
-        }
+        pin_list_row(&mut self.pin, &mut self.follow, &self.list, row);
     }
 
     /// 每帧在列表定位之后调用：把被钉住的行拉回原位。
     /// 返回 true 表示这一帧之后还要再排一帧——点击后的第一帧量到的还是展开前的位置，
     /// 必须等 `prepaint` 把新高度排出来，下一帧才补得上（没有弹簧动画时也一样）。
     pub fn step_pin(&mut self, now: Instant) -> bool {
-        let Some(pin) = self.pin else { return false };
-        if now >= pin.until || self.list.is_scrollbar_dragging() || self.wheel.is_some() {
-            self.pin = None;
-            return false;
-        }
-        let Some(bounds) = self.list.bounds_for_item(pin.ix) else {
-            self.pin = None;
-            return false;
-        };
-        let dy = bounds.top() - pin.screen_top;
-        if dy.abs() > px(0.5) {
-            self.list.scroll_by(dy);
-        }
-        // 钉住窗口内一直排帧：偏差这一帧可能还是 0（布局还没量到新高度）
-        true
+        step_pin_list(&mut self.pin, &self.list, self.wheel.is_some(), now)
     }
 
     /// 用户自己开始滚动 / 换会话：钉住状态作废。
@@ -741,25 +886,147 @@ fn follow_step(
     FollowStep::Hold
 }
 
-impl Session {
+impl ScrollFollow {
     pub fn note_input(&mut self, down: bool) {
-        self.follow.last_input_down = Some(down);
+        self.last_input_down = Some(down);
         if !down {
             // 用户自己往上翻了：发消息后的强跟随窗口当场作废，别跟用户抢
-            self.follow.force_until = None;
-            self.follow.armed = false;
+            self.force_until = None;
+            self.armed = false;
         }
     }
 
     /// 用户自己开始滚动 / 跳转 / 点开卡片：作废强跟随窗口。
     pub fn drop_force_follow(&mut self) {
-        self.follow.force_until = None;
-        self.follow.armed = false;
+        self.force_until = None;
+        self.armed = false;
+    }
+
+    /// 程序化定位（搜索跳转、显示恢复）之后的一小段安静期，别被自动吸附拉走。
+    pub fn quiet(&mut self, duration: Duration) {
+        self.quiet_until = Some(Instant::now() + duration);
+    }
+
+    pub fn follow_tail(&mut self, list: &ListState) {
+        list.set_follow_mode(FollowMode::Tail);
+        let now = Instant::now();
+        self.away = false;
+        self.armed = false;
+        self.quiet_until = Some(now + FOLLOW_QUIET);
+        self.force_until = Some(now + FOLLOW_FORCE);
+    }
+
+    pub fn detach_for_pin(&mut self, list: &ListState) {
+        list.pause_following_tail();
+        self.force_until = None;
+        self.armed = false;
+        self.away = self.away || list_distance_to_end(list) > FOLLOW_ATTACH;
+    }
+
+    pub fn scrolled_away(&self, list: &ListState) -> bool {
+        self.away && !list.is_following_tail()
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// 每帧在列表定位推进之后调用：按距底距离和输入方向决定吸附 / 脱离，中间带保持原状。
+    /// 返回 `true` 表示「待命态下刚来了新内容，请外层平滑滑回底部」。
+    pub fn sync(
+        &mut self,
+        list: &ListState,
+        now: Instant,
+        moving: bool,
+        wheel_active: bool,
+        content_seq: u64,
+    ) -> bool {
+        let dragging = list.is_scrollbar_dragging();
+        // 用户正拖着滚动条：强跟随作废，跟随判定让位，别把人拽回去
+        if dragging {
+            self.force_until = None;
+            self.armed = false;
+        } else if let Some(until) = self.force_until
+            && now < until
+        {
+            if !list.is_following_tail() {
+                list.set_follow_mode(FollowMode::Tail);
+            }
+            self.away = false;
+            self.armed = false;
+            return false;
+        }
+        if list.is_following_tail() {
+            self.away = false;
+            self.armed = false;
+            return false;
+        }
+        let remaining = list_distance_to_end(list);
+        let viewport = list.viewport_bounds().size.height;
+        let detach = (viewport * FOLLOW_DETACH_VIEWPORT).max(FOLLOW_DETACH_MIN);
+        // 先按几何滞回定按钮显隐：不要求静止，也不要求方向
+        if remaining <= FOLLOW_ATTACH {
+            self.away = false;
+        } else if remaining > detach {
+            self.away = true;
+        }
+        let settling = moving || wheel_active || self.quiet_until.is_some_and(|until| now < until);
+        if dragging || settling {
+            return false;
+        }
+        let tail_known = list.is_tail_measured();
+        let step = follow_step(
+            remaining,
+            detach,
+            tail_known,
+            self.last_input_down,
+            self.armed,
+            content_seq > self.armed_seq,
+        );
+        match step {
+            FollowStep::GlideToTail => {
+                self.armed = false;
+                self.away = false;
+                return true;
+            }
+            // 真滚到 1px 处 / 待命期间新内容已经贴底：没有视觉跳变，直接交回跟底
+            FollowStep::Attach => {
+                list.set_follow_mode(FollowMode::Tail);
+                self.armed = false;
+                self.away = false;
+                self.quiet_until = Some(now + FOLLOW_QUIET);
+            }
+            // 停在 1..=80px 之间：视口原地不动，只进入待命态
+            FollowStep::Arm => {
+                if !self.armed {
+                    self.armed = true;
+                    self.armed_seq = content_seq;
+                }
+                self.away = false;
+            }
+            FollowStep::Detach => {
+                self.armed = false;
+                list.pause_following_tail();
+            }
+            FollowStep::Hold => {}
+        }
+        false
+    }
+}
+
+impl Session {
+    pub fn note_input(&mut self, down: bool) {
+        self.follow.note_input(down);
+    }
+
+    /// 用户自己开始滚动 / 跳转 / 点开卡片：作废强跟随窗口。
+    pub fn drop_force_follow(&mut self) {
+        self.follow.drop_force_follow();
     }
 
     /// 程序化定位（搜索跳转、显示恢复）之后的一小段安静期，别被自动吸附拉走。
     pub fn quiet_follow(&mut self, duration: Duration) {
-        self.follow.quiet_until = Some(Instant::now() + duration);
+        self.follow.quiet(duration);
     }
 
     /// 每帧在列表定位推进之后调用：按距底距离和输入方向决定吸附 / 脱离，中间带保持原状。
@@ -769,85 +1036,7 @@ impl Session {
     /// 滚动条时也要立刻变（否则连续翻页要等 200 多毫秒才冒出按钮）；吸附才要求方向向下、
     /// 静止、尾部已实测。
     pub fn sync_follow(&mut self, now: Instant, moving: bool) -> bool {
-        let dragging = self.list.is_scrollbar_dragging();
-        // 用户正拖着滚动条：强跟随作废，跟随判定让位，别把人拽回去
-        if dragging {
-            self.follow.force_until = None;
-            self.follow.armed = false;
-        } else if let Some(until) = self.follow.force_until
-            && now < until
-        {
-            if !self.list.is_following_tail() {
-                self.list.set_follow_mode(FollowMode::Tail);
-            }
-            self.follow.away = false;
-            self.follow.armed = false;
-            return false;
-        }
-        if self.list.is_following_tail() {
-            self.follow.away = false;
-            self.follow.armed = false;
-            return false;
-        }
-        let remaining = self.distance_to_end();
-        let viewport = self.list.viewport_bounds().size.height;
-        let detach = (viewport * FOLLOW_DETACH_VIEWPORT).max(FOLLOW_DETACH_MIN);
-        // 先按几何滞回定按钮显隐：不要求静止，也不要求方向
-        if remaining <= FOLLOW_ATTACH {
-            self.follow.away = false;
-        } else if remaining > detach {
-            self.follow.away = true;
-        }
-        let settling = moving
-            || self.wheel.is_some()
-            || self.follow.quiet_until.is_some_and(|until| now < until);
-        if dragging || settling {
-            return false;
-        }
-        let tail_known = self.list.is_tail_measured();
-        let step = follow_step(
-            remaining,
-            detach,
-            tail_known,
-            self.follow.last_input_down,
-            self.follow.armed,
-            self.content_seq > self.follow.armed_seq,
-        );
-        match step {
-            FollowStep::GlideToTail => {
-                self.follow.armed = false;
-                self.follow.away = false;
-                return true;
-            }
-            // 真滚到 1px 处 / 待命期间新内容已经贴底：没有视觉跳变，直接交回跟底
-            FollowStep::Attach => {
-                self.list.set_follow_mode(FollowMode::Tail);
-                self.follow.armed = false;
-                self.follow.away = false;
-                self.follow.quiet_until = Some(now + FOLLOW_QUIET);
-            }
-            // 停在 1..=80px 之间：视口原地不动，只进入待命态
-            FollowStep::Arm => {
-                if !self.follow.armed {
-                    self.follow.armed = true;
-                    self.follow.armed_seq = self.content_seq;
-                }
-                self.follow.away = false;
-            }
-            FollowStep::Detach => {
-                self.follow.armed = false;
-                self.list.pause_following_tail();
-            }
-            FollowStep::Hold => {}
-        }
-        false
-    }
-
-    /// 距列表末尾还有多少像素（按当前已量 + 估算的高度算）。
-    pub fn distance_to_end(&self) -> Pixels {
-        let offset = self.list.scroll_px_offset_for_scrollbar().y;
-        let max = self.list.max_offset_for_scrollbar().y.max(px(0.));
-        (max + offset).max(px(0.))
+        self.follow.sync(&self.list, now, moving, self.wheel.is_some(), self.content_seq)
     }
 }
 
@@ -1123,18 +1312,13 @@ impl Session {
     pub fn follow_tail(&mut self) {
         self.display_scroll = None;
         self.wheel = None;
-        self.list.set_follow_mode(FollowMode::Tail);
-        let now = Instant::now();
-        self.follow.away = false;
-        self.follow.armed = false;
-        self.follow.quiet_until = Some(now + FOLLOW_QUIET);
-        self.follow.force_until = Some(now + FOLLOW_FORCE);
+        self.follow.follow_tail(&self.list);
     }
 
     /// 往上翻过、离开了底部（列表不再自动跟随）：显示「回到底部」按钮。
     /// 用滞回状态（见 [`ScrollFollow`]），不是逐帧拿几何距离判——否则按钮会一直闪。
     pub fn scrolled_away(&self) -> bool {
-        self.follow.away && !self.list.is_following_tail()
+        self.follow.scrolled_away(&self.list)
     }
 
     /// 离开底部之后又来了新内容（「回到底部」按钮上带个点）
@@ -2558,6 +2742,7 @@ mod tests {
                 agent: "explore".into(),
                 prompt: "找一找".into(),
                 items: vec![ChatItem::Agent("找到了".into())],
+                ..Default::default()
             },
         );
         assert!(s.retained_bytes() > s.transcript.iter().map(ChatItem::heap_bytes).sum::<usize>());
@@ -3063,6 +3248,32 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn context_breakdown_follows_events_and_acp_clears_it() {
+        let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        let breakdown = ContextBreakdown {
+            system_prompt: 10,
+            tools: 5,
+            files: vec![claudesktop_core::ContextFileUsage { name: "a.rs".into(), tokens: 3 }],
+            memory: 2,
+            conversation: 20,
+            conversation_estimated: true,
+        };
+        s.apply_event(KernelEvent::ContextBreakdownUpdated { breakdown: breakdown.clone() }, None);
+        assert_eq!(s.context_breakdown.as_ref(), Some(&breakdown));
+        // 基线拆分也把上下文大小顶上（第一轮之前圆环就有数）
+        assert_eq!(s.context_tokens, breakdown.total());
+        // 外部内核只报总量：清掉五类，悬停卡退回单色
+        s.apply_event(
+            KernelEvent::ContextUsageUpdated {
+                usage: ContextUsageView { used: 40, size: 1000, cost: None },
+            },
+            None,
+        );
+        assert_eq!(s.context_breakdown, None);
+        assert_eq!(s.context_tokens, 40);
+    }
+
+    #[core::prelude::v1::test]
     fn auth_required_keeps_panel_until_success() {
         let mut s = Session::new(1, KernelChoice::Acp("custom-1".into()), PathBuf::from("."));
         let methods = vec![claudesktop_core::AuthMethodView {
@@ -3341,6 +3552,121 @@ mod tests {
         assert!(
             matches!(&s.subagents["t2"].items[0], ChatItem::Tool(c) if c.phase == ToolPhase::Failed)
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_replay_settles_interrupted_children_and_rewind_removes_them() {
+        let records = vec![
+            Record::user("派两个子任务"),
+            ev(KernelEvent::ToolCallStarted {
+                id: "t1".into(),
+                title: "Task 查样本".into(),
+                status: "pending".into(),
+                kind: "think".into(),
+                parent: None,
+            }),
+            ev(KernelEvent::SubagentStarted {
+                task: "t1".into(),
+                agent: "explore".into(),
+                prompt: "查样本".into(),
+            }),
+            ev(KernelEvent::ToolCallStarted {
+                id: "t1/read".into(),
+                title: "Read fixture.txt".into(),
+                status: "in_progress".into(),
+                kind: "read".into(),
+                parent: Some("t1".into()),
+            }),
+        ];
+        let mut s = Session::from_records(1, meta(), records, &Default::default());
+        assert!(s.subagent_card("t1").unwrap().phase == ToolPhase::Failed);
+        assert!(
+            matches!(&s.subagents["t1"].items[0], ChatItem::Tool(card) if card.phase == ToolPhase::Failed)
+        );
+        s.viewing_task = Some("t1".into());
+        s.truncate_to(0);
+        assert!(s.subagents.is_empty());
+        assert!(s.viewing_task.is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn acp_subagent_stays_running_after_parent_turn_and_updates_report_in_place() {
+        use claudesktop_core::{SubagentActivity, SubagentOutcome};
+        let mut s = Session::new(1, KernelChoice::Acp("custom-1".into()), PathBuf::from("."));
+        s.begin_turn();
+        let started = || KernelEvent::ToolCallStarted {
+            id: "acp-subagent-task".into(),
+            title: "Task 查样本".into(),
+            status: "completed".into(),
+            kind: "subagent".into(),
+            parent: None,
+        };
+        let task = "acp-subagent-task".to_owned();
+        s.apply_event(started(), None);
+        s.apply_event(
+            KernelEvent::SubagentStarted {
+                task: task.clone(),
+                agent: String::new(),
+                prompt: "查样本".into(),
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::SubagentActivityChanged {
+                task: task.clone(),
+                activity: SubagentActivity::Running,
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::UserQuestion {
+                id: 23,
+                questions: Vec::new(),
+                tool: Some(format!("{task}/ask_user")),
+            },
+            None,
+        );
+        s.apply_event(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }, None);
+        assert!(s.subagent_card(&task).unwrap().phase == ToolPhase::Running);
+        assert!(s.pending_question().is_some());
+        for (text, append) in [("部分", false), ("报告", true), ("最终报告", false)] {
+            s.apply_event(
+                KernelEvent::SubagentMessage {
+                    task: task.clone(),
+                    message: "report".into(),
+                    from_parent: false,
+                    text: text.into(),
+                    append,
+                },
+                None,
+            );
+        }
+        s.apply_event(started(), None);
+        assert_eq!(
+            s.transcript
+                .iter()
+                .filter(|item| matches!(item, ChatItem::Tool(card) if card.task))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(s.subagents[&task].items.as_slice(), [ChatItem::Agent(text)] if text == "最终报告")
+        );
+        s.apply_event(
+            KernelEvent::SubagentFinished {
+                task: task.clone(),
+                outcome: SubagentOutcome::Cancelled,
+                reason: "cancelled".into(),
+                report: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            None,
+        );
+        assert_eq!(s.subagents[&task].outcome, Some(SubagentOutcome::Cancelled));
+        assert_eq!(s.subagent_card(&task).unwrap().result.as_ref(), "已停止");
+        assert!(s.pending_question().is_none());
     }
 
     #[core::prelude::v1::test]
@@ -3623,6 +3949,7 @@ mod tests {
                     reasoning_tokens: 10,
                     context_tokens: 130,
                     cache_read_tokens: 80,
+                    task: None,
                 },
                 None,
             );
@@ -3642,6 +3969,7 @@ mod tests {
                 reasoning_tokens: 0,
                 context_tokens: 0,
                 cache_read_tokens: 0,
+                task: None,
             },
             None,
         );
@@ -3684,6 +4012,7 @@ mod tests {
                 reasoning_tokens: 0,
                 context_tokens: 0,
                 cache_read_tokens: 0,
+                task: None,
             },
             None,
         );
@@ -5003,5 +5332,128 @@ mod tests {
         assert!(l[1].body && l[1].nested);
         assert!(l[2].body && l[2].nested);
         assert!(l[5].body && l[5].nested);
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_usage_accumulates_and_replays_without_double_count() {
+        let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        s.transcript.push(ChatItem::User {
+            text: "派发子任务".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.begin_turn();
+        s.context_tokens = 2_500;
+        s.cache_hit = Some(75);
+        s.apply_event(
+            KernelEvent::ToolCallStarted {
+                id: "t1".into(),
+                title: "调研代码".into(),
+                status: "in_progress".into(),
+                kind: "subagent".into(),
+                parent: None,
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::SubagentStarted {
+                task: "t1".into(),
+                agent: "explore".into(),
+                prompt: "找入口".into(),
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::SubagentChunk {
+                task: "t1".into(),
+                text: "abcdefgh".into(),
+                thought: false,
+            },
+            None,
+        );
+        assert_eq!(s.subagents["t1"].live_total_tokens(true), (2, false));
+
+        s.apply_event(
+            KernelEvent::UsageUpdated {
+                input_tokens: 100,
+                output_tokens: 40,
+                reasoning_tokens: 10,
+                context_tokens: 0,
+                cache_read_tokens: 0,
+                task: Some("t1".into()),
+            },
+            None,
+        );
+        assert_eq!(s.context_tokens, 2_500);
+        assert_eq!(s.cache_hit, Some(75));
+        assert_eq!(s.subagents["t1"].live_total_tokens(true), (140, true));
+
+        // 结束事件带总用量：覆盖而不是二次累加
+        s.apply_event(
+            KernelEvent::SubagentFinished {
+                task: "t1".into(),
+                outcome: claudesktop_core::SubagentOutcome::Completed,
+                reason: "end_turn".into(),
+                report: Some("找到了".into()),
+                input_tokens: 150,
+                output_tokens: 55,
+                reasoning_tokens: 15,
+            },
+            None,
+        );
+        assert_eq!(s.subagents["t1"].live_total_tokens(false), (205, true));
+        assert_eq!(s.subagents["t1"].usage.reasoning, 15);
+
+        // 从持久化记录重放时同样恢复出最终用量
+        let records = vec![
+            Record::user("派发子任务"),
+            Record::Event {
+                event: KernelEvent::ToolCallStarted {
+                    id: "t1".into(),
+                    title: "调研代码".into(),
+                    status: "in_progress".into(),
+                    kind: "subagent".into(),
+                    parent: None,
+                },
+            },
+            Record::Event {
+                event: KernelEvent::SubagentStarted {
+                    task: "t1".into(),
+                    agent: "explore".into(),
+                    prompt: "找入口".into(),
+                },
+            },
+            Record::Event {
+                event: KernelEvent::SubagentFinished {
+                    task: "t1".into(),
+                    outcome: claudesktop_core::SubagentOutcome::Completed,
+                    reason: "end_turn".into(),
+                    report: Some("找到了".into()),
+                    input_tokens: 150,
+                    output_tokens: 55,
+                    reasoning_tokens: 15,
+                },
+            },
+        ];
+        let meta = SessionMeta {
+            id: "s1".into(),
+            title: "t".into(),
+            cwd: PathBuf::from("."),
+            agent: "builtin".into(),
+            kernel_session_id: None,
+            kernel_sessions: Vec::new(),
+            created_ms: 0,
+            updated_ms: 0,
+            archived: false,
+            task: false,
+            worktree: None,
+            kind: claudesktop_core::SessionKind::Code,
+            web: None,
+            mode: None,
+            queued: Vec::new(),
+        };
+        let replayed =
+            Session::from_records(2, meta, records, &crate::settings::Settings::default());
+        assert_eq!(replayed.subagents["t1"].live_total_tokens(false), (205, true));
     }
 }

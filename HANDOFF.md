@@ -7,6 +7,7 @@
 
 ## 构建 / 测试
 
+- **隔离源码快照可用 ZIP 保留中文路径**（2026-11-28）。本机 `tar.exe` 解 `git archive` 生成的 TAR 时，部分中文文档路径报 `Invalid empty pathname`。改用 `git archive --format=zip` 和 `Expand-Archive -LiteralPath` 已复核。
 - **本机 cargo 在 `D:\dev\cargo\bin`，不在 PATH 里**（2026-11-25）：`cargo`/`rustfmt` 直接敲会报「无法将 cargo 项识别为 cmdlet」。先 `$env:Path="D:\dev\cargo\bin;$env:Path"` 再构建；目标目录固定 `$env:CARGO_TARGET_DIR="D:/t3"`，否则 `ring` 在项目内 `target` 下报 D8050。
 - **lld 链接器要用 `rust-lld.exe`，不是 `gcc-ld\lld-link.exe`**（2026-11-25）：本机 `D:\dev\cargo\config.toml` 里配 `linker` 时，`lib/rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe` 是固定 link flavor 的构建，会忽略并拒绝 rustc 传来的 `-flavor link`（报 `could not open 'link'`）；同目录树的 `...\bin\rust-lld.exe` 是多路复用器，接受该参数。链接器配好后 debug PDB 从 660 MB 降到 120 MB。`[profile.dev]` 与 `[profile.dev.package."*"]` 都设 `debug = false` / `line-tables-only`；`D:/t3/debug` 清理旧增量后从 20.8 GB 降到约 3.8 GB。裁剪 tree-sitter feature 后 debug exe 117.5 → 107.6 MB，`syntax.rs` 的别名表对缺失语言自动跳过，不用改代码。
 - **桌面端没有 lib target**：`cargo test -p claudesktop --lib` 报 "no library targets found"，单测入口是 `cargo test -p claudesktop --bin claudesktop`。
@@ -114,6 +115,9 @@
 - **改右侧栏默认宽度后老用户看不到变化**（2026-11-28）：`workspace.rs` 启动时优先读 `<数据目录>/layout.json` 里的 `right_dock.size`，存过 460 就不会再跑 `right_dock_w()`。`PANEL_DEFAULT_W` 从 `rems(28.75)`(460px) 收到 `rems(20.)`(320px) 后，验默认值要删 `layout.json` 或走「重置工作区布局」；不要为此升 `persist.rs` 的 `LAYOUT_SCHEMA_VERSION`（会连用户所有分屏和弹出窗存档一起清掉）。
 - **侧栏覆盖层不能拿窗口坐标直接当绝对定位 `top/left`**：全局顶栏 `chrome_bar` 独立占顶部 `CHROME_H` 后，主体 `h_flex` 容器的原点在 `(0, CHROME_H)`。`SidebarSpinners` 若按 `prepaint` 记下的窗口坐标去摆 `div().absolute().top(clip.origin.y)`，会把 `CHROME_H` 再加一遍（往下偏约 48px）。现改由 `SidebarSpinners` 在 `canvas` 的 `paint` 阶段直接用窗口坐标绘制闪烁圆点（`motion::paint_pulse_dot`），并在 `prepaint` 取数、同时按侧栏开合滑移量 `slide_dx` 裁切平移，既消除了顶栏高度偏移也省掉了 `render` 时的 1 帧滞后。
 - **命令运行中的双块 / 扫光跳帧**（2026-11-27）：原先在绘制阶段记时，下一拍却在绘制前检查 14ms 门槛。60Hz 下，前一帧从回调到画出动画若用了 3ms，下一拍只过去约 13.7ms，就再等一拍。现由 `wait_for_tick` 在发出通知时更新 `LAST_LOOP_TICK`，正文、侧栏和并排面板的绘制都不改这个时刻。真实 PowerShell + 隐藏窗口的两对对照，持续输出时绘制间隔 p95 从 32.1–35.2ms 降到 17.8–18.3ms（`.claudesktop/bench/command-frame-1127/native-summary.json`）。
+- **加载动效改走 D3D11 保留场景**（2026-11-28）：旧覆盖层即使复用正文缓存，每拍仍会唤醒 GPUI，扫光还会分档重复画字。现在由同一 Scene 记录双块、字形和侧栏呼吸点，窗口可见时按合成节拍推进着色器时钟。隐藏窗口对同一份 Scene 间隔 173ms 读回两次，三种运行状态只有动画像素变化，关闭动画时完全相同。400 行历史、5 秒的两对模拟帧消息测试，根视图重绘 217 / 211 → 50 / 52 次。这个计数衡量界面工作量，实屏掉帧要另测呈现时序。记录在 `.claudesktop/bench/loading-motion/`。
+- **流式代码围栏由解析器在 EOF 收束**：预览额外加结束围栏会让每次追加都变成替换，短正文还会走主线程同步解析。保留未闭合的代码围栏，让 `TextViewState::set_text` 识别追加；行内代码和粗体仍补齐。帧压测的逐帧推送钩子会每个 chunk 通知根视图，真实事件只在合批提交时通知。
+  编译结束后同机串行跑 400 行历史、300 次追加，界面工作耗时 p95 从 52.40ms 降到 14.87ms，最大值从 61.76ms 降到 26.51ms。并行编译时同一候选 p95 曾为 35.17ms；压测独立进程要等编译停稳，帧间隔与界面工作耗时分开读。
 - **`Reveal` 必须一直挂着，自动收起不能播弹簧**（2026-11-24）：只在 `reveal < 1.0` 时包 `Reveal`，展开期间它的高度从没量过（`height == None`），一收起第一帧按 0 排，整页塌一下再弹回。列表里 `layout.member` 的行一律挂 `Reveal::new(..)`，进度 1.0 也挂。反过来，自动收起（新行涌入、正文到达、`apply_event`）得走 `reveal_progress_when(.., animate=false)`（内部 `Spring::with_travel(false)`，直接落位、不请求帧），否则每出一行列表高度都一涨一缩。只有用户点过的组（`Session::animated_group`）才播。
 - **折叠态工具的 `ToolCallProgress` 会每 500ms 重排整页**（2026-11-24）：`run_shell` 跑着时每 0.5 秒报一次最新几行，原来每次进 `apply_event` 都改 `ToolCard.output` 并 `cx.notify()`——那条工具收在折叠组里看不见，却让虚拟列表重测行高、内容区整页重排，还把滚动的转圈画了一帧就重置。现在两条一起：`ChatApp` 收到进度先按 `is_tool_output_visible` 判断这条展开着没有，不可见就不通知；`ChatItem::fingerprint` 不再把 `output.len()` 编进去（改在 `Session::row_key` 里只对**展开中**的工具行算长度），折叠行的指纹不随输出变。
 - **内层滚动区不能在 capture 阶段「放行」，要自己滚掉**（2026-11-24）：展开的工具输出靠 `overflow_y_scroll` 自己滚，`div` 的内置处理**不调用** `stop_propagation`，同一条 `ScrollWheelEvent` 会继续走 bubble 到外层对话 `List`，两边各滚一次（双滚动、整页跟着硬跳）。正确做法是在 capture 阶段按指针命中的句柄直接 `set_offset`，并**照常** `cx.stop_propagation()`；登记命中区时要和 `window.content_mask().bounds` 求交，卡片被视口裁掉的那半不能再命中。
@@ -146,7 +150,9 @@
 - **慢速连滚要量整格内的速度起伏**（2026-11-26，旧曲线基线）：相邻两帧速度连续，下一格到来前仍可能已经大幅减速。按 80/120/160ms 间隔各推 14 格，用相邻两帧（60Hz）或四帧（180Hz）的累计位移比较巡航速度。60Hz 单格前 50ms 从 12 增至 21 逻辑像素。180Hz、150% 缩放下，160ms 一格的峰谷比由 2.17 降至 1.22，单格前三帧由 0/1/1 变为 3/3/3 物理像素。
   隐藏窗口载入 30 轮纯文本后，用 Windows 滚轮消息先上滚一格，停稳后再以 160ms 间隔上滚两格，离屏正文分别移动 144、288 物理像素（144 DPI，每格三行），下滚三格回到原位。前台呈现节拍与 Kimi 的实机对照仍待测量。
   起步截图和总位移用两次独立输入。debug 离屏截图在 UI 线程读回并保存 PNG，本机一次请求约 0.9–1.8s，超过滚轮的 500ms 过期阈值。在同一格中途截图会干扰后续推进，实测曾只走首步 3 物理像素。
-- **短程滚轮的主观迟滞先查位移换算和曲线**（2026-11-27）：`wheel_motion=short` 时三行一格固定为 64px，再用 120ms、`y1=0.03` 的慢启动曲线推进。144 DPI / 180Hz release 实测首步约 5.2ms，但只走 0.667px；过半 p50 为 60.5ms，收尾 p50 为 115.2ms。单步到内容 paint 的 p50/p95 为 2.11/2.83ms，阻塞步为 0，说明普通短会话不是掉帧或列表卡住。「关」会把 100.8px 当帧走完，「标准」同样 100.8px 但收尾 p50 为 194.3ms。不要拿无节拍隐藏窗口约 260ms 的 paint 间隔当用户时延。脚本和摘要见 `.claudesktop/bench/wheel-latency-20261127/`。
+- **短程滚轮动画的节拍验收**（2026-11-27）：`wheel_motion=short` 时三行一格固定为 64px，再用 120ms 曲线推进。144 DPI / 180Hz release 补绘制节拍后，首步约 5.2ms、位移 0.667px，过半 p50 为 60.5ms，收尾 p50 为 115.2ms。该组数据只验证动画步进。脚本和摘要见 `.claudesktop/bench/wheel-latency-20261127/`。
+- **滚轮输入到正文首帧要单独量**（2026-11-28）：人工补 `WM_PAINT` 会掩盖原窗口等帧的时间，隐藏窗口自带的 250ms 绘制也会拉长结果。复现时先确认 exe，再将本机鼠标输入、正文的 `input/step/paint` 与 DXGI 提交对齐。现有 debug 窗口从鼠标输入到下一次提交最慢 317ms，前后两次提交调用均不到 0.1ms。同一 debug exe 的隔离窗口最慢 11ms，正文处理到绘制最慢 10ms。原窗口有提交也无法判断正文是否已动，`CLAUDESKTOP_WHEEL_TRACE` 需在启动时启用。证据在 `.claudesktop/bench/wheel-first-frame-20261128/`。
+- **滚轮验收要覆盖恢复已保存的布局**（2026-11-28）：恢复布局会创建新的 `ContentView`。原滚轮回调通知的是 `ChatApp` 初始持有的内容区，恢复出的正文只能等其他刷新。没有动画帧的时间达到 500ms 后，滚轮余量会过期。修复后，滚轮回调按收到事件的内容区及其会话更新正文。相同保存布局的 Release A/B 中，输入到首绘中位 73.19 → 4.97ms，最慢 234.95 → 7.72ms。修复版连滚 28 格，1792 逻辑像素全部应用。离屏定时器会补画，旧版样本最终也能走完。原始记录在 `.claudesktop/bench/wheel-first-frame-20261128/` 的 `release-restored-*` 与 `release-fixed-restored-*`。
 - **滚轮曲线与落定帧**（2026-11-24）：Chromium 在 2024 年移除了 Impulse，156 的鼠标滚轮参考曲线为
   `EASE_IN_OUT + INVERSE_DELTA`。默认一格 96px、200ms，欠量从 120px 增至 480px 时默认段长线性缩至 100ms。
   旧控制点横坐标 `x1 > x2` 会在中慢速连滚时放大速度起伏。固定横坐标 0.42/0.58，继承速度过大时缩短段长以压住 `y1`，
@@ -448,9 +454,29 @@
   **只给 chip 设 min_w 不够**，外层 trigger 撑在 min-content 上，里面照样缩不了；
   发送键外层 `flex_shrink_0`，卡片 `overflow_hidden` 兜底（deferred 弹层不受它影响）。
   **新的 chip 里放长度不由我们定的文字（项目名 / 模型名 / 分支名）时记得 `.shrink()`。**
+- **上下文悬停卡的内容闭包拿不到 `ChatApp`**：`HoverCard::content` 是 `Fn(&mut HoverCardState, &mut Window, &mut Context<HoverCardState>)`，
+  渲染时先把 gauge / 五类拆分 / 文件展开态拷成一份 `gauge::Card`，动作靠 `cx.entity()` + `app.update` 回主视图。
+  文件展开态放 `ChatApp::context_files_open`，别用 `window.use_keyed_state`：弹层内容不会自己重画，
+  要点一下能 `cx.notify()` 到 `ChatApp`、重走 composer render 才会重建内容。
+- **200 格点阵用一次 `canvas` + `window.paint_quad` 画**，不要铺 200 个 div（Taffy 节点爆炸）。
+  格子尺寸按 `bounds` 现算（40 列 × 5 行，间距按宽度取 1/200），圆角 `Corners::all(cell * 0.24)`；
+  `Pixels / 整数` 不编译，写 `/ 2.` 或 `* 0.5`。
+- **上下文五类拆分是独立事件 `KernelEvent::ContextBreakdownUpdated`**，只发给主会话：子会话、压缩、
+  每一步请求都各有自己的总量，别塞进 `UsageUpdated`（会让终端用户看到子任务的上下文）。
+  它不进 `Record`，所以恢复的历史会话是单色点阵，下一轮 `UsageUpdated` 后才变五色；ACP 外部内核的
+  `ContextUsageUpdated` 要顺手清掉 `context_breakdown`，卡片才能退回单色。
 
 ## 内核 / 工具
 
+- **`max_tokens` 必须按模型下发，别再全局写死**（2026-11-28）：magpie `/v1/models` 的 99/100 个模型都带精确的 `max_output_tokens`（`auto/deepseek-v4.1-flash` 是 200,000，`...-flash-fast` 只有 32,768，`nemotron-3.5-lightning-free` 是 4,096），原来 `ModelInfo` 只解析窗口、`anthropic.rs` 硬编码 16,384，把 200K 的模型砍到 1/12（思考一长就「空回复 / 额度耗尽」），反向写死 64K 又会打爆 4K 的模型。现在 `parse_model_list` 同时取窗口和输出上限（`max_output_tokens` / `max_completion_tokens` / `output_token_limit` / `max_output` / `max_tokens` / OpenRouter 的 `top_provider`），`ProviderProfile::max_output_tokens` → `Kernel::set_max_output_tokens` → `run_steps` 里按 `(模型, 上限, 档位)` 造 provider。优先级：用户显式 `params.max_tokens` > 端点上报 > `fallback_max_tokens` 家族表 > `clamp_to_window` 夹紧（输入 × 1.1 + 1024 的余量，至少 4K），所以 `grok-4.7`（窗口 = 上限）不会每轮 400。模型列表拿到的三个入口（`start_fetch_models` / 批量获取 / `magpie_bootstrap`）都要同步调用两个 setter，只推窗口会让输出上限一直走兜底。**只有 Anthropic 协议自动下发推导值**（它必填）；OpenAI 兼容 / Responses 在用户没设 `params.max_tokens` 时**不发这个字段**——推理模型只认 `max_completion_tokens`，硬塞会 400。
+- **网关日志只看 HTTP 状态会漏掉流内错误**（2026-11-28）：三种协议的 SSE 错误都是 `status: 200` + 事件里带 `error`（OpenAI 顶层、Responses 的 `response.failed`、Anthropic 的 `type: "error"`），`StreamStats` 现在把它回填进 `RequestLog.error`，状态码保持原样。Responses 还有不带 `error` 包的扁平 `{"type":"error"}`；流末最后一行可能没有换行（上游直接断），结束前要 `flush` 一次。排查「全 200 但实际报错」要先看 `error` 字段。
+- **自动模式的子会话没有 `ask_user`**（2026-11-28）：`denial_text` / `FAILED` / `denials_give_up` 都让模型「去问用户」，子会话照着做只会拿到「未知工具」。按 `is_subagent(session)` 换成 `denial_text_subagent` / `FAILED_SUBAGENT`，要求它换只读路子或停下回报主会话。
+- **分类器看不到被执行的脚本正文**（2026-11-28）：`node .tmp/x.mjs` 这类命令原来只带一行命令行，分类器常把临时脚本当成外泄或危险动作。`auto::script_previews` 现在附上正文（限 4000 字符、只读前 32 KiB）：只认解释器 + 工作区内（`canonicalize` 后忽略大小写比较，符号链接逃不出去）+ 非受保护路径 + 非二进制，读不到就不带（边界不降）。参数要扫全部、跳过选项值（`pwsh -ExecutionPolicy Bypass -File x.ps1` 也能找到），`-c` / `-e` / `-m` 内联代码本来就在命令行里，不重复附；截断提示用英文并说明尾部未审。
+- **读本程序自己的凭据文件要单独拦**（2026-11-28）：`read_file` / `grep` 原来走 `Access::Read => Allow` 免审快路，模型读一下数据目录的 `settings.json` 就把 API Key 抄进对话了。新增 `safety::is_app_secret_path`（只认 `settings.json` / `brave_key` / `deepseek_key` / `mcp.json` / `auth.json` 和 `mcp-auth/**`，`sessions/`、`gateway/` 日志和项目 `.env` 照旧放行），自动模式走 `hard_block`，其他模式改走人工确认。路径逐段忽略大小写比较（Windows 路径不区分大小写，`strip_prefix` 区分）；`grep` / `glob` 的根是数据目录的上级时也拦（结果会带出文件名）。`secret_read_target` 不猜命令形状：先看整条命令里「按路径段出现的数据目录名 + 凭据文件名」的组合（纯子串会误杀 `-p claudesktop` / `fix(claudesktop):` 这类项目名），再对每个去壳 token 展开 `%VAR%` / `$env:VAR` 比对，`(Get-Content …)`、`cd …; cat …`、`node -e`、`[IO.File]::ReadAllText` 都能认出来。
+
+- **自动分类器的缓存统计**（2026-11-28）。用量页按整轮汇总，排查分类器先从网关日志筛 `purpose=auto`。改动前 DeepSeek V4.1 Flash 样本 293 次里 291 次读到缓存，命中输入 token 占 69.4%。零输入 token 的日志缺少可比较的用量。Anthropic 分类请求现按授权记录分块，在动作前放断点。滑窗移除旧记录或回退时，按当前授权重建请求。兼容端点是否遵守 `cache_control` 要用同端点 A/B 验证。
+- **子任务收尾要同时核对终态、日志和后台命令归属**（2026-11-28）。报告截断或步数耗尽应回失败，工具前旁白只留在过程里。子任务的普通后台命令归主会话，失败或停止时只清理该子任务启动的命令。完整报告由 `SubagentFinished` 持久化。旧日志只有摘要时，只有最后一段子会话正文和摘要吻合才补回全文。并行入口要执行和串行入口一致的白名单校验。
+- **Anthropic 休眠快查取消后要认最新标签**（2026-11-28）。两条相邻的用户消息会合并进一个请求消息。模拟端点取首个标签会把取消后发出的新消息当成上一轮，误报 `send did not reach provider`。`hibernate-bench.mjs` 按最新消息的最后一个标签验收。修正后隐藏窗口快查通过，4 个会话、31 次请求和 17 次历史核对，结果在 `.claudesktop/bench/subagent-fixes-20261128-132724/`。
 - **插话（steer）只能在步间注入，且不能跟新消息抢第 0 步**（2026-11-25）：`run_steps` 第 0 步正上方
   刚由 `prepare_prompt` 提交用户消息，此时再取插话就成了连续两条 `user`（Anthropic 400），所以第 0 步
   不收、留到第 1 步；模型说完最后一段话时若 `pending_steer` 非空要 `continue` 再跑一步，否则输入框

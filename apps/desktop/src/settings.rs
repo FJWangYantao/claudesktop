@@ -146,6 +146,9 @@ pub struct ProviderProfile {
     /// 同一次获取里端点报告的上下文窗口（模型 ID → token；输入框旁的上下文用量用）
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_windows: BTreeMap<String, u64>,
+    /// 同一次获取里端点报告的单次输出上限（模型 ID → token；请求时下发 `max_tokens`）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_output_tokens: BTreeMap<String, u64>,
     /// 透传参数（温度 / 最大 token / 额外 JSON 字段）
     pub params: RequestParams,
     /// 这套是 magpie 网关自动建的（`magpie_profile`）：模型列表由网关自动喂，
@@ -178,11 +181,13 @@ impl ProviderProfile {
         }
     }
 
-    /// 记下一次获取到的模型列表（连同窗口大小）。
+    /// 记下一次获取到的模型列表（连同窗口大小和输出上限）。
     pub fn set_models(&mut self, models: &[ModelInfo]) {
         self.models = models.iter().map(|m| m.id.clone()).collect();
         self.context_windows =
             models.iter().filter_map(|m| Some((m.id.clone(), m.context_window?))).collect();
+        self.max_output_tokens =
+            models.iter().filter_map(|m| Some((m.id.clone(), m.max_output_tokens?))).collect();
     }
 
     /// 进输入框模型菜单的模型：默认全进，清单里关掉的（`menu_hidden`）除外。
@@ -203,12 +208,28 @@ impl ProviderProfile {
     /// 对不上完整 ID 时按最后一段找。
     pub fn context_window(&self, model: &str) -> Option<u64> {
         self.context_windows.get(model).copied().or_else(|| {
-            self.context_windows
-                .iter()
-                .find(|(id, _)| id.rsplit('/').next() == Some(model))
-                .map(|(_, n)| *n)
+            self.context_windows.iter().find(|(id, _)| same_model(id, model)).map(|(_, n)| *n)
         })
     }
+
+    /// 某个模型的单次输出上限（同 `context_window` 的匹配规则，同名多取最小值）。
+    pub fn output_limit(&self, model: &str) -> Option<u64> {
+        self.max_output_tokens.get(model).copied().or_else(|| {
+            self.max_output_tokens
+                .iter()
+                .filter(|(id, _)| same_model(id, model))
+                .map(|(_, n)| *n)
+                .min()
+        })
+    }
+}
+
+/// `provider/name` 和 `name` 当成同一个模型（两边都取最后一段比较）。
+fn same_model(id: &str, model: &str) -> bool {
+    fn tail(s: &str) -> &str {
+        s.rsplit('/').next().unwrap_or(s)
+    }
+    id == model || tail(id) == tail(model)
 }
 
 /// 自研内核设置：多套来源；全局默认模型由 `active` 和该来源的 `model` 一起确定。
@@ -1323,6 +1344,7 @@ impl Settings {
         let mut config = BuiltinConfig::new(p.provider_config(), cwd);
         // 自动压缩要知道窗口多大
         config.context_windows = p.context_windows.clone().into_iter().collect();
+        config.max_output_tokens = p.max_output_tokens.clone().into_iter().collect();
         // 端点回过 400 的看不了图的模型：历史里的图片换成占位，不让整个会话卡住
         config.no_vision_models = self.no_vision_models.clone();
         config.max_steps = self.max_steps;
@@ -1451,6 +1473,7 @@ impl BuiltinSettings {
             models: Vec::new(),
             menu_hidden: Vec::new(),
             context_windows: BTreeMap::new(),
+            max_output_tokens: BTreeMap::new(),
             params: RequestParams {
                 temperature: None,
                 max_tokens: None,
@@ -1515,6 +1538,10 @@ impl BuiltinSettings {
         self.current().context_window(model)
     }
 
+    pub fn output_limit(&self, model: &str) -> Option<u64> {
+        self.current().output_limit(model)
+    }
+
     pub fn provider(&self) -> ProviderConfig {
         self.current().provider_config()
     }
@@ -1523,6 +1550,18 @@ impl BuiltinSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 顶栏的模型名可能带也不带 `provider/` 前缀，两边都要能对上。
+    #[core::prelude::v1::test]
+    fn model_limits_match_with_or_without_the_provider_prefix() {
+        assert!(same_model("provider/name", "name"));
+        assert!(same_model("name", "provider/name"));
+        assert!(!same_model("provider/a", "provider/b"));
+        let mut profile = ProviderProfile::default();
+        profile.max_output_tokens.insert("provider/name".into(), 8_192);
+        assert_eq!(profile.output_limit("name"), Some(8_192));
+        assert_eq!(profile.output_limit("provider/name"), Some(8_192));
+    }
 
     #[core::prelude::v1::test]
     fn default_model_selects_its_provider_and_survives_reload() {

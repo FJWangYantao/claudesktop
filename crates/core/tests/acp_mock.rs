@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use claudesktop_core::{
     AcpKernel, AcpKernelConfig, EventSink, Kernel, KernelEvent, RoutedEvent, SessionKind,
-    SessionSpec, UserPrompt,
+    SessionSpec, SubagentActivity, SubagentOutcome, UserPrompt,
 };
 
 fn mock_command() -> String {
@@ -147,6 +147,78 @@ fn mock_agent_full_event_chain() {
     assert_eq!(turn, "end_turn");
 
     assert!(!tags.contains(&"fatal"), "unexpected fatal: {events:?}");
+}
+
+#[test]
+fn acp_subagent_routes_details_and_permissions_and_can_be_cancelled_after_parent_turn() {
+    let events: Arc<Mutex<Vec<RoutedEvent>>> = Arc::default();
+    let sink: EventSink = {
+        let events = events.clone();
+        Arc::new(move |event| events.lock().unwrap().push(event))
+    };
+    let kernel = AcpKernel::spawn(
+        AcpKernelConfig {
+            command: format!("{} --resume=resume", mock_command()),
+            cwd: workspace_root(),
+            debug_wire: false,
+            auto_approve: false,
+            env: Vec::new(),
+        },
+        sink,
+    )
+    .unwrap();
+    let wait = |predicate: &dyn Fn(&KernelEvent) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = events.lock().unwrap();
+            if let Some(event) = events.iter().find(|entry| predicate(&entry.event)) {
+                return event.clone();
+            }
+            assert!(Instant::now() < deadline, "timed out: {events:?}");
+            drop(events);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|event| matches!(event, KernelEvent::Connected { .. }));
+    kernel.new_session(1, SessionSpec::default()).unwrap();
+    let started = wait(&|event| matches!(event, KernelEvent::Started { .. }));
+    let KernelEvent::Started { session_id: sid, .. } = started.event else { unreachable!() };
+    kernel.send_prompt(&sid, UserPrompt::text("subagents")).unwrap();
+    let started = wait(&|event| matches!(event, KernelEvent::SubagentStarted { .. }));
+    assert_eq!(started.session.as_deref(), Some(sid.as_str()));
+    let KernelEvent::SubagentStarted { task, prompt, .. } = started.event else { unreachable!() };
+    assert_eq!(prompt, "核对报告");
+    let active = wait(
+        &|event| matches!(event, KernelEvent::SubagentActivityChanged { task: active, activity: SubagentActivity::Running } if active == &task),
+    );
+    assert_eq!(active.session.as_deref(), Some(sid.as_str()));
+    let request = wait(&|event| matches!(event, KernelEvent::PermissionRequest { .. }));
+    assert_eq!(request.session.as_deref(), Some(sid.as_str()));
+    let KernelEvent::PermissionRequest { id, tool: Some(tool), .. } = request.event else {
+        unreachable!()
+    };
+    assert_eq!(tool, format!("{task}/read"));
+    kernel.resolve_permission(id, Some("read-once".into())).unwrap();
+    wait(&|event| matches!(event, KernelEvent::TurnEnded { .. }));
+    assert!(kernel.can_cancel_subagent(&sid, &task));
+    assert!(!kernel.can_idle_shutdown());
+    assert!(kernel.cancel_subagent("another-session", &task).is_err());
+    kernel.cancel_subagent(&sid, &task).unwrap();
+    wait(&|event| {
+        matches!(event, KernelEvent::SubagentFinished {
+        task: stopped, outcome: SubagentOutcome::Cancelled, ..
+    } if stopped == &task)
+    });
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|entry| matches!(&entry.event, KernelEvent::SubagentMessage {
+        task: owner, text, append: true, from_parent: false, ..
+    } if owner == &task && text == "通过")));
+    assert!(events.iter().any(|entry| matches!(&entry.event, KernelEvent::ToolCallStarted {
+        id, parent: Some(owner), ..
+    } if owner == &task && id == &tool)));
+    assert!(!events.iter().any(|entry| matches!(&entry.event, KernelEvent::AgentMessageChunk { text } if text == "子任务进展")));
+    drop(events);
+    kernel.shutdown();
 }
 
 fn spawn_mock_with_args(args: &str, events: Arc<Mutex<Vec<KernelEvent>>>) -> AcpKernel {

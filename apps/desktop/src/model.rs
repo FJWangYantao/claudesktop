@@ -525,6 +525,8 @@ pub enum ChatItem {
     /// 模型向你提问（`ask_user`）：选项卡片。`answer` 有值后不能再改
     Question {
         id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<String>,
         questions: Vec<QuestionView>,
         /// 每题当前点着的选项（提交前可改；`None` = 这题还没点）
         picks: Vec<Option<usize>>,
@@ -1242,7 +1244,7 @@ pub fn tool_label(kind: &str, title: &str) -> (SharedString, SharedString) {
 pub fn tool_phase(status: &str) -> ToolPhase {
     match status {
         "completed" => ToolPhase::Done,
-        "failed" => ToolPhase::Failed,
+        "failed" | "cancelled" => ToolPhase::Failed,
         _ => ToolPhase::Running,
     }
 }

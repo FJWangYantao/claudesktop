@@ -6,7 +6,9 @@ cbuffer GlobalParams: register(b0) {
     float grayscale_enhanced_contrast;
     float subpixel_enhanced_contrast;
     uint is_bgr;
-    uint3 global_pad;
+    // claudesktop patch: monotonic clock shared by retained loading effects.
+    float loading_time;
+    uint2 global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -1185,6 +1187,96 @@ float4 monochrome_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Targe
     float sample = t_sprite.Sample(s_sprite, input.tile_position).r;
     float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
     return float4(input.color.rgb, input.color.a * alpha_corrected);
+}
+
+// claudesktop patch: these instances persist while the UI is unchanged.
+struct LoadingEffect {
+    uint order;
+    uint kind;
+    Bounds bounds;
+    Bounds content_mask;
+    float4 base;
+    float4 highlight;
+    AtlasTile tile;
+    float sweep_left;
+    float sweep_width;
+    float sweep_spread;
+    float3 pad;
+};
+
+struct LoadingVertex {
+    float4 position: SV_Position;
+    float4 clip_distance: SV_ClipDistance;
+    float2 tile_position: TEXCOORD0;
+    nointerpolation uint effect_id: TEXCOORD1;
+};
+
+StructuredBuffer<LoadingEffect> loading_effects: register(t1);
+
+LoadingVertex loading_effect_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint id = batch_start_index + instance_id;
+    LoadingEffect effect = loading_effects[id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 position = effect.bounds.origin + unit_vertex * effect.bounds.size;
+    LoadingVertex output;
+    output.position = to_device_position_impl(position);
+    float2 tl = position - effect.content_mask.origin;
+    float2 br = effect.content_mask.origin + effect.content_mask.size - position;
+    output.clip_distance = float4(tl, br);
+    output.tile_position = effect.kind == 2u ? to_tile_position(unit_vertex, effect.tile) : float2(0., 0.);
+    output.effect_id = id;
+    return output;
+}
+
+static const float TILE = 0.43;
+static const float FAR_TILE = 1. - TILE;
+static const float4 TILE_FRAMES[8] = {
+    float4(0., 0., TILE, TILE), float4(0., 0., 1., TILE),
+    float4(FAR_TILE, 0., TILE, TILE), float4(FAR_TILE, 0., TILE, 1.),
+    float4(FAR_TILE, FAR_TILE, TILE, TILE), float4(0., FAR_TILE, 1., TILE),
+    float4(0., FAR_TILE, TILE, TILE), float4(0., 0., TILE, 1.)
+};
+
+float loading_tile_alpha(float2 p, float span, uint step, float eased) {
+    float4 rect = lerp(TILE_FRAMES[step], TILE_FRAMES[(step + 1u) % 8u], eased) * span;
+    float2 half_size = rect.zw * 0.5;
+    float radius = min(rect.z, rect.w) * 0.28;
+    float2 q = abs(p - rect.xy - half_size) - half_size + radius;
+    float distance = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - radius;
+    return saturate(0.5 - distance);
+}
+
+float4 loading_effect_fragment(LoadingVertex input): SV_Target {
+    LoadingEffect effect = loading_effects[input.effect_id];
+    float2 p = input.position.xy;
+    float4 color = effect.base;
+    if (effect.kind == 2u) {
+        float spread = max(effect.sweep_spread, 1.);
+        float center = effect.sweep_left - spread + (effect.sweep_width + 2. * spread) * frac(loading_time / 2.);
+        float strength = 0.5 + 0.5 * cos(M_PI_F * saturate(abs(p.x - center) / spread));
+        color = lerp(color, effect.highlight, strength);
+        float sample = t_sprite.SampleLevel(s_sprite, input.tile_position, 0.).r;
+        color.a *= apply_contrast_and_gamma_correction(sample, color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    } else {
+        float2 center = effect.bounds.origin + 0.5 * effect.bounds.size;
+        float diameter = min(effect.bounds.size.x, effect.bounds.size.y);
+        if (effect.kind == 1u) {
+            float wave = 0.5 + 0.5 * cos(2. * M_PI_F * frac(loading_time / 1.4));
+            color.a *= lerp(0.18, 1., wave) * saturate(0.5 + diameter * 0.5 - length(p - center));
+        } else {
+            float span = diameter * 0.92;
+            float progress = frac(loading_time / 3.2) * 8.;
+            uint step = (uint)progress % 8u;
+            float t = saturate(frac(progress) / 0.78);
+            float u = 1. - t;
+            float eased = t < 0.5 ? 4. * t * t * t : 1. - 4. * u * u * u;
+            float2 local = p - center + span * 0.5;
+            float main = loading_tile_alpha(local, span, step, eased);
+            float second = loading_tile_alpha(local, span, (step + 4u) % 8u, eased);
+            color.a *= main + (1. - main) * second * 0.52;
+        }
+    }
+    return float4(color.rgb * color.a, color.a);
 }
 
 MonochromeSpriteVertexOutput subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {

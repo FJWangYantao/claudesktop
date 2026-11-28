@@ -45,7 +45,8 @@ pub struct TurnSummary {
 }
 
 /// 一轮里累计的 token 用量（内核的 `UsageUpdated` 逐次累加）。
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TurnUsage {
     pub input: u64,
     pub output: u64,

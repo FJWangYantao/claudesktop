@@ -40,9 +40,10 @@ pub(crate) fn start_background(
     command: &str,
     cwd: &Path,
     followup: Option<crate::bgtasks::Followup>,
+    stopped: &dyn Fn() -> bool,
 ) -> ToolOutput {
     let waiting = followup.is_some();
-    match crate::bgtasks::start(command, cwd, followup) {
+    match crate::bgtasks::start(command, cwd, followup, stopped) {
         Ok(id) if waiting => ToolOutput {
             wait_background: true,
             ..ToolOutput::ok(

@@ -147,7 +147,8 @@ async function run(label, enabled, soak = 0) {
       let tag;
       for (let i = messages.length - 1; i >= 0; i--) {
         if (messages[i].role !== 'user') continue;
-        const match = textOf(messages[i].content).match(/bench:(\w+):(\d+):(\d+)/);
+        // Anthropic 合并相邻 user 内容。取消后重发时，同一条请求消息可能有两个标签。
+        const match = [...textOf(messages[i].content).matchAll(/bench:(\w+):(\d+):(\d+)/g)].at(-1);
         if (match) { userIndex = i; tag = { kind: match[1], session: Number(match[2]), seq: Number(match[3]), text: match[0] }; break; }
       }
       assert(compact || tag, `unrecognized request: ${JSON.stringify(messages).slice(0, 250)}`);

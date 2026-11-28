@@ -172,13 +172,13 @@ pub(super) fn include_has_slash(m: &globset::GlobMatcher) -> bool {
     m.glob().glob().contains('/')
 }
 
-pub(super) fn resolve(cwd: &Path, p: &str) -> PathBuf {
+pub(crate) fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let p = Path::new(p.trim());
     normalize(&if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) })
 }
 
 /// 词法规整（去掉 `.` / `..`），不访问文件系统。
-pub(super) fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {

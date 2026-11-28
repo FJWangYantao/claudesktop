@@ -11,6 +11,7 @@ use crate::provider::{
     StreamOutcome, ToolCall, ToolSpec, Usage, debug_http, finish_stream, get_json,
     parse_model_list, post_sse_with_retry, read_sse,
 };
+use crate::request::CacheControl;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -25,6 +26,7 @@ const MAX_BLOCK_TEXT: usize = 4_000;
 pub struct AnthropicProvider {
     config: ProviderConfig,
     agent: ureq::Agent,
+    cache_user_prefix: bool,
 }
 
 impl AnthropicProvider {
@@ -34,7 +36,11 @@ impl AnthropicProvider {
             .timeout_connect(Some(std::time::Duration::from_secs(10)))
             .build()
             .new_agent();
-        Self { config, agent }
+        Self { config, agent, cache_user_prefix: false }
+    }
+
+    pub(crate) fn for_classifier(config: ProviderConfig) -> Self {
+        Self { cache_user_prefix: true, ..Self::new(config) }
     }
 
     fn headers(&self) -> Vec<(&'static str, String)> {
@@ -67,8 +73,13 @@ impl ChatProvider for AnthropicProvider {
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> anyhow::Result<StreamOutcome> {
         let route = self.endpoint("/messages");
-        let body =
-            serde_json::to_string(&request_body(model, messages, tools, &self.config.params))?;
+        let body = serde_json::to_string(&request_body(
+            model,
+            messages,
+            tools,
+            &self.config.params,
+            self.cache_user_prefix,
+        ))?;
 
         let headers = self.headers();
         let reader =
@@ -161,6 +172,7 @@ fn request_body<'a>(
     messages: &'a [ChatMessage],
     tools: &'a [ToolSpec],
     params: &'a RequestParams,
+    cache_user_prefix: bool,
 ) -> impl Serialize + 'a {
     let mut body = json!({
         "model": model,
@@ -185,31 +197,24 @@ fn request_body<'a>(
     // 每条 system 消息各成一个 block、各打一个缓存断点：内核把稳定的前缀和易变的尾部
     // 拆成两条（`SessionState::system_messages`），所以压缩 / 切模式只让后一段失效。
     // Anthropic 侧拼回来的正文和单条时逐字节相同。
-    let system: Option<Vec<SystemBlock>> = {
-        let blocks: Vec<SystemBlock> = messages
+    let system = {
+        let blocks: Vec<_> = messages
             .iter()
             .filter(|message| message.role == "system")
             .filter_map(ChatMessage::text_ref)
             .filter(|text| !text.trim().is_empty())
-            .map(|text| SystemBlock {
-                kind: "text",
-                text,
-                cache_control: json!({"type":"ephemeral"}),
-            })
+            .map(|text| WireContent::Text { text, cache_control: Some(CacheControl::Ephemeral) })
             .collect();
         (!blocks.is_empty()).then_some(blocks)
     };
-    crate::request::RequestBody::new(body, &params.extra, "messages", wire_messages(messages))
-        .with_system("system", system)
-        .with_tools(wire_tools)
-}
-
-#[derive(Serialize)]
-struct SystemBlock<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: Cow<'a, str>,
-    cache_control: Value,
+    crate::request::RequestBody::new(
+        body,
+        &params.extra,
+        "messages",
+        wire_messages(messages, cache_user_prefix),
+    )
+    .with_system("system", system)
+    .with_tools(wire_tools)
 }
 
 #[cfg(test)]
@@ -220,7 +225,7 @@ fn build_body(
     params: &RequestParams,
 ) -> Value {
     let tools: Vec<_> = tools.iter().cloned().map(ToolSpec::from).collect();
-    serde_json::to_value(request_body(model, messages, &tools, params)).unwrap()
+    serde_json::to_value(request_body(model, messages, &tools, params, false)).unwrap()
 }
 
 /// 把统一消息形状翻译成 Anthropic messages：
@@ -228,7 +233,7 @@ fn build_body(
 /// - 连续的 tool 结果合并进一条 user 消息（Anthropic 要求 tool_result 在 user 轮里）
 /// - 图片段 → `image` block（base64 source）；工具调用 → `tool_use` block
 /// - 首条必须是 user：历史以 assistant 开头时补一条占位
-fn wire_messages<'a>(messages: &'a [ChatMessage]) -> Vec<WireMessage<'a>> {
+fn wire_messages<'a>(messages: &'a [ChatMessage], cache_user_prefix: bool) -> Vec<WireMessage<'a>> {
     let mut out = Vec::new();
     let mut tool_results = Vec::new();
     let flush_results = |out: &mut Vec<WireMessage<'a>>, tool_results: &mut Vec<WireBlock<'a>>| {
@@ -258,7 +263,7 @@ fn wire_messages<'a>(messages: &'a [ChatMessage]) -> Vec<WireMessage<'a>> {
                 let content = if images.is_empty() {
                     WireToolContent::Text(text)
                 } else {
-                    images.insert(0, WireContent::Text { text });
+                    images.insert(0, WireContent::Text { text, cache_control: None });
                     WireToolContent::Blocks(images)
                 };
                 tool_results.push(WireBlock::Content(WireContent::ToolResult {
@@ -274,7 +279,11 @@ fn wire_messages<'a>(messages: &'a [ChatMessage]) -> Vec<WireMessage<'a>> {
                 } else {
                     Vec::new()
                 };
-                blocks.extend(content_blocks(message).into_iter().map(WireBlock::Content));
+                // 分类器的最后一个文本块是当次动作，断点落在它前面的授权记录上。
+                let cache_at =
+                    message.parts.len().checked_sub(2).filter(|_| cache_user_prefix && !assistant);
+                blocks
+                    .extend(content_blocks(message, cache_at).into_iter().map(WireBlock::Content));
                 if assistant {
                     blocks.extend(message.tool_calls.iter().map(|call| {
                         WireBlock::Content(WireContent::ToolUse {
@@ -342,10 +351,23 @@ enum WireBlock<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WireContent<'a> {
-    Text { text: Cow<'a, str> },
-    Image { source: ImageSource<'a> },
-    ToolUse { id: &'a str, name: &'a str, input: Value },
-    ToolResult { tool_use_id: &'a str, content: WireToolContent<'a> },
+    Text {
+        text: Cow<'a, str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    Image {
+        source: ImageSource<'a>,
+    },
+    ToolUse {
+        id: &'a str,
+        name: &'a str,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: &'a str,
+        content: WireToolContent<'a>,
+    },
 }
 
 #[derive(Serialize)]
@@ -363,15 +385,17 @@ struct ImageSource<'a> {
     data: &'a str,
 }
 
-fn content_blocks(message: &ChatMessage) -> Vec<WireContent<'_>> {
+fn content_blocks(message: &ChatMessage, cache_at: Option<usize>) -> Vec<WireContent<'_>> {
     message
         .parts
         .iter()
-        .filter_map(|part| match part {
+        .enumerate()
+        .filter_map(|(index, part)| match part {
             crate::provider::ContentPart::Text(text) if text.is_empty() => None,
-            crate::provider::ContentPart::Text(text) => {
-                Some(WireContent::Text { text: Cow::Borrowed(text) })
-            }
+            crate::provider::ContentPart::Text(text) => Some(WireContent::Text {
+                text: Cow::Borrowed(text),
+                cache_control: (cache_at == Some(index)).then_some(CacheControl::Ephemeral),
+            }),
             crate::provider::ContentPart::Image { media_type, data } => Some(WireContent::Image {
                 source: ImageSource { kind: "base64", media_type, data },
             }),
@@ -382,7 +406,7 @@ fn content_blocks(message: &ChatMessage) -> Vec<WireContent<'_>> {
 #[cfg(test)]
 pub(crate) fn convert_messages(messages: &[ChatMessage]) -> (String, Vec<Value>) {
     let system = crate::request::system_text(messages, false).unwrap_or_default().into_owned();
-    let out = serde_json::to_value(wire_messages(messages)).unwrap();
+    let out = serde_json::to_value(wire_messages(messages, false)).unwrap();
     (system, out.as_array().unwrap().clone())
 }
 
@@ -884,6 +908,50 @@ mod tests {
     }
 
     #[test]
+    fn auto_classifier_caches_the_prefix_before_the_current_action() {
+        use crate::auto::{UserInput, user_message};
+        use crate::provider::Protocol;
+
+        let provider = AnthropicProvider::for_classifier(ProviderConfig::default());
+        let request = |inputs: &[UserInput], action: &str| {
+            let messages = [
+                M::new("system", "分类规则"),
+                user_message(inputs, action.into(), Protocol::Anthropic),
+            ];
+            serde_json::to_value(request_body(
+                "claude-test",
+                &messages,
+                &[],
+                &provider.config.params,
+                provider.cache_user_prefix,
+            ))
+            .unwrap()
+        };
+        let mut inputs = vec![UserInput::Message("请检查格式".into())];
+        let first = request(&inputs, "检查 Rust 文件");
+        let second = request(&inputs, "检查 PowerShell 文件");
+        let cached = json!({"type": "ephemeral"});
+        assert_eq!(first["system"][0]["cache_control"], cached);
+        assert_eq!(first["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(first["messages"][0]["role"], "user");
+        let first = first["messages"][0]["content"].as_array().unwrap();
+        let second = second["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(&first[..2], &second[..2]);
+        assert!(first[0].get("cache_control").is_none());
+        assert_eq!(first[1]["cache_control"], cached);
+        assert_eq!(second[2], json!({"type": "text", "text": "\n\n检查 PowerShell 文件"}));
+
+        inputs.push(UserInput::QuestionAnswer(r#"[{"selected_option":"仅检查"}]"#.into()));
+        let updated = request(&inputs, "检查 PowerShell 文件");
+        let updated = updated["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(updated[0], first[0]);
+        assert_eq!(updated[1], json!({"type": "text", "text": first[1]["text"]}));
+        assert!(updated[2]["text"].as_str().unwrap().contains("[ask_user answer 2]"));
+        assert_eq!(updated[2]["cache_control"], cached);
+        assert_eq!(updated[3], second[2]);
+    }
+
+    #[test]
     fn parses_stream_lifecycle() {
         let mut blocks = ToolBlocks::default();
         let mut usage = AnthropicUsage::default();
@@ -1155,7 +1223,7 @@ mod tests {
     fn server_tool_text_goes_back_into_history() {
         let mut m = M::new("assistant", "我查一下");
         m.parts.push(ContentPart::Text("[服务端工具 web_search_tool_result] 1. 甲 — u".into()));
-        let blocks = serde_json::to_value(content_blocks(&m)).unwrap();
+        let blocks = serde_json::to_value(content_blocks(&m, None)).unwrap();
         assert_eq!(blocks.as_array().unwrap().len(), 2);
         assert_eq!(blocks[0]["text"], "我查一下");
         assert!(blocks[1]["text"].as_str().unwrap().contains("web_search_tool_result"));

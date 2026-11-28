@@ -10,7 +10,9 @@ use super::motion::{self, Reveal};
 use super::rewind::file_name;
 use super::widgets::Surface;
 use crate::model::*;
-use crate::session::{RowLayout, Session, StepGroup, WheelInput};
+use crate::session::{
+    RowLayout, ScrollFollow, Session, StepGroup, WheelInput, list_distance_to_end,
+};
 use crate::settings::KernelChoice;
 use crate::theme::rgb;
 use crate::theme::*;
@@ -957,12 +959,7 @@ impl ChatApp {
     }
 
     /// 工具输出先消费滚得到的距离，返回这一格交给外层的余量。
-    pub(super) fn scroll_tool_output(
-        &mut self,
-        pos: Point<Pixels>,
-        dy: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Pixels {
+    pub(super) fn scroll_tool_output(&mut self, pos: Point<Pixels>, dy: Pixels) -> Pixels {
         let hit = self
             .tool_scroll_regions
             .borrow()
@@ -976,7 +973,7 @@ impl ChatApp {
         if rest != dy {
             handle.set_offset(point(offset.x, next));
             self.sessions[self.active].wheel = None;
-            self.content_view.update(cx, |_, cx| cx.notify());
+            self.task_view.wheel = None;
         }
         rest
     }
@@ -1946,125 +1943,53 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let s = self.session();
-        // 出现 / 消失淡入淡出、略微升起（每帧都要采样，状态才留得住）
-        let presence = Presence::new("jump-to-bottom", s.scrolled_away())
-            .transition(Transition::new(cx.theme().motion_tokens().duration_fast))
-            .sample(window, cx);
-        if !presence.should_render() {
-            return None;
-        }
-        let shown = presence.progress;
-        let unseen = s.has_unseen();
-        let button = div()
-            .id("jump-to-bottom")
-            .relative()
-            .size(px(32.))
-            .rounded_full()
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(LINE))
-            // 浮在对话上的圆按钮：两层阴影（近距接触 + 远距悬浮）
-            .shadow(float_shadow())
-            .flex()
-            .justify_center()
-            .items_center()
-            .cursor_pointer()
-            .hover(|d| d.bg(rgb(HOVER)))
-            .tooltip(move |window, cx| {
-                Tooltip::new(if unseen { "有新内容，回到底部" } else { "回到底部" })
-                    .build(window, cx)
-            })
-            .opacity(shown)
-            .top(px(6.) * (1. - shown))
-            .on_click(cx.listener(|this, _, _, cx| this.start_jump_to_bottom(cx)))
-            .child(Icon::new(IconAll::ArrowDown).size_4().text_color(rgb(INK_SOFT)))
-            .when(unseen, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(-1.))
-                        .right(px(-1.))
-                        .size(px(9.))
-                        .rounded_full()
-                        .bg(rgb(CORAL))
-                        .border_2()
-                        .border_color(rgb(PAPER)),
-                )
-            });
-        // 外层只占按钮那一条、不挂事件，不挡两侧的滚轮
-        Some(div().absolute().bottom_3().left_0().right_0().flex().justify_center().child(button))
-    }
-
-    /// 点「回到底部」：离得远（超过一屏半）先跳到离底一屏的地方，剩下的一屏滑下去，
-    /// 到底后恢复自动跟随。减少动态效果时直接到底。
-    pub(super) fn start_jump_to_bottom(&mut self, cx: &mut Context<Self>) {
-        let s = &mut self.sessions[self.active];
-        s.wheel = None;
-        s.release_pin();
-        // 用户自己点了「回到底部」：发消息后的强跟随窗口作废，按普通跳转走
-        s.drop_force_follow();
-        let remaining = distance_to_end(&s.list);
-        if cx.reduce_motion() || remaining <= px(1.) {
-            s.follow_tail();
-            self.content_view.update(cx, |_, cx| cx.notify());
-            return;
-        }
-        let viewport = s.list.viewport_bounds().size.height;
-        if remaining > viewport * 1.5 {
-            s.list.scroll_by(remaining - viewport);
-        }
-        let now = Instant::now();
-        self.jump = Some(motion::JumpAnim { token: s.token, started: now, last: now });
-        self.content_view.update(cx, |_, cx| cx.notify());
-    }
-
-    /// 平滑回到底部的一帧（`render` 开头调）：固定 320ms cubic-out 滑过去，
-    /// 到底或走完时长就交给自动跟随。切走会话、用户自己滚 / 拖滚动条了就停。
-    pub(super) fn step_jump_to_bottom(&mut self, window: &mut Window) -> bool {
-        let Some(mut anim) = self.jump.take() else {
-            return false;
-        };
-        let s = &mut self.sessions[self.active];
-        if anim.token != s.token || s.list.is_following_tail() || s.list.is_scrollbar_dragging() {
-            return false;
-        }
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(anim.started);
-        let dt = now.saturating_duration_since(anim.last);
-        anim.last = now;
-        let remaining = distance_to_end(&s.list);
-        if remaining <= px(1.) || elapsed >= motion::JUMP_DURATION {
-            s.follow_tail();
-            return true;
-        }
-        let k = motion::jump_step(elapsed, dt);
-        // 每帧至少走半像素，别在长距离末尾拖出几十个亚像素帧
-        let step = (remaining * k).max(px(0.5)).min(remaining);
-        s.list.scroll_by(step);
-        self.jump = Some(anim);
-        window.request_animation_frame();
-        true
+        render_jump_button(
+            "jump-to-bottom",
+            s.scrolled_away(),
+            s.has_unseen(),
+            |this, _, _, cx| this.start_jump_to_bottom(cx),
+            window,
+            cx,
+        )
     }
 
     /// 键盘翻页：折算成一页高度的滚轮输入，和滚轮共用同一套阻尼（两套手感会立刻被察觉）。
     pub(super) fn scroll_page(&mut self, direction: isize, cx: &mut Context<Self>) {
-        if self.settings_open {
+        if self.settings_open || self.review_open() {
             cx.propagate();
             return;
         }
-        let viewport = self.session().list.viewport_bounds().size.height;
+        let viewing_task = self.session().viewing_task.is_some();
+        let viewport = if viewing_task {
+            self.task_view.list.viewport_bounds().size.height
+        } else {
+            self.session().list.viewport_bounds().size.height
+        };
         if viewport <= px(0.) || direction == 0 {
             cx.propagate();
             return;
         }
         let motion = if cx.reduce_motion() { WheelMotion::Direct } else { WheelMotion::Smooth };
-        self.wheel_by(viewport * 0.85 * direction as f32, motion, cx);
+        let content = self
+            .chat_pane_of_token(self.session().token, cx)
+            .map_or(self.content_view.entity_id(), |pane| pane.read(cx).content().entity_id());
+        let delta = viewport * 0.85 * direction as f32;
+        if viewing_task {
+            self.task_wheel_by(delta, motion);
+        } else {
+            self.wheel_by(delta, motion);
+        }
+        App::notify(cx, content);
     }
 
-    /// Ctrl+Home：回到这段对话的开头（停止跟底，不播放长距离动画）。
+    /// Ctrl+Home：回到这段对话（或子任务详情）的开头（停止跟底，不播放长距离动画）。
     pub(super) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
-        if self.settings_open {
+        if self.settings_open || self.review_open() {
             cx.propagate();
+            return;
+        }
+        if self.session().viewing_task.is_some() {
+            self.task_scroll_to_top(cx);
             return;
         }
         self.jump = None;
@@ -2078,96 +2003,55 @@ impl ChatApp {
         self.content_view.update(cx, |_, cx| cx.notify());
     }
 
+    /// 点「回到底部」：离得远（超过一屏半）先跳到离底一屏的地方，剩下的一屏滑下去，
+    /// 到底后恢复自动跟随。减少动态效果时直接到底。
+    pub(super) fn start_jump_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_open && !self.review_open() && self.session().viewing_task.is_some() {
+            self.start_task_jump_to_bottom(cx);
+            return;
+        }
+        let s = &mut self.sessions[self.active];
+        s.release_pin();
+        // 用户自己点了「回到底部」：发消息后的强跟随窗口作废，按普通跳转走
+        s.drop_force_follow();
+        start_jump_list(
+            &s.list,
+            &mut s.follow,
+            &mut s.wheel,
+            &mut self.jump,
+            s.token,
+            cx.reduce_motion(),
+        );
+        self.content_view.update(cx, |_, cx| cx.notify());
+    }
+
+    /// 平滑回到底部的一帧（`render` 开头调）：固定 320ms cubic-out 滑过去，
+    /// 到底或走完时长就交给自动跟随。切走会话、用户自己滚 / 拖滚动条了就停。
+    pub(super) fn step_jump_to_bottom(&mut self, window: &mut Window) -> bool {
+        let s = &mut self.sessions[self.active];
+        step_jump_list(&s.list, &mut s.follow, &mut self.jump, s.token, window)
+    }
+
     /// 滚轮往末尾滚了 `delta`（正 = 往下，负 = 往上）：把离散输入累计到
     /// [`WheelInput`] 的相对位移里，由 [`Self::step_wheel`] 叠加各格曲线后交给列表。
-    /// 只记「用户还要滚多少」，不再记滚动条的绝对目标——上方行补量抬高读数时不会
-    /// 凭空多走一段（见 HANDOFF 里「绝对像素目标在补量行高后失效」）。
-    /// 触控板的精确位移本来就连续，调用方选择直接滚到位。
-    /// 只通知内容区：滚动不影响输入区。
-    pub(super) fn wheel_by(&mut self, delta: Pixels, motion: WheelMotion, cx: &mut Context<Self>) {
+    pub(super) fn wheel_by(&mut self, delta: Pixels, motion: WheelMotion) {
         self.hover_settle_task = None;
         self.jump = None;
         let now = Instant::now();
         let s = &mut self.sessions[self.active];
         // 用户自己滚了：展开 / 收起时钉住的那一行不用再补偿
         s.release_pin();
-        // 往上翻就当场离开底部：不然流式追加会把位置拉回末尾。
-        // 方向记进跟随状态机——只有「往下滚回距底 80px 内」才重新吸附
-        s.note_input(delta > px(0.));
-        if delta < px(0.) {
-            s.list.pause_following_tail();
+        let moved =
+            push_wheel_list(&s.list, &mut s.follow, &mut s.wheel, delta, motion, Some(s.token));
+        if moved {
+            self.scrolling_until = Some(now + super::content::MESSAGE_HOVER_SETTLE);
         }
-        if motion == WheelMotion::Direct {
-            s.wheel = None;
-            let (applied, edge) = apply_relative(&s.list, delta);
-            crate::session::wheel_trace::step(
-                s.token,
-                delta.as_f32(),
-                applied.as_f32(),
-                edge,
-                true,
-            );
-            if applied != px(0.) {
-                self.scrolling_until = Some(now + super::content::MESSAGE_HOVER_SETTLE);
-            }
-        } else if motion == WheelMotion::Short {
-            s.wheel.get_or_insert_with(WheelInput::default).push_short(now, delta);
-        } else {
-            match &mut s.wheel {
-                Some(w) => w.push(now, delta),
-                None => s.wheel = Some(WheelInput::new(now, delta)),
-            }
-        }
-        // 第一格输入就让内容区失效，推进从下一次刷新开始
-        self.content_view.update(cx, |_, cx| cx.notify());
     }
 
-    /// 滚轮平滑的一帧（`render_content` 里 `sync_list` 之后调，定位先完成再推进当帧滚轮）：
-    /// 按显示器刷新周期推进一段 $C^1$ 贝塞尔曲线，按物理像素取整后交给列表，
-    /// 再按当前布局裁掉越界部分，剩下的下一帧继续。只要还有余量，每帧只追加一次动画请求。
+    /// 滚轮平滑的一帧（`render_content` 里 `sync_list` 之后调，定位先完成再推进当帧滚轮）。
     pub(super) fn step_wheel(&mut self, window: &mut Window, cx: &App) -> bool {
         let s = &mut self.sessions[self.active];
-        let Some(mut w) = s.wheel.take() else {
-            return false;
-        };
-        // 用户拖滚动条：平滑让位，别两边抢（拖动结束也不会接着滑）
-        if s.list.is_scrollbar_dragging() {
-            return false;
-        }
-        let now = Instant::now();
-        let frame_dt = window.refresh_interval(cx).unwrap_or(crate::session::DEFAULT_FRAME_DT);
-        let scale = window.scale_factor();
-        let step = w.advance(now, window.frame_vsync_at(), frame_dt, scale);
-        let mut moved = false;
-        if step != px(0.) {
-            let (applied, edge) = apply_relative(&s.list, step);
-            crate::session::wheel_trace::step(
-                s.token,
-                step.as_f32(),
-                applied.as_f32(),
-                edge,
-                false,
-            );
-            moved = applied != px(0.);
-            // 先记账再 `block`：`block` 会把欠量清零，反过来相减会留下负的余量。
-            // `applied == 0` 时暂停曲线并开始计「卡住」的时长
-            w.consume(applied, now);
-            // 这个方向真到头了：朝外的欠量作废，别每帧空转。
-            // 位移方向永远和输入一致，不会有回弹帧
-            if edge {
-                w.block(step > px(0.));
-            }
-        }
-        if w.expired(now) {
-            // 等太久了还是走不出去（列表放不出这段距离）：丢掉余量，别再排帧
-            w.clear();
-        }
-        if w.is_done(now) {
-            return moved;
-        }
-        s.wheel = Some(w);
-        window.request_animation_frame();
-        moved
+        step_wheel_list(&s.list, &mut s.wheel, window, cx, Some(s.token))
     }
 
     fn message_hover_suppressed(&self) -> bool {
@@ -2718,6 +2602,206 @@ pub(super) fn diff_line(line: &claudesktop_core::DiffLineView) -> Div {
         )
 }
 
+/// 根据滚轮设置、触控板与系统动效偏好决定滚动曲线档位。
+pub(super) fn wheel_motion_for(
+    pref: crate::settings::WheelMotionPref,
+    precise: bool,
+    reduce_motion: bool,
+) -> WheelMotion {
+    use crate::settings::WheelMotionPref;
+    match pref {
+        _ if precise => WheelMotion::Direct,
+        WheelMotionPref::Off => WheelMotion::Direct,
+        WheelMotionPref::Short => WheelMotion::Short,
+        WheelMotionPref::Smooth => WheelMotion::Smooth,
+        WheelMotionPref::Follow if reduce_motion => WheelMotion::Direct,
+        WheelMotionPref::Follow => WheelMotion::Smooth,
+    }
+}
+
+/// 对话区 / 子任务详情页通用的底部居中「回到底部」圆形浮动按钮。
+pub(super) fn render_jump_button(
+    id: &'static str,
+    show: bool,
+    unseen: bool,
+    on_click: impl Fn(&mut ChatApp, &ClickEvent, &mut Window, &mut Context<ChatApp>) + 'static,
+    window: &mut Window,
+    cx: &mut Context<ChatApp>,
+) -> Option<Div> {
+    let presence = Presence::new(id, show)
+        .transition(Transition::new(cx.theme().motion_tokens().duration_fast))
+        .sample(window, cx);
+    if !presence.should_render() {
+        return None;
+    }
+    let shown = presence.progress;
+    let button = div()
+        .id(id)
+        .relative()
+        .size(px(32.))
+        .rounded_full()
+        .bg(rgb(CARD))
+        .border_1()
+        .border_color(rgb(LINE))
+        .shadow(float_shadow())
+        .flex()
+        .justify_center()
+        .items_center()
+        .cursor_pointer()
+        .hover(|d| d.bg(rgb(HOVER)))
+        .tooltip(move |window, cx| {
+            Tooltip::new(if unseen { "有新内容，回到底部" } else { "回到底部" }).build(window, cx)
+        })
+        .opacity(shown)
+        .top(px(6.) * (1. - shown))
+        .on_click(cx.listener(on_click))
+        .child(Icon::new(IconAll::ArrowDown).size_4().text_color(rgb(INK_SOFT)))
+        .when(unseen, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(-1.))
+                    .right(px(-1.))
+                    .size(px(9.))
+                    .rounded_full()
+                    .bg(rgb(CORAL))
+                    .border_2()
+                    .border_color(rgb(PAPER)),
+            )
+        });
+    // 外层只占按钮那一条、不挂事件，不挡两侧的滚轮
+    Some(div().absolute().bottom_3().left_0().right_0().flex().justify_center().child(button))
+}
+
+/// 启动一次平滑回底跳转；若开着减少动态效果或离底不足 1px，直接交回自动跟随。
+pub(super) fn start_jump_list(
+    list: &ListState,
+    follow: &mut ScrollFollow,
+    wheel: &mut Option<WheelInput>,
+    jump: &mut Option<motion::JumpAnim>,
+    token: u64,
+    reduce_motion: bool,
+) {
+    *wheel = None;
+    follow.drop_force_follow();
+    let remaining = list_distance_to_end(list);
+    if reduce_motion || remaining <= px(1.) {
+        follow.follow_tail(list);
+        return;
+    }
+    let viewport = list.viewport_bounds().size.height;
+    if remaining > viewport * 1.5 {
+        list.scroll_by(remaining - viewport);
+    }
+    let now = Instant::now();
+    *jump = Some(motion::JumpAnim { token, started: now, last: now });
+}
+
+/// 平滑回到底部的一帧（主对话和子任务详情页共用）。
+pub(super) fn step_jump_list(
+    list: &ListState,
+    follow: &mut ScrollFollow,
+    jump: &mut Option<motion::JumpAnim>,
+    token: u64,
+    window: &mut Window,
+) -> bool {
+    let Some(mut anim) = jump.take() else {
+        return false;
+    };
+    if anim.token != token || list.is_following_tail() || list.is_scrollbar_dragging() {
+        return false;
+    }
+    let now = Instant::now();
+    let elapsed = now.saturating_duration_since(anim.started);
+    let dt = now.saturating_duration_since(anim.last);
+    anim.last = now;
+    let remaining = list_distance_to_end(list);
+    if remaining <= px(1.) || elapsed >= motion::JUMP_DURATION {
+        follow.follow_tail(list);
+        return true;
+    }
+    let k = motion::jump_step(elapsed, dt);
+    let step = (remaining * k).max(px(0.5)).min(remaining);
+    list.scroll_by(step);
+    *jump = Some(anim);
+    window.request_animation_frame();
+    true
+}
+
+/// 推入一段滚轮位移到虚拟列表的平滑缓冲（或直达列表）。
+pub(super) fn push_wheel_list(
+    list: &ListState,
+    follow: &mut ScrollFollow,
+    wheel: &mut Option<WheelInput>,
+    delta: Pixels,
+    motion: WheelMotion,
+    trace_token: Option<u64>,
+) -> bool {
+    let now = Instant::now();
+    follow.note_input(delta > px(0.));
+    if delta < px(0.) {
+        list.pause_following_tail();
+    }
+    if motion == WheelMotion::Direct {
+        *wheel = None;
+        let (applied, edge) = apply_relative(list, delta);
+        if let Some(token) = trace_token {
+            crate::session::wheel_trace::step(token, delta.as_f32(), applied.as_f32(), edge, true);
+        }
+        applied != px(0.)
+    } else if motion == WheelMotion::Short {
+        wheel.get_or_insert_with(WheelInput::default).push_short(now, delta);
+        false
+    } else {
+        match wheel {
+            Some(w) => w.push(now, delta),
+            None => *wheel = Some(WheelInput::new(now, delta)),
+        }
+        false
+    }
+}
+
+/// 按显示器刷新周期推进一帧虚拟列表滚轮平滑曲线。
+pub(super) fn step_wheel_list(
+    list: &ListState,
+    wheel: &mut Option<WheelInput>,
+    window: &mut Window,
+    cx: &App,
+    trace_token: Option<u64>,
+) -> bool {
+    let Some(mut w) = wheel.take() else {
+        return false;
+    };
+    if list.is_scrollbar_dragging() {
+        return false;
+    }
+    let now = Instant::now();
+    let frame_dt = window.refresh_interval(cx).unwrap_or(crate::session::DEFAULT_FRAME_DT);
+    let scale = window.scale_factor();
+    let step = w.advance(now, window.frame_vsync_at(), frame_dt, scale);
+    let mut moved = false;
+    if step != px(0.) {
+        let (applied, edge) = apply_relative(list, step);
+        if let Some(token) = trace_token {
+            crate::session::wheel_trace::step(token, step.as_f32(), applied.as_f32(), edge, false);
+        }
+        moved = applied != px(0.);
+        w.consume(applied, now);
+        if edge {
+            w.block(step > px(0.));
+        }
+    }
+    if w.expired(now) {
+        w.clear();
+    }
+    if w.is_done(now) {
+        return moved;
+    }
+    *wheel = Some(w);
+    window.request_animation_frame();
+    moved
+}
+
 /// 列表当前滚到离顶部多远（像素，按列表自己的记账口径）。
 fn scroll_top(list: &ListState) -> Pixels {
     -list.scroll_px_offset_for_scrollbar().y
@@ -2726,10 +2810,6 @@ fn scroll_top(list: &ListState) -> Pixels {
 /// 当前布局下最多能滚多远（未测行按已有的量算，下一帧真实布局会更新）。
 fn max_scroll(list: &ListState) -> Pixels {
     list.max_offset_for_scrollbar().y.max(px(0.))
-}
-
-fn distance_to_end(list: &ListState) -> Pixels {
-    (max_scroll(list) - scroll_top(list)).max(px(0.))
 }
 
 fn split_nested_scroll(offset: Pixels, max_offset: Pixels, delta: Pixels) -> (Pixels, Pixels) {
@@ -2755,7 +2835,7 @@ fn split_nested_scroll(offset: Pixels, max_offset: Pixels, delta: Pixels) -> (Pi
 ///   （`is_scrolled_to_end` 有确定答案）才算到底，量不完的交给下一帧布局或 `WHEEL_HOLD`。
 ///
 /// 单步永远在本帧请求量和 0 之间，不会有反方向的补偿帧。
-fn apply_relative(list: &ListState, delta: Pixels) -> (Pixels, bool) {
+pub(super) fn apply_relative(list: &ListState, delta: Pixels) -> (Pixels, bool) {
     let down = delta > px(0.);
     if down && list.is_following_tail() {
         return (px(0.), true);
@@ -2827,7 +2907,7 @@ fn hash_text(text: &str) -> u64 {
     h.finish()
 }
 
-/// 流式输出停在半截标记上时（`` `foo `` 或没收尾的 ``` 围栏、`**粗体`），渲染前临时补齐，
+/// 流式输出停在半截行内标记上时（`` `foo `` 或 `**粗体`），渲染前临时补齐，
 /// 免得标记原样露出来、等收尾后整段又跳成代码 / 粗体样式。
 pub(super) fn close_dangling_markup(text: &str) -> Cow<'_, str> {
     let mut in_fence = false;
@@ -2856,7 +2936,8 @@ pub(super) fn close_dangling_markup(text: &str) -> Cow<'_, str> {
         }
     }
     if in_fence {
-        Cow::Owned(format!("{text}\n```"))
+        // Markdown 解析器会在 EOF 收束围栏。保留原样，下一段输出才能沿用后台增量解析。
+        Cow::Borrowed(text)
     } else if let Some(run) = open_ticks {
         // 补齐时用同长的反引号串，否则包不住（` ``a`b `` 需要两个反引号收尾）
         Cow::Owned(format!("{text}{}", "`".repeat(run)))
@@ -3113,10 +3194,21 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn dangling_code_is_closed_while_streaming() {
+    fn streaming_code_fences_keep_append_only_source() {
         assert_eq!(close_dangling_markup("事件来自 ACP 的 `sess"), "事件来自 ACP 的 `sess`");
         assert_eq!(close_dangling_markup("用 `a` 和 `b`"), "用 `a` 和 `b`");
-        assert_eq!(close_dangling_markup("```rust\nfn a() {"), "```rust\nfn a() {\n```");
+        let partial = "```rust\nfn a() {";
+        let next = "```rust\nfn a() {}\nfn b() {}";
+        let before = reading_markdown(partial, true);
+        let after = reading_markdown(next, true);
+        assert_eq!(before.as_ref(), partial);
+        assert!(after.starts_with(before.as_ref()));
+        let ast = markdown::to_mdast(&after, &markdown::ParseOptions::gfm()).unwrap();
+        let markdown::mdast::Node::Root(root) = ast else { panic!("需要文档根节点") };
+        let [markdown::mdast::Node::Code(code)] = root.children.as_slice() else {
+            panic!("未闭合的围栏应解析成一个代码块");
+        };
+        assert_eq!(code.value, "fn a() {}\nfn b() {}");
         // 上一段的单个反引号不影响下一段
         assert_eq!(close_dangling_markup("a ` b\n\nc"), "a ` b\n\nc");
         assert_eq!(close_dangling_markup("```\n`\n```\nok"), "```\n`\n```\nok");

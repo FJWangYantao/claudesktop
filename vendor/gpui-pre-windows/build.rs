@@ -38,6 +38,7 @@ mod shader_compilation {
             "path_sprite",
             "underline",
             "monochrome_sprite",
+            "loading_effect",
             "subpixel_sprite",
             "polychrome_sprite",
         ];

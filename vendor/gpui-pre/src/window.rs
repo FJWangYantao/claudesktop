@@ -5,23 +5,24 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsciiAtlasUpload, AsciiCellsUpload, AsciiRipple, AsciiRippleParams, AsyncWindowContext,
-    AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock, Context,
-    Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
-    DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
-    FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HorizonGlow,
-    HorizonGlowParams, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers,
-    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
-    Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PolychromeSprite, PrismRim, PrismRimStyle, Priority, PromptButton,
-    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
-    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite,
-    SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap,
-    TaffyLayoutEngine, Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode,
-    TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena,
+    AsciiAtlasUpload, AsciiCellsUpload, AsciiRipple, AsciiRippleParams, Asset, AsyncWindowContext,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
+    BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+    EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+    HorizonGlow, HorizonGlowParams, Hsla, InputHandler, InputPreference, IsZero, KeyBinding,
+    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
+    LoadingEffect, LoadingEffectKind, Modifiers, ModifiersChangedEvent, MonochromeSprite,
+    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PrismRim, PrismRimStyle, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, Rgba,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TileId, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
     WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point, prelude::*, px, rems,
     size, transparent_black,
@@ -1219,6 +1220,15 @@ enum InputModality {
     Touch,
 }
 
+// claudesktop patch: paint scope for the glyphs of a single shimmer label.
+#[derive(Clone, Copy)]
+struct LoadingShimmer {
+    left: f32,
+    width: f32,
+    spread: f32,
+    highlight: Rgba,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1246,6 +1256,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    loading_shimmer: Option<LoadingShimmer>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -1916,9 +1927,16 @@ impl Window {
                             })
                             .log_err();
                     })
-                } else if needs_present {
+                } else {
                     handle
-                        .update(&mut cx, |_, window, _| window.present())
+                        .update(&mut cx, |_, window, _| {
+                            // claudesktop patch: Windows already invalidates visible windows
+                            // on compositor ticks. Re-submit the retained scene without a
+                            // next-frame callback or invalidating any views.
+                            if needs_present || window.loading_motion_visible() {
+                                window.present();
+                            }
+                        })
                         .log_err();
                 }
 
@@ -2159,6 +2177,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            loading_shimmer: None,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input_active: false,
@@ -3641,6 +3660,10 @@ impl Window {
         profiling::finish_frame!();
     }
 
+    fn loading_motion_visible(&self) -> bool {
+        cfg!(windows) && self.rendered_frame.scene.has_loading_motion() && self.is_visible()
+    }
+
     /// Presents the most recently drawn frame if it hasn't been presented yet.
     #[cfg(all(test, feature = "profiler"))]
     pub fn present_if_needed(&mut self) {
@@ -4797,6 +4820,58 @@ impl Window {
         }
     }
 
+    /// claudesktop patch: Record an animated spinner or pulse at the current paint layer.
+    pub fn paint_loading_indicator(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        color: Rgba,
+        kind: LoadingEffectKind,
+    ) {
+        self.invalidator.debug_assert_paint();
+        debug_assert_ne!(kind, LoadingEffectKind::Shimmer);
+        let base = color.opacity(self.element_opacity());
+        if base.a > 0. {
+            self.next_frame.scene.insert_primitive(LoadingEffect {
+                order: 0,
+                kind,
+                bounds: self.snap_bounds(bounds),
+                content_mask: self.snapped_content_mask(),
+                base,
+                highlight: Rgba::default(),
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId { index: 0, kind: AtlasTextureKind::Monochrome },
+                    tile_id: TileId(0),
+                    padding: 0,
+                    bounds: Bounds::default(),
+                },
+                sweep_left: 0.,
+                sweep_width: 0.,
+                sweep_spread: 0.,
+                pad: [0.; 3],
+            });
+        }
+    }
+
+    /// claudesktop patch: Apply a renderer-driven highlight to glyphs painted by `paint`.
+    pub fn with_loading_shimmer(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        spread: Pixels,
+        highlight: Rgba,
+        paint: impl FnOnce(&mut Self),
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        let previous = self.loading_shimmer.replace(LoadingShimmer {
+            left: bounds.left().0 * scale,
+            width: bounds.size.width.0 * scale,
+            spread: spread.0 * scale,
+            highlight,
+        });
+        paint(self);
+        self.loading_shimmer = previous;
+    }
+
     /// claudesktop patch：提交一个输入框棱镜描边（SDF 圆角环 + 跟随指针的光谱）。
     ///
     /// 单位是用户空间像素，对齐设备像素、圆角缩放、描边宽度取整都在这里做，
@@ -5070,7 +5145,9 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        let shimmer = self.loading_shimmer;
+        let subpixel_rendering =
+            shimmer.is_none() && self.should_use_subpixel_rendering(font_id, font_size);
         let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
@@ -5098,7 +5175,21 @@ impl Window {
             };
             let content_mask = self.snapped_content_mask();
 
-            if subpixel_rendering {
+            if let Some(shimmer) = shimmer {
+                self.next_frame.scene.insert_primitive(LoadingEffect {
+                    order: 0,
+                    kind: LoadingEffectKind::Shimmer,
+                    bounds,
+                    content_mask,
+                    base: Rgba::from(color).opacity(element_opacity),
+                    highlight: shimmer.highlight.opacity(element_opacity),
+                    tile,
+                    sweep_left: shimmer.left,
+                    sweep_width: shimmer.width,
+                    sweep_spread: shimmer.spread,
+                    pad: [0.; 3],
+                });
+            } else if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
                     order: 0,
                     pad: 0,

@@ -1,6 +1,7 @@
 use std::{
     slice,
     sync::{Arc, OnceLock},
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
@@ -53,6 +54,8 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     // claudesktop patch: 首页背景 / 输入框棱镜描边的管线、纹理与显存回收。
     prism: PrismGpuResources,
+    // claudesktop patch: animation-only frames reuse the finished scene's uploads.
+    uploaded_scene: u64,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
 
@@ -100,6 +103,7 @@ struct DirectXRenderPipelines {
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
+    loading_effects: PipelineState<LoadingEffect>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
 }
@@ -377,6 +381,7 @@ impl DirectXRenderer {
             globals,
             pipelines,
             prism,
+            uploaded_scene: 0,
             direct_composition,
             font_info: Self::get_font_info(),
             width: 1,
@@ -389,7 +394,7 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
+    fn pre_draw(&self, clear_color: &[f32; 4], loading_time: f32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -405,7 +410,8 @@ impl DirectXRenderer {
                 grayscale_enhanced_contrast: self.font_info.grayscale_enhanced_contrast,
                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                 is_bgr: self.font_info.is_bgr as u32,
-                _pad: [0; 3],
+                loading_time,
+                _pad: [0; 2],
             }],
         )?;
         unsafe {
@@ -516,6 +522,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.prism = prism;
+        self.uploaded_scene = 0;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         Ok(())
@@ -545,11 +552,26 @@ impl DirectXRenderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        self.pre_draw(&match background_appearance {
-            WindowBackgroundAppearance::Opaque => [1.0f32; 4],
-            _ => [0.0f32; 4],
-        })?;
-        self.upload_scene_buffers(scene)?;
+        static LOADING_EPOCH: OnceLock<Instant> = OnceLock::new();
+        let loading_time = if scene.has_loading_motion() {
+            // Common multiple of the 3.2s, 2s and 1.4s periods keeps f32 precise.
+            (LOADING_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() % 112.) as f32
+        } else {
+            0.
+        };
+        self.pre_draw(
+            &match background_appearance {
+                WindowBackgroundAppearance::Opaque => [1.0f32; 4],
+                _ => [0.0f32; 4],
+            },
+            loading_time,
+        )?;
+        let revision = scene.revision();
+        if revision == 0 || self.uploaded_scene != revision {
+            self.uploaded_scene = 0;
+            self.upload_scene_buffers(scene)?;
+            self.uploaded_scene = revision;
+        }
         // claudesktop patch: 这一帧没有字阵就把显存倒计时往下走，切到对话页后自动回收。
         self.prism.tick_idle(frame_has_ascii(scene));
 
@@ -558,6 +580,7 @@ impl DirectXRenderer {
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+        let mut loading_start = 0;
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
@@ -582,7 +605,7 @@ impl DirectXRenderer {
                 }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 PrimitiveBatch::PrismEffects(range) => {
-                    self.draw_prism_effects(&scene.prism_effects[range])
+                    self.draw_prism_effects(&scene.prism_effects[range], &mut loading_start)
                 }
             }
             .with_context(|| {
@@ -776,6 +799,22 @@ impl DirectXRenderer {
             )?;
         }
 
+        if scene.has_loading_motion() {
+            let instances: Vec<_> = scene
+                .prism_effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    PrismEffect::Loading(effect) => Some(*effect),
+                    _ => None,
+                })
+                .collect();
+            self.pipelines.loading_effects.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &instances,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -813,14 +852,31 @@ impl DirectXRenderer {
 
     /// claudesktop patch: 画一批自定义效果。
     ///
-    /// 三种效果各自一条管线、各自的实例缓冲都在 `t1`，所以逐个实例画
-    /// （一帧最多三两个，合批省不下什么，代码却要绕一大圈）。
-    fn draw_prism_effects(&mut self, effects: &[PrismEffect]) -> Result<()> {
-        if effects.is_empty() {
-            return Ok(());
-        }
-        for effect in effects {
+    /// 装饰背景逐个画，加载效果按相邻的纹理批次画，共用已上传的实例缓冲。
+    fn draw_prism_effects(
+        &mut self,
+        effects: &[PrismEffect],
+        loading_start: &mut u32,
+    ) -> Result<()> {
+        let loading_texture = |effect: &LoadingEffect| {
+            (effect.kind == LoadingEffectKind::Shimmer).then_some(effect.tile.texture_id)
+        };
+        let mut effects = effects.iter().peekable();
+        while let Some(effect) = effects.next() {
             match effect {
+                PrismEffect::Loading(effect) => {
+                    let texture = loading_texture(effect);
+                    let mut count = 1;
+                    while matches!(
+                        effects.peek(),
+                        Some(PrismEffect::Loading(next)) if loading_texture(next) == texture
+                    ) {
+                        effects.next();
+                        count += 1;
+                    }
+                    self.draw_loading_effects(texture, *loading_start, count)?;
+                    *loading_start += count;
+                }
                 PrismEffect::Rim(rim) => {
                     let devices = self.devices.as_ref().context("devices missing")?;
                     let batch_params = self
@@ -903,6 +959,33 @@ impl DirectXRenderer {
                     )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn draw_loading_effects(
+        &self,
+        texture: Option<AtlasTextureId>,
+        start: u32,
+        count: u32,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params =
+            self.globals.batch_params_buffer.as_ref().context("batch params buffer missing")?;
+        let pipeline = &self.pipelines.loading_effects;
+        if let Some(id) = texture {
+            if let Some(view) = self.atlas.get_texture_view(id) {
+                pipeline.draw_range_with_texture(
+                    &devices.device_context,
+                    &view,
+                    batch_params,
+                    slice::from_ref(&self.globals.sampler),
+                    start,
+                    count,
+                )?;
+            }
+        } else {
+            pipeline.draw_range(&devices.device_context, batch_params, start, count)?;
         }
         Ok(())
     }
@@ -1278,6 +1361,13 @@ impl DirectXRenderPipelines {
             512,
             create_blend_state(device)?,
         )?;
+        let loading_effects = PipelineState::new(
+            device,
+            "loading_effect_pipeline",
+            ShaderModule::LoadingEffect,
+            32,
+            create_blend_state_for_path_sprite(device)?,
+        )?;
         let subpixel_sprites = PipelineState::new(
             device,
             "subpixel_sprite_pipeline",
@@ -1300,6 +1390,7 @@ impl DirectXRenderPipelines {
             path_sprite_pipeline,
             underline_pipeline,
             mono_sprites,
+            loading_effects,
             subpixel_sprites,
             poly_sprites,
         })
@@ -1371,7 +1462,8 @@ struct GlobalParams {
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
-    _pad: [u32; 3],
+    loading_time: f32,
+    _pad: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2103,6 +2195,7 @@ pub(crate) mod shader_resources {
         PathRasterization,
         PathSprite,
         MonochromeSprite,
+        LoadingEffect,
         SubpixelSprite,
         PolychromeSprite,
         EmojiRasterization,
@@ -2191,6 +2284,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => match target {
                     ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => MONOCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::LoadingEffect => match target {
+                    ShaderTarget::Vertex => LOADING_EFFECT_VERTEX_BYTES,
+                    ShaderTarget::Fragment => LOADING_EFFECT_FRAGMENT_BYTES,
                 },
                 ShaderModule::SubpixelSprite => match target {
                     ShaderTarget::Vertex => SUBPIXEL_SPRITE_VERTEX_BYTES,
@@ -2297,6 +2394,7 @@ pub(crate) mod shader_resources {
                 ShaderModule::PathRasterization => "path_rasterization",
                 ShaderModule::PathSprite => "path_sprite",
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
+                ShaderModule::LoadingEffect => "loading_effect",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
                 ShaderModule::EmojiRasterization => "emoji_rasterization",

@@ -225,7 +225,8 @@ fn name_session(inner: &Inner, session: &str) {
 pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) -> Steps {
     let stopped = || flag.load(Ordering::SeqCst);
     // 用量网关的日志按会话、用途归类（子任务的 ID 是 `主会话/调用 ID`）
-    let purpose = if subagent::split_id(session).is_some() { "subagent" } else { "turn" };
+    let child = subagent::split_id(session).is_some();
+    let purpose = if child { "subagent" } else { "turn" };
     let _tag = gateway::tag(session, purpose, inner.turn_number(session));
     let mut stop = "max_turn_requests".to_string();
     let mut reply = String::new();
@@ -242,10 +243,19 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
     let Some(thinking) = inner.sessions.lock().unwrap().get(session).map(|s| s.thinking) else {
         return Steps::Stopped;
     };
-    // 覆盖了档位时造的 provider，按模型缓存（一轮里一般只造一次，连接接着用）
-    let mut turn_provider: Option<(String, Arc<dyn ChatProvider>)> = None;
+    // 覆盖了档位 / 输出上限时造的 provider，按 (模型, 输出上限, 档位) 缓存（一轮里一般只造一次）
+    #[allow(clippy::type_complexity)]
+    let mut turn_provider: Option<(
+        String,
+        Option<u64>,
+        Option<ThinkingLevel>,
+        Arc<dyn ChatProvider>,
+    )> = None;
 
     for step in 0..inner.max_steps {
+        if stopped() {
+            return Steps::Stopped;
+        }
         // 插话的安全点：上一步的 assistant(tool_calls) 和它的全部 tool 结果都已经进历史，
         // 下一轮请求还没发。插在这里不会破坏 assistant → tool 的消息配对（见 `Kernel::steer`）。
         // 第 0 步不收：用户消息刚由 `prepare_prompt` 提交，紧跟着再来一条会变成连续两条 user
@@ -362,19 +372,47 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             }
             specs
         };
+        // 记下本步工具定义的体积（悬停卡的五类拆分按它算工具那一类）
+        let tools_tokens = context_breakdown::estimate_specs(&specs);
+        if let Some(state) = inner.sessions.lock().unwrap().get_mut(session) {
+            state.tools_tokens = tools_tokens;
+        }
         let mut text = String::new();
-        // 会话级档位覆盖档案里的那份；没覆盖时直接用构造好的 provider
-        let provider: &dyn ChatProvider = match thinking {
-            Some(level) => {
-                if turn_provider.as_ref().is_none_or(|(m, _)| *m != model) {
-                    let mut config = inner.provider_config.clone();
-                    config.model = model.clone();
-                    config.params.thinking = Some(level);
-                    turn_provider = Some((model.clone(), make_provider(&config)));
-                }
-                turn_provider.as_ref().map(|(_, p)| p.as_ref()).expect("刚造好")
+        // 这次请求的输入估算：按模型的输出上限要留出上下文余量（见 `Inner::max_output`）
+        let input_tokens = compact::estimate_tokens(&messages);
+        // 输出上限：显式设的按用户的来；没设时只有 Anthropic 协议必须带 `max_tokens`
+        //（按端点报的该模型真实上限推导）。OpenAI 兼容 / Responses 端点很多不认这个字段
+        //（推理模型只接受 `max_completion_tokens`），没设就不发，保持请求原样。
+        let explicit = inner.provider_config.params.max_tokens;
+        let out_tokens = match (explicit, inner.provider_config.protocol) {
+            (Some(n), _) => Some(n),
+            (None, crate::provider::Protocol::Anthropic) => {
+                Some(inner.max_output(&model, input_tokens))
             }
-            None => inner.provider.as_ref(),
+            (None, _) => None,
+        };
+        // 没动档位也没动上限：直接用内核常驻的 provider，不重复造连接
+        let override_needed = thinking.is_some() || out_tokens != explicit;
+        // 按 (模型, 输出上限, 档位) 缓存：同一轮里一般只造一次，连接接着用
+        if override_needed
+            && turn_provider
+                .as_ref()
+                .is_none_or(|(m, n, t, _)| *m != model || *n != out_tokens || *t != thinking)
+        {
+            let mut config = inner.provider_config.clone();
+            config.model = model.clone();
+            config.params.max_tokens = out_tokens;
+            // 会话级档位覆盖档案里的那份（工具循环中途开 / 关思考会让 Anthropic 400，
+            // 所以按轮取一次，见上面 `thinking` 的来源）
+            if let Some(level) = thinking {
+                config.params.thinking = Some(level);
+            }
+            turn_provider = Some((model.clone(), out_tokens, thinking, make_provider(&config)));
+        }
+        let provider: &dyn ChatProvider = if override_needed {
+            turn_provider.as_ref().map(|(_, _, _, p)| p.as_ref()).expect("刚造好")
+        } else {
+            inner.provider.as_ref()
         };
         let result = provider.stream_chat(&model, &messages, &specs, &stopped, &mut |event| {
             if stopped() {
@@ -439,13 +477,14 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             } else {
                 compact::estimate_tokens(&messages).saturating_add(u.output_tokens)
             };
+            // 子会话的上下文归主会话的看板，不往主会话推五类拆分；它自己的面板只有总量
+            if !child {
+                let breakdown = inner.context_breakdown(session, &messages, tools_tokens, context);
+                inner.emit(Some(session), KernelEvent::ContextBreakdownUpdated { breakdown });
+            }
             inner.report_usage(session, u, context);
             measured
         });
-        if !text.trim().is_empty() {
-            reply = text.clone();
-        }
-
         // 回复被输出上限截断（`finish_reason == "length"`）：流式解析器会把半截 JSON 尽量补全成
         // 能过 schema 的参数，`edit_file` 的 `old_string` / `write_file` 的 `content` 可能就是残缺的前半段。
         // 所以这一批调用一个都不执行（不看参数是否合法），全部回错误让模型重发——pi 的
@@ -514,16 +553,27 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         silent_steps = if text.trim().is_empty() { silent_steps + 1 } else { 0 };
 
         if outcome.tool_calls.is_empty() {
+            reply = text.clone();
             if !text.is_empty()
                 && !inner.commit(session, flag, vec![ChatMessage::new("assistant", text)])
             {
                 return Steps::Stopped;
             }
             inner.measure(session, measured_tokens, 0);
-            stop = stop_reason(outcome.finish_reason.as_deref());
+            stop = match outcome.finish_reason.as_deref() {
+                Some("tool_calls") if child => "invalid_tool_calls".into(),
+                reason => stop_reason(reason),
+            };
             // 模型这一轮只说完了话，但用户插了话：再跑一步把它当成新的用户消息发出去，
             // 别让输入框已清空的插话落空（步数用尽时才交给 `finish` 明确提示丢掉）
-            if step + 1 < inner.max_steps && inner.has_steer(session) {
+            let more_steps = step + 1 < inner.max_steps;
+            let has_input = if child {
+                inner.continue_subagent_for_input(session, more_steps)
+            } else {
+                more_steps && inner.has_steer(session)
+            };
+            if has_input {
+                reply.clear();
                 continue;
             }
             break;
@@ -531,7 +581,7 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
 
         // 同一步的多个调用执行完（连续的只读调用并行）；assistant 消息和全部结果一起写进历史，
         // 保证 tool_calls 后面总跟着对应的 tool 消息
-        let Some(outputs) = inner.run_tools(session, &cwd, &outcome.tool_calls, &stopped) else {
+        let Some(outputs) = inner.run_tools(session, &cwd, &outcome.tool_calls, flag) else {
             return Steps::Stopped;
         };
         // 用户在提问卡片上选了「自己说」/ 取消：结果写进历史后这一轮就结束

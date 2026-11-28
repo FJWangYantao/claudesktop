@@ -27,7 +27,10 @@ impl Inner {
         stopped: &dyn Fn() -> bool,
     ) -> Verdict {
         let access = action.access();
-        if access == Access::Read {
+        // 读本程序自己的凭据 / 配置（`settings.json`、`brave_key`、`mcp-auth/**`）不走免审快路：
+        // 自动模式下面由硬熔断拦掉，其他模式要用户点一下（否则 API Key 会顺着对话流出去）
+        let app_secret = action.app_secret_target().is_some();
+        if access == Access::Read && !app_secret {
             return Verdict::Allow;
         }
         // 聊天会话：联网开着就是用户同意了（关着时这两个工具根本不在定义里）。
@@ -227,7 +230,13 @@ impl Inner {
             Verdict::Partial(keep) => Verdict::Partial(keep),
             Verdict::Deny(reason) => Verdict::Deny(reason),
             Verdict::AutoDeny { reason, summary } => {
-                Verdict::AutoDeny { reason: auto::denial_text(&reason), summary }
+                // 子会话没有 `ask_user`：别诱导它去问一个不存在的人
+                let text = if self.is_subagent(session) {
+                    auto::denial_text_subagent(&reason)
+                } else {
+                    auto::denial_text(&reason)
+                };
+                Verdict::AutoDeny { reason: text, summary }
             }
         }
     }
@@ -237,12 +246,22 @@ impl Inner {
         let counters = self.auto_mode.as_ref()?.denials.lock().unwrap();
         let d = counters.get(session)?;
         (d.streak >= MAX_DENIAL_STREAK || d.total >= MAX_DENIALS).then(|| {
-            format!(
-                "Automatic mode paused: {} actions were blocked in a row ({} in total) in this \
-                 session. Stop and wait for the user: tell them what kept being blocked and ask \
-                 how they would like to proceed. Do not try another variation.",
-                d.streak, d.total
-            )
+            if self.is_subagent(session) {
+                format!(
+                    "Automatic mode paused: {} actions were blocked in a row ({} in total) in \
+                     this session. You are a subagent and cannot ask the user: stop and report \
+                     what kept being blocked back to the main session. Do not try another \
+                     variation.",
+                    d.streak, d.total
+                )
+            } else {
+                format!(
+                    "Automatic mode paused: {} actions were blocked in a row ({} in total) in this \
+                     session. Stop and wait for the user: tell them what kept being blocked and ask \
+                     how they would like to proceed. Do not try another variation.",
+                    d.streak, d.total
+                )
+            }
         })
     }
 
@@ -295,13 +314,6 @@ impl Inner {
         user_inputs: &[auto::UserInput],
         stopped: &dyn Fn() -> bool,
     ) -> Verdict {
-        let system = auto::system_prompt(&auto.config.environment);
-        let user = format!(
-            "{}\n\n{}",
-            auto::user_section(user_inputs),
-            auto::action_section(title, action, cwd)
-        );
-        let messages = vec![ChatMessage::new("system", system), ChatMessage::new("user", user)];
         // 分类器要么用自己的模型和端点，要么跟着会话走
         let (mut config, model) = match &auto.config.model {
             Some(config) => (config.clone(), config.model.clone()),
@@ -314,6 +326,14 @@ impl Inner {
         // 分类器只要一句短判断：档位按模型覆盖成「能关就关、关不掉取最低一档」，
         // 别继承档案里给正式对话配的深度思考（又慢又贵，还容易被思考带偏）
         config.params.thinking = suggest::short_thinking(config.protocol, &model);
+        let messages = [
+            ChatMessage::new("system", auto::system_prompt(&auto.config.environment)),
+            auto::user_message(
+                user_inputs,
+                auto::action_section(title, action, cwd),
+                config.protocol,
+            ),
+        ];
         let provider = auto.provider_for(&config);
         let mut reply = String::new();
         // 分类器的请求也记进用量网关（用途 `auto`）
@@ -333,18 +353,23 @@ impl Inner {
                     Verdict::AutoDeny { reason, summary: "自动模式拦下" }
                 }
                 None => Verdict::AutoDeny {
-                    reason: auto::FAILED.into(),
+                    reason: self.classifier_failed_text(session),
                     summary: "自动模式拦下（分类器失败）",
                 },
             },
             Err(err) => {
                 self.emit(None, KernelEvent::Status(format!("分类器请求失败：{err}")));
                 Verdict::AutoDeny {
-                    reason: auto::FAILED.into(),
+                    reason: self.classifier_failed_text(session),
                     summary: "自动模式拦下（分类器失败）",
                 }
             }
         }
+    }
+
+    /// 分类器判不出来时的文案；子会话没有 `ask_user`，换一份说法。
+    fn classifier_failed_text(&self, session: &str) -> String {
+        if self.is_subagent(session) { auto::FAILED_SUBAGENT.into() } else { auto::FAILED.into() }
     }
 
     /// 会话当前用的模型（子会话跟着主会话）。

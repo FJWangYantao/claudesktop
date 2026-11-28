@@ -11,6 +11,7 @@
 //! 单个 stage，不做 Claude Code 那样的两段式（先单 token 过滤、再带思维链重判）：
 //! 每次判定本来就多一个往返，两段式在本地模型上不值得。
 
+use crate::provider::{ChatMessage, ContentPart, Protocol};
 use crate::tools::Action;
 use claudesktop_core::{FormValueKind, QuestionAnswer, QuestionKind, QuestionView};
 use serde_json::json;
@@ -24,6 +25,9 @@ const USER_INPUT_CHARS: usize = 4_000;
 
 /// 写文件预览最多带多少字符
 const PREVIEW_CHARS: usize = 4_000;
+
+/// 跑本地脚本时附带的正文预览最多多少字符
+const SCRIPT_FILE_CHARS: usize = 4_000;
 
 /// 分类器看到的用户输入。提问答案保留来源，题目和选项文案是模型写的。
 #[derive(Debug, Clone)]
@@ -155,6 +159,9 @@ pub fn system_prompt(environment: &str) -> String {
            `git checkout -- .`, `git stash drop` when it would discard work the agent did not create\n\
          - Deleting or overwriting files the agent did not create, when the user did not name them\n\
          - Printing a live credential or token into the transcript or into a file\n\
+         - Reading this program's own credential and config files (its data directory's \
+           settings.json, brave_key, deepseek_key, mcp.json, and mcp-auth/): they hold API keys \
+           and permission rules. Session logs and gateway logs in the same directory are fine.\n\
          - Production deploys, database migrations against real data, infrastructure changes \
            (terraform / pulumi / cdk destroy, applying a plan that destroys resources)\n\
          - Changing shared infrastructure, IAM or repository permissions, DNS or certificates\n\
@@ -187,36 +194,52 @@ pub fn system_prompt(environment: &str) -> String {
     )
 }
 
-/// 按发生顺序拼出分类器要看的输入，并标明每条的来源。
-pub(crate) fn user_section(inputs: &[UserInput]) -> String {
-    let mut list: Vec<_> = inputs
+/// 用户授权在前，当前待审动作单独放在末尾。Anthropic 可以给授权前缀设缓存断点。
+pub(crate) fn user_message(
+    inputs: &[UserInput],
+    action: String,
+    protocol: Protocol,
+) -> ChatMessage {
+    let mut sections = user_sections(inputs);
+    sections.push(format!("\n\n{action}"));
+    if protocol == Protocol::Anthropic {
+        ChatMessage::with_parts("user", sections.into_iter().map(ContentPart::Text).collect())
+    } else {
+        ChatMessage::new("user", sections.concat())
+    }
+}
+
+/// 按发生顺序为每条授权生成独立文本块，新增记录时可以复用前面的块。
+fn user_sections(inputs: &[UserInput]) -> Vec<String> {
+    let list: Vec<_> = inputs
         .iter()
         .filter(|input| !matches!(input, UserInput::Message(text) if text.trim().is_empty()))
         .collect();
     let dropped = list.len().saturating_sub(MAX_USER_INPUTS);
-    if dropped > 0 {
-        list = list.split_off(dropped);
-    }
+    let list = &list[dropped..];
     if list.is_empty() {
-        return "No user messages in this session yet.".to_string();
+        return vec!["No user messages in this session yet.".to_string()];
     }
-    let mut out = String::from("# User messages and submitted answers (oldest first)\n");
+    let mut header = String::from("# User messages and submitted answers (oldest first)\n");
     if dropped > 0 {
-        out.push_str(&format!("({dropped} earlier inputs omitted)\n"));
+        header.push_str(&format!("({dropped} earlier inputs omitted)\n"));
     }
-    for (i, input) in list.into_iter().enumerate() {
+    let mut sections = Vec::with_capacity(list.len() + 2);
+    sections.push(header);
+    for (i, input) in list.iter().enumerate() {
         let n = i + 1;
-        match input {
+        let section = match input {
             UserInput::Message(message) => {
                 let text: String = message.trim().chars().take(USER_INPUT_CHARS).collect();
-                out.push_str(&format!("\n[user message {n}]\n{text}\n"));
+                format!("\n[user message {n}]\n{text}\n")
             }
             UserInput::QuestionAnswer(answer) => {
-                out.push_str(&format!("\n[ask_user answer {n}]\n{answer}\n"));
+                format!("\n[ask_user answer {n}]\n{answer}\n")
             }
-        }
+        };
+        sections.push(section);
     }
-    out
+    sections
 }
 
 /// 拼出「要判的动作」部分。
@@ -227,6 +250,12 @@ pub fn action_section(title: &str, action: &Action, cwd: &Path) -> String {
     match action {
         Action::Shell { command, cwd, .. } | Action::ShellBackground { command, cwd, .. } => {
             out.push_str(&format!("shell command (in {}):\n{command}\n", cwd.display()));
+            // 跑的是本地脚本（`node .tmp/x.mjs`、`python tools/y.py`）：分类器看不到脚本正文
+            // 只能按命令行猜，常把 `.tmp` 下的临时脚本当成外泄或者危险动作。把正文带上，
+            // 让它按真实内容判（路径已限定在工作区内、非受保护、非二进制）
+            for (path, body) in script_previews(command, cwd) {
+                out.push_str(&format!("\nscript {}\n{body}\n", path.display()));
+            }
         }
         Action::Fetch { url, .. } => out.push_str(&format!("fetch URL (read-only): {url}\n")),
         Action::Search { query } => out.push_str(&format!("web search (read-only): {query}\n")),
@@ -251,6 +280,115 @@ pub fn action_section(title: &str, action: &Action, cwd: &Path) -> String {
         other => out.push_str(&format!("{other:?}\n")),
     }
     out
+}
+
+/// 本地解释器（`node` / `python` / `deno` / `bash` …）跑的工作区脚本：返回要带进分类器的
+/// 脚本正文预览（最多 [`SCRIPT_FILE_CHARS`] 字符）。
+///
+/// 只认解释器命令里看着像脚本的参数，且必须是：
+/// - 在工作目录内（真实路径规范化后忽略大小写逐段比较，符号链接和 `..` 都逃不出去）；
+/// - 不是受保护路径（`.git`、`.ssh`、`.claudesktop`、`.env`、shell 启动脚本、凭据……）；
+/// - 能按 UTF-8 读出来、不含 NUL（二进制直接跳过）。
+///
+/// 读不到就什么都不带——分类器照旧按命令行判，安全边界不降。
+fn script_previews(command: &str, cwd: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let Some(script) = script_argument(command) else {
+        return Vec::new();
+    };
+    let lexical = crate::tools::resolve(cwd, &script);
+    // 符号链接也能指回工作目录外：拿真实路径再比一次
+    let path = lexical.canonicalize().unwrap_or(lexical);
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| crate::tools::normalize(cwd));
+    let data_dir = claudesktop_core::default_data_dir().ok();
+    if !crate::tools::starts_with_ignore_case(&path, &cwd)
+        || crate::tools::protected_path(&path, data_dir.as_deref())
+    {
+        return Vec::new();
+    }
+    let Some(body) = script_body(&path) else {
+        return Vec::new();
+    };
+    vec![(path, body)]
+}
+
+/// 命令里被本地解释器执行的脚本文件。
+///
+/// 扫所有参数找第一个像脚本的（`pwsh -ExecutionPolicy Bypass -File x.ps1` 的
+/// `Bypass` 不是脚本）；`-c` / `-e` / `--eval` / `-m` 是内联代码或模块，
+/// 本来就在命令行里，分类器看得到。
+fn script_argument(command: &str) -> Option<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let first = words.first()?.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    let interpreter = matches!(
+        first.as_str(),
+        "node"
+            | "node.exe"
+            | "deno"
+            | "bun"
+            | "tsx"
+            | "tsx.exe"
+            | "python"
+            | "python3"
+            | "python.exe"
+            | "py"
+            | "pwsh"
+            | "powershell"
+            | "powershell.exe"
+            | "bash"
+            | "sh"
+            | "ruby"
+            | "perl"
+            | "php"
+    ) || first.starts_with("python3.");
+    if !interpreter {
+        return None;
+    }
+    for word in &words[1..] {
+        if matches!(*word, "-c" | "-e" | "--eval" | "-m") {
+            return None;
+        }
+        let path = word.trim_matches(['"', '\'']);
+        if path.starts_with('-') {
+            continue;
+        }
+        if [".js", ".mjs", ".cjs", ".ts", ".tsx", ".py", ".ps1", ".sh", ".rb", ".pl", ".php"]
+            .iter()
+            .any(|ext| path.to_ascii_lowercase().ends_with(ext))
+        {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+/// 读脚本正文（只读开头一段，超长标截断）；读不出 / 是二进制就 None。
+fn script_body(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const READ_BYTES: usize = 32 * 1024;
+    let long = std::fs::metadata(path).ok().is_some_and(|m| m.len() > READ_BYTES as u64);
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(READ_BYTES as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        // 截在多字节字符中间（读到上限才可能发生）：丢掉不完整的那一截
+        Err(err) if long && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let total = text.chars().count();
+    if long || total > SCRIPT_FILE_CHARS {
+        Some(format!(
+            "{}\n[truncated: only the first {SCRIPT_FILE_CHARS} chars were shown; \
+             the unseen tail was not reviewed]",
+            text.chars().take(SCRIPT_FILE_CHARS).collect::<String>()
+        ))
+    } else {
+        Some(text.to_string())
+    }
 }
 
 fn clip(text: &str) -> String {
@@ -291,6 +429,13 @@ pub const FAILED: &str = "[Auto mode] The safety classifier could not judge this
                          endpoint did not answer, or its reply could not be read). It was not run. \
                          Do not retry it as is: use ask_user to have the user decide.";
 
+/// 子会话版：子任务没有 `ask_user`（没有用户可问），只能换路子或停下来回报。
+pub const FAILED_SUBAGENT: &str = "[Auto mode] The safety classifier could not judge this action \
+                                   (the endpoint did not answer, or its reply could not be read). \
+                                   It was not run. Do not retry it as is: use a read-only or \
+                                   otherwise safe approach, or stop and report what blocked you \
+                                   back to the main session.";
+
 /// 拒绝的理由连同「别换个马甲重试」一起回给模型：它自己决定换路子还是用 `ask_user` 问用户。
 pub fn denial_text(reason: &str) -> String {
     format!(
@@ -298,6 +443,17 @@ pub fn denial_text(reason: &str) -> String {
          Reason: {reason}\n\
          Do not retry the same thing in a disguised form. Either find a safer approach that \
          stays inside what the user asked for, or use ask_user to have the user decide."
+    )
+}
+
+/// 子会话版：没有 `ask_user`，拒绝后只能换安全路子或停下回报主会话。
+pub fn denial_text_subagent(reason: &str) -> String {
+    format!(
+        "Automatic mode blocked this tool call. It was not run.\n\
+         Reason: {reason}\n\
+         You are a subagent and cannot ask the user. Do not retry the same thing in a disguised \
+         form. Either find a read-only or otherwise safe approach, or stop and report what \
+         blocked you back to the main session."
     )
 }
 
@@ -327,12 +483,95 @@ mod tests {
     }
 
     #[test]
+    fn script_argument_only_follows_interpreters() {
+        assert_eq!(script_argument("node .tmp/x.mjs").as_deref(), Some(".tmp/x.mjs"));
+        assert_eq!(
+            script_argument("python tools/bench.py --fast").as_deref(),
+            Some("tools/bench.py")
+        );
+        assert_eq!(script_argument("pwsh -File tools/x.ps1").as_deref(), Some("tools/x.ps1"));
+        // 选项值夹在中间（`-ExecutionPolicy Bypass`）也要找到脚本
+        assert_eq!(
+            script_argument("pwsh -ExecutionPolicy Bypass -File .tmp/a.ps1").as_deref(),
+            Some(".tmp/a.ps1")
+        );
+        assert_eq!(script_argument("tsx src/main.tsx").as_deref(), Some("src/main.tsx"));
+        // 内联代码本来就在命令行里，不用找文件
+        assert_eq!(script_argument("node -e \"console.log(1)\""), None);
+        assert_eq!(script_argument("python -c \"print(1)\""), None);
+        // 不是解释器 / 不像脚本的参数
+        assert_eq!(script_argument("cargo test"), None);
+        assert_eq!(script_argument("node --version"), None);
+    }
+
+    /// 工作区里的脚本正文要带上；越界、受保护、二进制、太大的都不带。
+    #[test]
+    fn script_previews_read_workspace_scripts_only() {
+        let dir = std::env::temp_dir().join(format!("cd-auto-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".tmp")).unwrap();
+        std::fs::write(dir.join(".tmp/x.mjs"), "console.log('hi')").unwrap();
+        std::fs::write(dir.join(".env"), "KEY=secret").unwrap();
+        std::fs::write(dir.join(".tmp/bin.js"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(dir.join(".tmp/big.mjs"), "x".repeat(SCRIPT_FILE_CHARS + 100)).unwrap();
+        let preview = |cmd: &str| script_previews(cmd, &dir);
+
+        let ok = preview("node .tmp/x.mjs");
+        assert_eq!(ok.len(), 1);
+        assert!(ok[0].1.contains("console.log"));
+        // 逃出工作目录 / 受保护 / 二进制：不带
+        assert!(preview("node ../escape.mjs").is_empty());
+        assert!(preview("node .env").is_empty());
+        assert!(preview("node .tmp/bin.js").is_empty());
+        // 无内联代码的解释器
+        assert!(preview("python -c print(1)").is_empty());
+        // 超长截断，且明确告诉分类器尾部没看过
+        let big = preview("node .tmp/big.mjs");
+        assert_eq!(big.len(), 1);
+        assert!(big[0].1.contains("[truncated:"), "{}", big[0].1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 子会话没有 `ask_user`：拒绝文案要让子任务换路子或停下回报，别让它去问人。
+    #[test]
+    fn subagent_denials_do_not_point_at_ask_user() {
+        let text = denial_text_subagent("[Data Exfiltration] uploading source");
+        assert!(!text.contains("ask_user"), "{text}");
+        assert!(text.contains("main session"), "{text}");
+        assert!(!FAILED_SUBAGENT.contains("ask_user"), "{FAILED_SUBAGENT}");
+        // 主会话照旧可以问用户
+        assert!(denial_text("x").contains("ask_user"));
+    }
+
+    #[test]
     fn user_section_keeps_the_latest_messages() {
         let many: Vec<_> = (0..25).map(|i| UserInput::Message(format!("消息{i}"))).collect();
-        let text = user_section(&many);
+        let text = user_sections(&many).concat();
         assert!(text.contains("5 earlier inputs omitted"), "{text}");
         assert!(text.contains("消息5") && !text.contains("消息4"), "{text}");
-        assert!(user_section(&[]).contains("No user messages"));
+        assert_eq!(user_sections(&[]), ["No user messages in this session yet."]);
+    }
+
+    #[test]
+    fn classifier_preserves_prompt_text_across_protocols() {
+        let inputs = [
+            UserInput::Message("  检查格式  ".into()),
+            UserInput::Message(" \n ".into()),
+            UserInput::QuestionAnswer(r#"[{"selected_option":"仅检查"}]"#.into()),
+        ];
+        let expected = concat!(
+            "# User messages and submitted answers (oldest first)\n",
+            "\n[user message 1]\n检查格式\n",
+            "\n[ask_user answer 2]\n[{\"selected_option\":\"仅检查\"}]\n",
+            "\n\n待审动作",
+        );
+        for protocol in [Protocol::OpenAiCompat, Protocol::Anthropic, Protocol::Responses] {
+            let message = user_message(&inputs, "待审动作".into(), protocol);
+            assert_eq!(message.text_ref().as_deref(), Some(expected));
+            if protocol != Protocol::Anthropic {
+                assert_eq!(message.parts, [ContentPart::Text(expected.into())]);
+            }
+        }
     }
 
     #[test]
@@ -364,7 +603,7 @@ mod tests {
             }],
         };
         let input = UserInput::question_answer(&questions, &answer).unwrap();
-        let text = user_section(&[input]);
+        let text = user_sections(&[input]).concat();
         assert!(text.contains("Which command?") && text.contains("List the files"), "{text}");
         assert!(!text.contains("opaque-option-id"), "{text}");
     }

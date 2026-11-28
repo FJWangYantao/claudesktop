@@ -381,6 +381,18 @@ impl ChatApp {
                                     p.set_models(&list);
                                 }
                             });
+                            // 档案在和运行中的内核对上时，把窗口和输出上限一起推过去
+                            if this.settings.builtin.base_url().trim() == base
+                                && let Some(kernel) = this.kernel_of(&KernelChoice::Builtin)
+                            {
+                                let profile = this.settings.builtin.current();
+                                kernel.set_context_windows(
+                                    profile.context_windows.clone().into_iter().collect(),
+                                );
+                                kernel.set_max_output_tokens(
+                                    profile.max_output_tokens.clone().into_iter().collect(),
+                                );
+                            }
                             cx.notify();
                         });
                     }

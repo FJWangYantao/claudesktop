@@ -28,7 +28,9 @@ use safety::*;
 use shell::*;
 
 pub(crate) use files::KeepHunks;
-pub(crate) use safety::{hard_block, reads_only};
+/// 「自动」模式的脚本预览要用的路径判定（与工具侧同一套规则）
+pub(crate) use files::{normalize, resolve};
+pub(crate) use safety::{hard_block, protected_path, reads_only, starts_with_ignore_case};
 pub use shell::run_command;
 pub(crate) use shell::{background_command, kill_tree, shell_rule_matches, start_background};
 
@@ -1711,6 +1713,98 @@ mod tests {
         }
     }
 
+    /// 本程序自己的凭据文件才拦：同目录的排查日志、项目 `.env` 都不拦。
+    #[test]
+    fn app_secrets_are_recognized_without_blocking_logs() {
+        let data = std::path::Path::new(r"C:\Users\me\AppData\Roaming\claudesktop");
+        for secret in [
+            "settings.json",
+            "brave_key",
+            "deepseek_key",
+            "mcp.json",
+            "mcp-auth/github.json",
+            "mcp-auth/nested/deep/token",
+        ] {
+            assert!(is_app_secret_path(&data.join(secret), Some(data)), "{secret}");
+        }
+        for ok in [
+            "sessions/2026-11-28.jsonl",
+            "gateway/requests.jsonl",
+            "layout.json",
+            "history/snapshot.bin",
+        ] {
+            assert!(!is_app_secret_path(&data.join(ok), Some(data)), "{ok}");
+        }
+        // 数据目录之外什么都不算（项目的 `.env` 照旧能读）
+        assert!(!is_app_secret_path(std::path::Path::new(r"C:\proj\.env"), Some(data)));
+        assert!(!is_app_secret_path(std::path::Path::new(r"C:\proj\settings.json"), Some(data)));
+        assert!(!is_app_secret_path(std::path::Path::new("settings.json"), None));
+        // Windows 路径不区分大小写：换大小写不能绕过
+        for secret in [
+            r"c:\USERS\me\appdata\ROAMING\CLAUDESKTOP\Settings.JSON",
+            r"C:\Users\me\AppData\Roaming\CLAUDESKTOP\MCP-AUTH\x",
+        ] {
+            assert!(is_app_secret_path(std::path::Path::new(secret), Some(data)), "{secret}");
+        }
+    }
+
+    /// 搜数据目录的父目录同样会带出凭据文件名，要拦。
+    #[test]
+    fn searching_a_parent_of_the_data_dir_is_blocked() {
+        let Some(data) = claudesktop_core::default_data_dir().ok() else {
+            return;
+        };
+        let Some(parent) = data.parent() else { return };
+        let cwd = std::env::temp_dir();
+        let grep = |path: &std::path::Path| {
+            Action::parse(
+                GREP,
+                &json!({ "pattern": "deepseek", "path": path.to_string_lossy() }).to_string(),
+                &cwd,
+            )
+            .unwrap()
+        };
+        assert!(grep(parent).app_secret_target().is_some());
+        assert!(grep(&data).app_secret_target().is_some());
+        assert!(grep(&cwd).app_secret_target().is_none());
+    }
+
+    /// 读凭据文件的 shell 命令要能认出来，普通 `cat` 不受影响。
+    #[test]
+    fn shell_reads_of_app_secrets_are_detected() {
+        let Some(data) = claudesktop_core::default_data_dir().ok() else {
+            return;
+        };
+        let settings = data.join("settings.json");
+        let cwd = std::env::temp_dir();
+        let command = format!("cat \"{}\"", settings.display());
+        assert!(secret_read_target(&command, &cwd).is_some(), "{command}");
+        let command = format!("Get-Content {}", data.join("mcp-auth/github.json").display());
+        assert!(secret_read_target(&command, &cwd).is_some(), "{command}");
+        // 同目录的排查日志不算；`cat` 一个普通文件也不算
+        let command = format!("cat {}", data.join("sessions/x.jsonl").display());
+        assert!(secret_read_target(&command, &cwd).is_none(), "{command}");
+        assert!(secret_read_target("cat README.md", &cwd).is_none());
+        // 不靠“第一个词是 cat”：表达式、环境变量、先 cd 再读、内联解释器都要认
+        let name = data.file_name().unwrap().to_string_lossy();
+        for command in [
+            format!(r"(Get-Content $env:APPDATA\{name}\settings.json | ConvertFrom-Json).x"),
+            format!(r#"node -e "fs.readFileSync('%APPDATA%\{name}\brave_key')""#),
+            format!("cd {}; cat settings.json", data.display()),
+            format!(r"[IO.File]::ReadAllText('{}\deepseek_key')", data.display()),
+        ] {
+            assert!(secret_read_target(&command, &cwd).is_some(), "{command}");
+        }
+        // 在本仓库里自举开发：项目名和凭据文件名同时出现不算读凭据
+        for harmless in [
+            r#"git commit -m "fix(claudesktop): protect settings.json""#,
+            "cargo test -p claudesktop -- settings.json",
+            r#"rg "mcp.json" crates/claudesktop-core"#,
+        ] {
+            assert!(secret_read_target(harmless, &cwd).is_none(), "{harmless}");
+        }
+    }
+
     #[test]
     fn preview_diffs() {
         let dir = tmp("preview");
@@ -1723,7 +1817,7 @@ b
             &dir,
         )
         .unwrap();
-        let d = new.preview(&dir).unwrap();
+        let d = new.preview_from(&dir, None).unwrap();
         assert_eq!((d.path.as_str(), d.created, d.added), ("n.txt", true, 2));
         // 预览不落盘
         assert!(!dir.join("n.txt").exists());
@@ -1743,10 +1837,11 @@ y
             )
             .unwrap()
         };
-        let d = edit("y").preview(&dir).unwrap();
+        let original = std::fs::read_to_string(dir.join("e.txt")).unwrap();
+        let d = edit("y").preview_from(&dir, Some(&original)).unwrap();
         assert_eq!((d.added, d.removed, d.created), (1, 1, false));
         // 找不到要替换的内容 → 不给预览（执行时会报错）
-        assert!(edit("zzz").preview(&dir).is_none());
+        assert!(edit("zzz").preview_from(&dir, Some(&original)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

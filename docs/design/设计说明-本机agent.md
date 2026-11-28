@@ -258,7 +258,7 @@ pub struct AgentProfile {
 | 5 | 登录（第六节） | ✅ Agent 方法经 mock 完成「拒绝 → 登录 → 自动重试」；终端命令构造有单测，真实终端仍待实机验收 |
 | 6 | API Key 导入（第九节） | 单测：环境变量检测 |
 
-1～5 已实施；第 6 步仍未做。后续按实时终端、子代理、URL elicitation、更多预设和 Computer Use 分批推进，
+1～5 已实施，ACP 子代理的显示和独立停止也已接入。后续按实时终端、URL elicitation、更多预设和 Computer Use 分批推进，
 每批保留 mock 协议回归与隐藏窗口端到端验收，不用 mock 结果代替真实 Harness / 平台验收。
 
 ## 十四、magpie 网关（sidecar，2026-11-12 定稿）

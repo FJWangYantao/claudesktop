@@ -525,6 +525,8 @@ pub struct ContextGauge {
     /// 到自动压缩（窗口的 [`AUTO_COMPACT_PERCENT`]）还剩多少 token：不知道窗口、
     /// 或已经过了阈值时为 None
     pub until_compact: Option<u64>,
+    /// 窗口里还空着多少 token（卡底「剩余 X」）：不知道窗口时为 None
+    pub remaining: Option<u64>,
     /// 显示的字：`9%`；不知道窗口时 `上下文 23.4K`
     pub label: String,
 }
@@ -540,6 +542,7 @@ pub fn context_gauge(used: u64, window: Option<u64>) -> ContextGauge {
                 window: Some(w),
                 // 自研内核在窗口的这个比例上自动压缩（见 claudesktop-builtin 的 compact 模块）
                 until_compact: (w * AUTO_COMPACT_PERCENT / 100).checked_sub(used),
+                remaining: Some(w.saturating_sub(used)),
                 label: format!("{percent}%"),
             }
         }
@@ -548,9 +551,73 @@ pub fn context_gauge(used: u64, window: Option<u64>) -> ContextGauge {
             used,
             window: None,
             until_compact: None,
+            remaining: None,
             label: format!("上下文 {}", short_tokens(used)),
         },
     }
+}
+
+/// 上下文悬停卡的点阵：5 行 × 40 列。
+pub const DOT_ROWS: usize = 5;
+pub const DOT_COLS: usize = 40;
+pub const DOT_COUNT: usize = DOT_ROWS * DOT_COLS;
+
+/// 点阵点亮几格：按占窗比例四舍五入到 200 格，有用量至少 1 格。窗口未知时返回 0（不画点阵）。
+pub fn filled_cells(used: u64, window: Option<u64>) -> usize {
+    let Some(window) = window.filter(|w| *w > 0) else {
+        return 0;
+    };
+    if used == 0 {
+        return 0;
+    }
+    let cells = (used.saturating_mul(DOT_COUNT as u64) + window / 2) / window;
+    (cells as usize).clamp(1, DOT_COUNT)
+}
+
+/// 把点亮的格按五类的 token 占比分下去（最大余数法），各自至少占 1 格。
+///
+/// 输入顺序：系统提示词 / 工具 / 文件 / 对话 / 记忆。返回的格子数合计严格等于 `filled`。
+pub fn allocate_cells(parts: [u64; 5], filled: usize) -> [usize; 5] {
+    let filled = filled.min(DOT_COUNT);
+    let total: u64 = parts.iter().sum();
+    if total == 0 || filled == 0 {
+        return [0; 5];
+    }
+    let mut cells = [0usize; 5];
+    let mut remainders = [0u64; 5];
+    let mut used = 0usize;
+    for (i, &part) in parts.iter().enumerate() {
+        let scaled = part.saturating_mul(filled as u64);
+        cells[i] = (scaled / total) as usize;
+        remainders[i] = scaled % total;
+        used += cells[i];
+    }
+    // 余下的几格按小数部分从大到小补（并列时给占比大的那类）
+    let mut order: Vec<usize> = (0..5).collect();
+    order.sort_by(|&a, &b| {
+        remainders[b].cmp(&remainders[a]).then(parts[b].cmp(&parts[a])).then(a.cmp(&b))
+    });
+    for &i in &order {
+        if used >= filled {
+            break;
+        }
+        cells[i] += 1;
+        used += 1;
+    }
+    // 有量却被取整成 0 的类别从最大的一类借一格，保证五种颜色都看得见
+    for i in 0..5 {
+        if parts[i] == 0 || cells[i] > 0 {
+            continue;
+        }
+        let Some(donor) = (0..5).filter(|&j| j != i).max_by_key(|&j| cells[j]) else {
+            continue;
+        };
+        if cells[donor] > 1 {
+            cells[donor] -= 1;
+            cells[i] = 1;
+        }
+    }
+    cells
 }
 
 /// 窗口大小多是整千：256.0K → 256K。悬停卡里的数字用它。
@@ -904,5 +971,30 @@ mod tests {
         assert_eq!((g.percent, g.label.as_str()), (None, "上下文 4,194"));
         assert_eq!((g.used, g.until_compact), (4_194, None));
         assert_eq!(context_gauge(5, Some(0)).percent, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn dots_fill_by_window_share() {
+        assert_eq!(filled_cells(0, Some(200_000)), 0);
+        assert_eq!(filled_cells(15_400, Some(200_000)), 15);
+        // 有用量至少 1 格；超出窗口封顶 200；窗口未知不画点阵
+        assert_eq!(filled_cells(1, Some(1_000_000)), 1);
+        assert_eq!(filled_cells(500_000, Some(200_000)), DOT_COUNT);
+        assert_eq!(filled_cells(15_400, None), 0);
+    }
+
+    #[core::prelude::v1::test]
+    fn cells_sum_to_filled_and_keep_every_color() {
+        let cells = allocate_cells([1_000, 500, 300, 2_000, 200], 40);
+        assert_eq!(cells.iter().sum::<usize>(), 40);
+        assert!(cells.iter().all(|&n| n > 0));
+        // 占比大的分得多；某类只有 1 token 也至少占 1 格
+        let cells = allocate_cells([1, 1, 1, 197, 0], 10);
+        assert_eq!(cells.iter().sum::<usize>(), 10);
+        assert_eq!(cells[4], 0);
+        assert!(cells[..4].iter().all(|&n| n > 0));
+        // 没用量 / 没有格子
+        assert_eq!(allocate_cells([0; 5], 10), [0; 5]);
+        assert_eq!(allocate_cells([1, 2, 3, 4, 5], 0), [0; 5]);
     }
 }

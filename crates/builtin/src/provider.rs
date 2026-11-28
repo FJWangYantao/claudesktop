@@ -1194,11 +1194,15 @@ pub struct ModelInfo {
     pub id: String,
     /// 上下文窗口（token）；端点没报告时为 None
     pub context_window: Option<u64>,
+    /// 单次回复的输出上限（token）；端点没报告时为 None
+    pub max_output_tokens: Option<u64>,
 }
 
 /// 模型列表响应（`{"data":[{"id":…}, …]}`，OpenAI / Anthropic 同形）→ 模型条目；没有 id 的跳过。
 /// 窗口大小各家字段名不一：OpenRouter 和多数网关 `context_length`，vLLM `max_model_len`，
 /// Anthropic `max_input_tokens`，其余几种也认。
+/// 输出上限同理：OpenAI 兼容端点 `max_completion_tokens` / `output_token_limit`，
+/// magpie / OpenRouter 报 `max_output_tokens`（OpenRouter 还放在 `/top_provider/` 下），vLLM `max_tokens`。
 pub(crate) fn parse_model_list(data: &[Value]) -> Vec<ModelInfo> {
     const WINDOW_KEYS: [&str; 6] = [
         "context_length",
@@ -1208,14 +1212,23 @@ pub(crate) fn parse_model_list(data: &[Value]) -> Vec<ModelInfo> {
         "max_input_tokens",
         "input_token_limit",
     ];
+    const OUTPUT_KEYS: [&str; 5] = [
+        "max_output_tokens",
+        "max_completion_tokens",
+        "output_token_limit",
+        "max_output",
+        "max_tokens",
+    ];
     data.iter()
         .filter_map(|m| {
             let id = m.get("id")?.as_str()?.to_owned();
-            let context_window = WINDOW_KEYS
+            let num = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|n| *n > 0);
+            let context_window = WINDOW_KEYS.iter().find_map(|k| num(m.get(*k)));
+            let max_output_tokens = OUTPUT_KEYS
                 .iter()
-                .find_map(|k| m.get(*k).and_then(Value::as_u64))
-                .filter(|n| *n > 0);
-            Some(ModelInfo { id, context_window })
+                .find_map(|k| num(m.get(*k)))
+                .or_else(|| num(m.pointer("/top_provider/max_completion_tokens")));
+            Some(ModelInfo { id, context_window, max_output_tokens })
         })
         .collect()
 }
@@ -1414,6 +1427,36 @@ mod tests {
         let map: std::collections::HashMap<String, String> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |key| map.get(key).cloned()
+    }
+
+    /// magpie / OpenRouter / vLLM 三种形状的 `max_output_tokens` 都要认出来。
+    #[test]
+    fn parse_model_list_reads_output_limits() {
+        let data: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"id":"commandcode-plan/deepseek/deepseek-v4.1-flash",
+                 "context_window":1000000,"max_output_tokens":200000},
+                {"id":"workbuddy/deepseek-v4.1-flash",
+                 "context_length":1000000,"max_completion_tokens":128000},
+                {"id":"openrouter/model","context_length":256000,
+                 "top_provider":{"max_completion_tokens":4096}},
+                {"id":"vllm/model","max_model_len":8192,"max_tokens":2048},
+                {"id":"no-limits","context_window":1000,"max_output_tokens":0}
+            ]"#,
+        )
+        .unwrap();
+        let models = parse_model_list(&data);
+        let get = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(
+            get("commandcode-plan/deepseek/deepseek-v4.1-flash").max_output_tokens,
+            Some(200_000)
+        );
+        assert_eq!(get("workbuddy/deepseek-v4.1-flash").max_output_tokens, Some(128_000));
+        assert_eq!(get("openrouter/model").max_output_tokens, Some(4_096));
+        assert_eq!(get("vllm/model").max_output_tokens, Some(2_048));
+        // 0 不算报告过
+        assert_eq!(get("no-limits").max_output_tokens, None);
+        assert_eq!(get("no-limits").context_window, Some(1_000));
     }
 
     #[test]

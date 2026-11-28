@@ -260,7 +260,10 @@ impl super::ChatApp {
         ids.sort();
         for id in ids {
             id.len().hash(&mut hasher);
-            active.subagents[id].items.len().hash(&mut hasher);
+            let run = &active.subagents[id];
+            run.items.len().hash(&mut hasher);
+            run.outcome.map(|status| status as u8).hash(&mut hasher);
+            run.activity.map(|status| status as u8).hash(&mut hasher);
         }
         hasher.finish()
     }

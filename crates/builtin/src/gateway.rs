@@ -238,6 +238,7 @@ impl Gateway {
         }
         entry.cancelled = broken;
         entry.total_ms = millis(started.elapsed());
+        stats.flush(started);
         stats.fill(&mut entry);
         if !(200..300).contains(&entry.status) && entry.error.is_none() {
             let text = String::from_utf8_lossy(&error_body);
@@ -502,6 +503,8 @@ struct StreamStats {
     usage: Usage,
     anthropic_usage: AnthropicUsage,
     finish_reason: Option<String>,
+    /// 流内错误（HTTP 仍是 200，错误只在事件里）
+    error: Option<String>,
 }
 
 impl StreamStats {
@@ -513,38 +516,63 @@ impl StreamStats {
             usage: Usage::default(),
             anthropic_usage: AnthropicUsage::default(),
             finish_reason: None,
+            error: None,
         }
     }
 
     fn feed(&mut self, data: &[u8], started: Instant) {
         for &byte in data {
-            if byte != b'\n' {
-                self.line.push(byte);
-                continue;
-            }
-            let line = std::mem::take(&mut self.line);
-            let text = String::from_utf8_lossy(&line);
-            let Some(payload) = text.trim_end_matches('\r').strip_prefix("data:") else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(payload.trim()) else {
-                continue;
-            };
-            let content = if self.anthropic {
-                self.anthropic_event(&value)
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                self.consume(&line, started);
             } else {
-                self.openai_chunk(&value)
-            };
-            if content && self.first_token_ms.is_none() {
-                self.first_token_ms = Some(millis(started.elapsed()));
+                self.line.push(byte);
             }
+        }
+    }
+
+    /// 流结束时最后一行可能没有换行符（上游直接断开），补处理一次。
+    fn flush(&mut self, started: Instant) {
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.consume(&line, started);
+        }
+    }
+
+    fn consume(&mut self, line: &[u8], started: Instant) {
+        let text = String::from_utf8_lossy(line);
+        let Some(payload) = text.trim_end_matches('\r').strip_prefix("data:") else {
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(payload.trim()) else {
+            return;
+        };
+        let content =
+            if self.anthropic { self.anthropic_event(&value) } else { self.openai_chunk(&value) };
+        if content && self.first_token_ms.is_none() {
+            self.first_token_ms = Some(millis(started.elapsed()));
         }
     }
 
     /// 返回这一块有没有内容（正文、思考、工具调用）。口径同 `openai::parse_chunk`。
     fn openai_chunk(&mut self, value: &Value) -> bool {
+        // 三种协议都把流内错误放进 `error` 对象（OpenAI 顶层、Responses 的 `error` /
+        // `response.failed`、Anthropic 的 `type: "error"`）：HTTP 还是 200，只看状态码会漏
+        if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+            self.note_error(err);
+            return false;
+        }
         // Responses API（Codex 这类 agent 用）：用量在 response.completed 里，正文是 *.delta 事件
         if let Some(kind) = value.get("type").and_then(Value::as_str) {
+            // Responses 的流内错误也有不带 `error` 包的扁平形状：`{"type":"error", …}`
+            if kind == "error" {
+                self.note_error(value);
+                return false;
+            }
+            if kind == "response.failed" {
+                self.note_error(value.get("response").unwrap_or(value));
+                return false;
+            }
             if let Some(usage) = value.pointer("/response/usage").filter(|u| u.is_object()) {
                 if let Some(usage) = crate::responses::parse_usage(usage) {
                     self.usage.merge_cumulative(usage);
@@ -575,6 +603,10 @@ impl StreamStats {
     /// 口径同 `anthropic::parse_event`：输入 = 没命中缓存的 + 读缓存的 + 写缓存的。
     fn anthropic_event(&mut self, value: &Value) -> bool {
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            "error" => {
+                self.note_error(value);
+                false
+            }
             "message_start" => {
                 self.anthropic_usage.record(value.pointer("/message/usage"));
                 false
@@ -591,6 +623,26 @@ impl StreamStats {
         }
     }
 
+    /// 记下流内错误：取最常见的 `error.message` / `error.type`，取不到就整块序列化（限长）。
+    fn note_error(&mut self, value: &Value) {
+        if self.error.is_some() {
+            return;
+        }
+        let err = value.get("error").unwrap_or(value);
+        let text = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| err.get("type").and_then(Value::as_str))
+            .or_else(|| err.as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                value.pointer("/response/error/message").and_then(Value::as_str).map(str::to_owned)
+            })
+            .unwrap_or_else(|| err.to_string());
+        let text: String = text.chars().take(ERROR_BODY_MAX).collect();
+        self.error = Some(text);
+    }
+
     fn fill(&self, entry: &mut RequestLog) {
         entry.first_token_ms = self.first_token_ms;
         let usage = self.anthropic_usage.total().unwrap_or(self.usage);
@@ -599,6 +651,10 @@ impl StreamStats {
         entry.reasoning = usage.reasoning_tokens;
         entry.cache_read = usage.cache_read_tokens;
         entry.finish_reason = self.finish_reason.as_deref().map(Arc::from);
+        // 流内错误保留原来的 200 状态，错误文本另记
+        if entry.error.is_none() {
+            entry.error = self.error.clone();
+        }
     }
 }
 
@@ -818,6 +874,67 @@ mod tests {
         assert_eq!((log.input, log.output, log.cache_read), (101, 12, 90));
         assert_eq!(a.finish_reason.as_deref(), Some("end_turn"));
         assert!(a.first_token_ms.is_some());
+    }
+
+    /// 三种协议的流内错误都要记下来，状态码仍按 200 保留。
+    #[test]
+    fn stream_errors_are_logged_even_though_http_is_200() {
+        let t0 = Instant::now();
+        // OpenAI 兼容：顶层 error
+        let mut s = StreamStats::new(false);
+        s.feed(
+            b"data: {\"error\":{\"message\":\"max_tokens exceeded\",\"type\":\"invalid_request\"}}\n\n",
+            t0,
+        );
+        let mut log = RequestLog { status: 200, ..RequestLog::default() };
+        s.fill(&mut log);
+        assert_eq!(log.error.as_deref(), Some("max_tokens exceeded"));
+        assert_eq!(log.status, 200);
+
+        // Responses：response.failed
+        let mut r = StreamStats::new(false);
+        r.feed(
+            b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"server overloaded\"}}}\n\n",
+            t0,
+        );
+        let mut log = RequestLog::default();
+        r.fill(&mut log);
+        assert_eq!(log.error.as_deref(), Some("server overloaded"));
+
+        // Anthropic：type=error
+        let mut a = StreamStats::new(true);
+        a.feed(
+            b"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            t0,
+        );
+        let mut log = RequestLog::default();
+        a.fill(&mut log);
+        assert_eq!(log.error.as_deref(), Some("Overloaded"));
+
+        // Responses 扁平形状（不带 `error` 包）
+        let mut f = StreamStats::new(false);
+        f.feed(
+            b"data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"backend down\"}\n\n",
+            t0,
+        );
+        let mut log = RequestLog::default();
+        f.fill(&mut log);
+        assert_eq!(log.error.as_deref(), Some("backend down"));
+
+        // 最后一行没有换行（上游直接断开）也要记下
+        let mut tail = StreamStats::new(false);
+        tail.feed(b"data: {\"error\":{\"message\":\"cut here\"}}", t0);
+        tail.flush(t0);
+        let mut log = RequestLog::default();
+        tail.fill(&mut log);
+        assert_eq!(log.error.as_deref(), Some("cut here"));
+
+        // 没有错误时不留空字段
+        let mut ok = StreamStats::new(true);
+        ok.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n", t0);
+        let mut log = RequestLog::default();
+        ok.fill(&mut log);
+        assert!(log.error.is_none());
     }
 
     #[test]

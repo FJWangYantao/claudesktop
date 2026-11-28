@@ -145,6 +145,41 @@ pub struct ContextUsageView {
     pub cost: Option<CostView>,
 }
 
+/// 上下文里某个文件 / 附件占用的 token（悬停卡的「文件」明细）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextFileUsage {
+    /// 展示名：相对工作目录的路径，或附件的文件名
+    pub name: String,
+    pub tokens: u64,
+}
+
+/// 上下文用量的五类拆分（自研内核每步请求后报一次）。
+///
+/// 除 `conversation` 外都是本地估算；`conversation` 优先取「端点报告的真实总量 −
+/// 其余四类」，此时 `conversation_estimated` 为 true，界面显示 `~` 前缀。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+    pub system_prompt: u64,
+    pub tools: u64,
+    /// 按 token 从多到少，最多十项（更早的同类已并进合计）
+    pub files: Vec<ContextFileUsage>,
+    pub memory: u64,
+    pub conversation: u64,
+    pub conversation_estimated: bool,
+}
+
+impl ContextBreakdown {
+    /// 文件明细合计。
+    pub fn files_total(&self) -> u64 {
+        self.files.iter().map(|file| file.tokens).sum()
+    }
+
+    /// 五类合计（防溢出归一化后不会超过端点的真实总量）。
+    pub fn total(&self) -> u64 {
+        self.system_prompt + self.tools + self.files_total() + self.memory + self.conversation
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionView {
     pub id: String,
@@ -404,6 +439,26 @@ pub enum KernelEvent {
         #[serde(default)]
         thought: bool,
     },
+    /// 用户给正在执行的子任务追加的指令。
+    SubagentInstruction { task: String, text: String },
+    /// ACP 子会话可以再次工作，活动状态与单次运行的终态分开同步。
+    SubagentActivityChanged { task: String, activity: SubagentActivity },
+    /// ACP 会话间消息按消息 ID 更新，流式块追加到同一条消息。
+    SubagentMessage { task: String, message: String, from_parent: bool, text: String, append: bool },
+    /// 子任务本次执行的结束原因；报告可为空或为已收到的部分结果。
+    SubagentFinished {
+        task: String,
+        outcome: SubagentOutcome,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        input_tokens: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        output_tokens: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reasoning_tokens: u64,
+    },
     /// 工具调用更新（状态推进、原始输出）
     ToolCallUpdated {
         id: String,
@@ -478,6 +533,9 @@ pub enum KernelEvent {
         /// 本轮输入里命中提示缓存的部分（包含在 `input_tokens` 里；不报告为 0）
         #[serde(default)]
         cache_read_tokens: u64,
+        /// 子任务的用量归属（`KernelEvent::for_subagent` 填入）；主会话自身请求为 None
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// agent 的完整配置项变化（模型、思考档位及其他选项）；只更新会话状态，不进模型历史
     ConfigOptionsChanged { options: Vec<ConfigOptionView> },
@@ -487,6 +545,9 @@ pub enum KernelEvent {
     AvailableCommandsChanged { commands: Vec<AvailableCommandView> },
     /// ACP 的上下文占用与累计费用；不能累加进本轮 token
     ContextUsageUpdated { usage: ContextUsageView },
+    /// 上下文的五类拆分（自研内核每步请求后报一次；ACP 不报）。
+    /// 不进日志：重放的历史会话先用总量画单色，下一轮再来五类
+    ContextBreakdownUpdated { breakdown: ContextBreakdown },
     /// ACP 按 ID 更新的压缩实体（摘要和错误总是当前完整状态）
     CompactionUpdated { compaction: CompactionView },
     /// 创建会话失败（`session/new` 报错）；连接仍然可用
@@ -622,6 +683,80 @@ pub enum McpState {
 }
 
 impl KernelEvent {
+    /// 把子会话的过程路由到父会话。工具 ID 加前缀，审批仍用原请求 ID 应答。
+    pub fn for_subagent(self, task: &str) -> Option<Self> {
+        let scoped = |id: String| format!("{task}/{id}");
+        Some(match self {
+            Self::ToolCallStarted { id, title, status, kind, .. } => Self::ToolCallStarted {
+                id: scoped(id),
+                title,
+                status,
+                kind,
+                parent: Some(task.to_owned()),
+            },
+            Self::ToolCallUpdated { id, title, status, raw_output, output } => {
+                Self::ToolCallUpdated { id: scoped(id), title, status, raw_output, output }
+            }
+            Self::ToolCallProgress { id, output } => {
+                Self::ToolCallProgress { id: scoped(id), output }
+            }
+            Self::ToolCallContent { id, output } => {
+                Self::ToolCallContent { id: scoped(id), output }
+            }
+            Self::ToolCallImages { id, images } => Self::ToolCallImages { id: scoped(id), images },
+            Self::ToolCallDiff { id, diff } => Self::ToolCallDiff { id: scoped(id), diff },
+            Self::AgentMessageChunk { text } => {
+                Self::SubagentChunk { task: task.to_owned(), text, thought: false }
+            }
+            Self::AgentThoughtChunk { text } => {
+                Self::SubagentChunk { task: task.to_owned(), text, thought: true }
+            }
+            Self::SteerInjected { text } | Self::UserMessageChunk { text } => {
+                Self::SubagentInstruction { task: task.to_owned(), text }
+            }
+            Self::PermissionRequest { id, title, options, tool, hunks } => {
+                Self::PermissionRequest {
+                    id,
+                    title: format!("子任务 · {title}"),
+                    options,
+                    tool: tool.map(scoped),
+                    hunks,
+                }
+            }
+            Self::PermissionAuto { title, chosen, tool } => Self::PermissionAuto {
+                title: format!("子任务 · {title}"),
+                chosen,
+                tool: tool.map(scoped),
+            },
+            Self::UserQuestion { id, tool, questions } => Self::UserQuestion {
+                id,
+                tool: Some(scoped(tool.unwrap_or_else(|| "ask_user".into()))),
+                questions,
+            },
+            Self::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                cache_read_tokens,
+                ..
+            } => Self::UsageUpdated {
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                context_tokens: 0,
+                cache_read_tokens,
+                task: Some(task.to_owned()),
+            },
+            event @ (Self::FileChanged { .. }
+            | Self::FsRead { .. }
+            | Self::FsWrite { .. }
+            | Self::Retrying { .. }
+            | Self::Status(_)
+            | Self::Notice(_)) => event,
+            _ => return None,
+        })
+    }
+
     /// 事件的简短标签（日志 / 冒烟测试输出用）。
     pub fn tag(&self) -> &'static str {
         match self {
@@ -640,6 +775,10 @@ impl KernelEvent {
             Self::ToolCallStarted { .. } => "tool_call_started",
             Self::SubagentStarted { .. } => "subagent_started",
             Self::SubagentChunk { .. } => "subagent_chunk",
+            Self::SubagentInstruction { .. } => "subagent_instruction",
+            Self::SubagentActivityChanged { .. } => "subagent_activity_changed",
+            Self::SubagentMessage { .. } => "subagent_message",
+            Self::SubagentFinished { .. } => "subagent_finished",
             Self::ToolCallUpdated { .. } => "tool_call_updated",
             Self::ToolCallProgress { .. } => "tool_call_progress",
             Self::ToolCallDiff { .. } => "tool_call_diff",
@@ -656,6 +795,7 @@ impl KernelEvent {
             Self::CurrentModeChanged { .. } => "current_mode_changed",
             Self::AvailableCommandsChanged { .. } => "available_commands_changed",
             Self::ContextUsageUpdated { .. } => "context_usage_updated",
+            Self::ContextBreakdownUpdated { .. } => "context_breakdown_updated",
             Self::CompactionUpdated { .. } => "compaction_updated",
             Self::SessionFailed { .. } => "session_failed",
             Self::PromptFailed { .. } => "prompt_failed",
@@ -674,6 +814,10 @@ impl KernelEvent {
             Self::MemorySuggested { .. } => "memory_suggested",
         }
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// 错误信息看起来是「超出模型的上下文长度」（各家网关说法不一，按关键词认）。
@@ -808,6 +952,57 @@ impl UserPrompt {
     }
 }
 
+/// 子任务一次执行的终态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentActivity {
+    Running,
+    RequiresAction,
+    Idle,
+    Unknown,
+}
+
+impl SubagentOutcome {
+    pub fn tool_status(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// 用户从子任务详情发起的操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentRequest {
+    Retry,
+    FollowUp(String),
+}
+
+impl SubagentRequest {
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Retry => "重试子任务".into(),
+            Self::FollowUp(text) => format!("继续子任务：{text}"),
+        }
+    }
+}
+
+/// 子任务请求的投递位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentDispatch {
+    Started { task: String },
+    Queued,
+}
+
 /// 事件接收端：内核线程内直接调用，实现方负责跨线程投递。
 pub type EventSink = Arc<dyn Fn(RoutedEvent) + Send + Sync + 'static>;
 
@@ -895,6 +1090,23 @@ pub trait Kernel: Send + Sync {
     fn send_prompt(&self, session: &str, prompt: UserPrompt) -> anyhow::Result<()>;
     /// 请求取消某会话的当前轮（尽力而为）。
     fn cancel(&self, session: &str) -> anyhow::Result<()>;
+    /// 当前是否允许单独停止这个子任务。
+    fn can_cancel_subagent(&self, _session: &str, _task: &str) -> bool {
+        false
+    }
+    /// 停止这个子任务，主轮和同批其他任务继续运行。
+    fn cancel_subagent(&self, _session: &str, _task: &str) -> anyhow::Result<()> {
+        anyhow::bail!("当前内核不支持单独停止子任务")
+    }
+    /// 给活动子任务插话，或在主会话空闲时启动一次重试 / 续跑。
+    fn request_subagent(
+        &self,
+        _session: &str,
+        _task: &str,
+        _request: SubagentRequest,
+    ) -> anyhow::Result<SubagentDispatch> {
+        anyhow::bail!("当前内核不支持重试或续跑子任务")
+    }
     /// 应答一个 [`KernelEvent::PermissionRequest`]：`Some(选项 ID)` 选择，
     /// `None` 表示取消（等同拒绝且不再追问）。
     fn resolve_permission(&self, request_id: u64, option_id: Option<String>) -> anyhow::Result<()>;
@@ -953,6 +1165,11 @@ pub trait Kernel: Send + Sync {
     /// 更新各模型的上下文窗口（模型 ID → token；界面取到模型列表后推过来，自动压缩用）。默认忽略。
     fn set_context_windows(&self, windows: std::collections::HashMap<String, u64>) {
         let _ = windows;
+    }
+    /// 更新各模型的单次输出上限（模型 ID → token；界面取到模型列表后推过来，请求时下发 `max_tokens`）。
+    /// 默认忽略。
+    fn set_max_output_tokens(&self, tokens: std::collections::HashMap<String, u64>) {
+        let _ = tokens;
     }
     /// 更新「看不了图片」的模型名单（端点回过 400 的，界面记在设置里推过来）：
     /// 这些模型的请求里历史图片换成文字占位。默认忽略。
@@ -1089,5 +1306,56 @@ mod tests {
             out.len()
         );
         assert!(out.ends_with("行未显示"), "{out}");
+    }
+
+    #[test]
+    fn subagent_usage_and_finished_serialization_preserve_tokens_and_backcompat() {
+        let routed = KernelEvent::UsageUpdated {
+            input_tokens: 120,
+            output_tokens: 45,
+            reasoning_tokens: 15,
+            context_tokens: 999,
+            cache_read_tokens: 80,
+            task: None,
+        }
+        .for_subagent("t1");
+        assert_eq!(
+            routed,
+            Some(KernelEvent::UsageUpdated {
+                input_tokens: 120,
+                output_tokens: 45,
+                reasoning_tokens: 15,
+                context_tokens: 0,
+                cache_read_tokens: 80,
+                task: Some("t1".into()),
+            })
+        );
+
+        let legacy_json = r#"{"type":"subagent_finished","data":{"task":"t1","outcome":"completed","reason":"end_turn","report":"ok"}}"#;
+        let legacy: KernelEvent = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy,
+            KernelEvent::SubagentFinished {
+                task: "t1".into(),
+                outcome: SubagentOutcome::Completed,
+                reason: "end_turn".into(),
+                report: Some("ok".into()),
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            }
+        );
+
+        let finished = KernelEvent::SubagentFinished {
+            task: "t1".into(),
+            outcome: SubagentOutcome::Completed,
+            reason: "end_turn".into(),
+            report: Some("ok".into()),
+            input_tokens: 300,
+            output_tokens: 90,
+            reasoning_tokens: 20,
+        };
+        let encoded = serde_json::to_string(&finished).unwrap();
+        assert_eq!(serde_json::from_str::<KernelEvent>(&encoded).unwrap(), finished);
     }
 }
