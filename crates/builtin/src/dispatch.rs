@@ -194,6 +194,12 @@ impl Inner {
             subagent::TASK.to_string(),
             task["function"]["description"].as_str().unwrap_or_default().to_string(),
         ));
+        for spec in subagent::child_specs() {
+            candidates.push((
+                subagent::spec_name(&spec).to_string(),
+                spec["function"]["description"].as_str().unwrap_or_default().to_string(),
+            ));
+        }
         let loaded = self.loaded_tools(session);
         candidates
             .into_iter()
@@ -722,17 +728,26 @@ impl Inner {
                             Action::Mcp { server, tool, arguments, .. } => {
                                 self.mcp.call(server, tool, arguments.clone(), &stopped)
                             }
-                            Action::Task { prompt, agent, .. } => self.run_task(
+                            Action::Task { description, prompt, agent, wait } => self.run_task(
                                 session,
                                 cwd,
                                 subagent::RunSpec {
                                     task: &id,
+                                    description,
                                     agent: agent.as_deref(),
                                     prompt,
                                     context: None,
+                                    wait: *wait,
                                 },
                                 flag,
                             ),
+                            Action::TaskSend { child, prompt, wait } => {
+                                self.run_task_send(session, child, prompt, *wait)
+                            }
+                            Action::TaskWait { children, timeout_secs } => {
+                                self.run_task_wait(session, children, *timeout_secs)
+                            }
+                            Action::TaskClose { child } => self.run_task_close(session, child),
                             _ => self.run_checkpointed(
                                 session,
                                 &id,
@@ -790,7 +805,8 @@ impl Inner {
         output
     }
 
-    /// 子任务：开子会话执行，结束后把报告作为结果交给主会话。
+    /// 子任务：开子会话执行；同步时结束后把报告作为结果交给主会话，
+    /// 异步时立刻返回子会话 ID（之后用 `task_wait` / `task_send` / `task_close` 协作）。
     pub(super) fn run_task(
         &self,
         session: &str,
@@ -798,7 +814,7 @@ impl Inner {
         spec: subagent::RunSpec<'_>,
         parent_flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
-        let subagent::RunSpec { task: call_id, agent, prompt, context } = spec;
+        let subagent::RunSpec { task: call_id, description, agent, prompt, context, wait } = spec;
         let name = agent.unwrap_or(subagent::GENERAL);
         let scope = {
             let sessions = self.sessions.lock().unwrap();
@@ -813,12 +829,42 @@ impl Inner {
             );
         };
         let child = format!("{session}/{call_id}");
+        // 配额：同时跑的和累计创建的都有上限，超出时让模型先收掉一个或自己做
+        {
+            let sessions = self.sessions.lock().unwrap();
+            if let Some(parent) = sessions.get(session) {
+                let total = parent.subagents.len();
+                let active =
+                    parent.subagents.values().filter(|run| run.running && !run.closed).count();
+                if total >= subagent::MAX_TOTAL_CHILDREN {
+                    return ToolOutput::fail(
+                        format!(
+                            "This conversation already started {total} subagents (limit {}). \
+                             Close one you no longer need with task_close, or do the rest yourself.",
+                            subagent::MAX_TOTAL_CHILDREN
+                        ),
+                        "子会话数量已达上限",
+                    );
+                }
+                if active >= subagent::MAX_ACTIVE_CHILDREN {
+                    return ToolOutput::fail(
+                        format!(
+                            "Already {active} subagents are running (limit {}). Wait for one with \
+                             task_wait, close one with task_close, or do this yourself.",
+                            subagent::MAX_ACTIVE_CHILDREN
+                        ),
+                        "同时运行的子会话已达上限",
+                    );
+                }
+            }
+        }
         let request =
             context.map_or_else(|| prompt.to_owned(), |context| context.follow_up(prompt));
+        let async_run = !wait;
         let flag = {
             let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
-            let Some((flag, state)) = sessions.get_mut(session).and_then(|parent| {
+            let Some((flag, state, model)) = sessions.get_mut(session).and_then(|parent| {
                 if parent_flag.load(Ordering::SeqCst)
                     || !parent.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(turn, parent_flag))
                     || parent.kind == SessionKind::Chat
@@ -878,11 +924,11 @@ impl Inner {
                     tool_last_step: parent.tool_last_step.clone(),
                     pending_steer: Default::default(),
                 };
-                parent.subagents.insert(
-                    call_id.to_owned(),
-                    subagent::RunRecord::new(agent.name.clone(), prompt.to_owned()),
-                );
-                Some((flag, state))
+                let model = state.model.clone();
+                let mut run = subagent::RunRecord::new(agent.name.clone(), prompt.to_owned());
+                run.manage(child.clone(), async_run);
+                parent.subagents.insert(call_id.to_owned(), run);
+                Some((flag, state, model))
             }) else {
                 return ToolOutput::fail("cancelled", "已中断");
             };
@@ -896,12 +942,86 @@ impl Inner {
                     prompt: prompt.to_owned(),
                 },
             );
+            // 一等托管子会话：界面据此建一个只读 Session，父卡片也能跳到它
+            self.emit(
+                Some(session),
+                KernelEvent::ChildSessionCreated {
+                    child_session_id: child.clone(),
+                    call_id: call_id.to_owned(),
+                    title: if description.is_empty() {
+                        subagent::summary(prompt)
+                    } else {
+                        description.to_owned()
+                    },
+                    agent: agent.name.clone(),
+                    prompt: prompt.to_owned(),
+                    cwd: cwd.to_path_buf(),
+                    model,
+                    async_run,
+                },
+            );
             flag
         };
-        let result = run_steps(self, &child, &flag);
-        if let Some(state) = self.sessions.lock().unwrap().get_mut(&child) {
-            state.accepts_subagent_input = false;
+        if async_run {
+            // 后台跑：立刻把子会话 ID 交回主会话，线程跑完自己发终态
+            let Some(inner) = self.me() else {
+                return ToolOutput::fail("cancelled", "已中断");
+            };
+            let (parent, child_id, call) = (session.to_owned(), child.clone(), call_id.to_owned());
+            let worker_flag = flag.clone();
+            let spawned =
+                std::thread::Builder::new().name("builtin-child".into()).spawn(move || {
+                    let _ = inner.run_child_turn(&parent, &child_id, &call, &worker_flag);
+                });
+            return match spawned {
+                Ok(_) => ToolOutput::ok(
+                    format!(
+                        "Started subagent `{child}` in the background. Use task_wait to collect \
+                         its report when you need it, task_send to give it another round, and \
+                         task_close when you are done with it."
+                    ),
+                    "已派出（后台）",
+                ),
+                Err(err) => {
+                    ToolOutput::fail(format!("Could not start the subagent: {err}"), "起子会话失败")
+                }
+            };
         }
+        self.run_child_turn(session, &child, call_id, &flag)
+    }
+
+    /// 跑完子会话的一轮并按终态收尾；同步调用把报告作为工具结果交回。
+    fn run_child_turn(
+        &self,
+        parent: &str,
+        child: &str,
+        call_id: &str,
+        flag: &Arc<AtomicBool>,
+    ) -> ToolOutput {
+        let result = run_steps(self, child, flag);
+        self.finish_child(parent, child, call_id, flag, result)
+    }
+
+    /// 子会话一轮结束：定终态、记回父会话的运行记录、报 `SubagentFinished` + `ChildSessionClosed`。
+    /// 异步子会话留在空闲态等 `task_send`；同步的收掉会话状态。
+    fn finish_child(
+        &self,
+        session: &str,
+        child: &str,
+        call_id: &str,
+        flag: &Arc<AtomicBool>,
+        result: Steps,
+    ) -> ToolOutput {
+        let (cwd, agent_name) = {
+            let sessions = self.sessions.lock().unwrap();
+            let parent = sessions.get(session);
+            let cwd = sessions.get(child).or(parent).map(|s| s.cwd.clone()).unwrap_or_default();
+            let agent = parent
+                .and_then(|p| p.subagents.get(call_id))
+                .map(|run| run.agent.clone())
+                .unwrap_or_default();
+            (cwd, agent)
+        };
         let (mut outcome, mut reason, mut report, mut summary) = match result {
             Steps::Stopped => (SubagentOutcome::Cancelled, "cancelled".into(), None, "已停止"),
             Steps::Failed(message) => (SubagentOutcome::Failed, message, None, "子任务出错"),
@@ -931,32 +1051,44 @@ impl Inner {
         if !flag.load(Ordering::SeqCst) && outcome != SubagentOutcome::Cancelled {
             self.run_hooks(
                 session,
-                cwd,
+                &cwd,
                 HookEvent::SubagentStop,
                 None,
-                json!({"subagent_type": agent.name, "stop_reason": reason}),
+                json!({"subagent_type": agent_name, "stop_reason": reason}),
             );
         }
         let pending = {
             let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
-            let pending = sessions.remove(&child).map_or(0, |state| state.pending_steer.len());
-            if parent_flag.load(Ordering::SeqCst) {
-                return ToolOutput::fail("cancelled", "已停止");
-            }
+            let pending =
+                sessions.get_mut(child).map_or(0, |state| state.pending_steer.drain(..).count());
             if flag.load(Ordering::SeqCst) {
                 (outcome, reason, report, summary) =
                     (SubagentOutcome::Cancelled, "cancelled".into(), None, "已停止");
             }
-            let (input_tokens, output_tokens, reasoning_tokens) = if let Some(run) =
+            let ((input_tokens, output_tokens, reasoning_tokens), keep) = if let Some(run) =
                 sessions.get_mut(session).and_then(|state| state.subagents.get_mut(call_id))
             {
+                run.running = false;
                 run.finished = true;
                 run.report.clone_from(&report);
-                (run.input_tokens, run.output_tokens, run.reasoning_tokens)
+                run.reason.clone_from(&reason);
+                let keep = run.async_run && !run.closed;
+                if !keep {
+                    run.closed = true;
+                }
+                ((run.input_tokens, run.output_tokens, run.reasoning_tokens), keep)
             } else {
-                (0, 0, 0)
+                ((0, 0, 0), false)
             };
+            if keep {
+                if let Some(state) = sessions.get_mut(child) {
+                    state.turn = None;
+                    state.accepts_subagent_input = false;
+                }
+            } else {
+                sessions.remove(child);
+            }
             drop(sessions);
             self.emit(
                 Some(session),
@@ -970,10 +1102,23 @@ impl Inner {
                     reasoning_tokens,
                 },
             );
+            self.emit(
+                Some(session),
+                KernelEvent::ChildSessionClosed {
+                    child_session_id: child.to_owned(),
+                    call_id: call_id.to_owned(),
+                    outcome,
+                    reason: reason.clone(),
+                    report: report.clone(),
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                },
+            );
             pending
         };
         if outcome != SubagentOutcome::Completed {
-            bgtasks::stop_session(self.kernel_id, &child);
+            bgtasks::stop_session(self.kernel_id, child);
         }
         if pending != 0 && outcome != SubagentOutcome::Cancelled {
             self.emit(
@@ -981,12 +1126,246 @@ impl Inner {
                 KernelEvent::Notice(format!("子任务已结束，{pending} 条追加指令未送达。")),
             );
         }
-        let result = subagent::report_result(outcome, &reason, report.as_deref());
+        let text = subagent::report_result(outcome, &reason, report.as_deref());
         if outcome == SubagentOutcome::Completed {
-            let summary = subagent::summary(&result);
-            ToolOutput::ok(result, summary)
+            let brief = subagent::summary(&text);
+            ToolOutput::ok(text, brief)
         } else {
-            ToolOutput::fail(result, summary)
+            ToolOutput::fail(text, summary)
+        }
+    }
+
+    /// 子会话 ID 允许写全（`父会话/调用`）或只写调用 ID。
+    fn child_id(session: &str, arg: &str) -> String {
+        if arg.contains('/') { arg.to_owned() } else { format!("{session}/{arg}") }
+    }
+
+    /// 校验子会话属于这个父会话，返回（完整 ID, 调用 ID）。
+    fn own_child(session: &str, arg: &str) -> Result<(String, String), String> {
+        let child = Self::child_id(session, arg);
+        match subagent::split_id(&child) {
+            Some((owner, call)) if owner == session && !call.is_empty() => {
+                Ok((child.to_owned(), call.to_owned()))
+            }
+            _ => Err(format!("`{arg}` is not a subagent of this conversation")),
+        }
+    }
+
+    /// `task_send`：向空闲的托管子会话续发一轮（同步等报告或后台跑）。
+    fn run_task_send(
+        &self,
+        session: &str,
+        child_arg: &str,
+        prompt: &str,
+        wait: bool,
+    ) -> ToolOutput {
+        let (child, call) = match Self::own_child(session, child_arg) {
+            Ok(found) => found,
+            Err(message) => return ToolOutput::fail(message, "没有这个子会话"),
+        };
+        let flag = {
+            let mut sessions = self.sessions.lock().unwrap();
+            match sessions.get(session).and_then(|parent| parent.subagents.get(&call)) {
+                None => {
+                    return ToolOutput::fail(
+                        format!("No subagent `{child_arg}` in this conversation."),
+                        "没有这个子会话",
+                    );
+                }
+                Some(run) if run.closed => {
+                    return ToolOutput::fail(
+                        format!(
+                            "Subagent `{child}` is closed. Start a new one with task; its old report \
+                             is still in the conversation."
+                        ),
+                        "子会话已关闭",
+                    );
+                }
+                Some(run) if run.running => {
+                    return ToolOutput::fail(
+                        format!(
+                            "Subagent `{child}` is still running. Wait for it with task_wait first."
+                        ),
+                        "子会话还在跑",
+                    );
+                }
+                Some(_) => {}
+            }
+            let Some(state) = sessions.get_mut(&child) else {
+                return ToolOutput::fail(format!("Subagent `{child}` is closed."), "子会话已关闭");
+            };
+            let flag = Arc::new(AtomicBool::new(false));
+            state.history.push(ChatMessage::new("user", prompt.to_owned()));
+            state.turn = Some(flag.clone());
+            state.turns += 1;
+            state.accepts_subagent_input = true;
+            if let Some(run) =
+                sessions.get_mut(session).and_then(|parent| parent.subagents.get_mut(&call))
+            {
+                run.running = true;
+                run.finished = false;
+                run.reason.clear();
+            }
+            flag
+        };
+        self.emit(
+            Some(session),
+            KernelEvent::ChildSessionPrompted {
+                child_session_id: child.clone(),
+                prompt: prompt.to_owned(),
+            },
+        );
+        if wait {
+            return self.run_child_turn(session, &child, &call, &flag);
+        }
+        let Some(inner) = self.me() else {
+            return ToolOutput::fail("cancelled", "已中断");
+        };
+        let (parent, child_id, call_id) = (session.to_owned(), child.clone(), call);
+        let worker_flag = flag.clone();
+        match std::thread::Builder::new().name("builtin-child".into()).spawn(move || {
+            let _ = inner.run_child_turn(&parent, &child_id, &call_id, &worker_flag);
+        }) {
+            Ok(_) => ToolOutput::ok(
+                format!(
+                    "Sent to `{child}`; it is running in the background. Collect the report with \
+                     task_wait."
+                ),
+                "已续发（后台）",
+            ),
+            Err(err) => {
+                ToolOutput::fail(format!("Could not continue the subagent: {err}"), "续发失败")
+            }
+        }
+    }
+
+    /// `task_wait`：轮询到指定子会话（默认全部）都空闲或超时。
+    fn run_task_wait(&self, session: &str, ids: &[String], timeout_secs: u64) -> ToolOutput {
+        use std::time::{Duration, Instant};
+        let wanted: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(parent) = sessions.get(session) else {
+                return ToolOutput::fail("unknown session", "未知会话");
+            };
+            if ids.is_empty() {
+                parent.subagents.keys().cloned().collect()
+            } else {
+                ids.iter()
+                    .filter_map(|id| Self::own_child(session, id).ok().map(|(_, call)| call))
+                    .collect()
+            }
+        };
+        if wanted.is_empty() {
+            return ToolOutput::ok("No subagents to wait for.", "没有可等的子会话");
+        }
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let (lines, running) = {
+                let sessions = self.sessions.lock().unwrap();
+                let Some(parent) = sessions.get(session) else {
+                    return ToolOutput::fail("unknown session", "未知会话");
+                };
+                let mut lines = Vec::new();
+                let mut running = false;
+                for call in &wanted {
+                    let child = format!("{session}/{call}");
+                    match parent.subagents.get(call) {
+                        None => lines.push(format!("- {child}: no longer exists")),
+                        Some(run) if run.running => {
+                            running = true;
+                            lines.push(format!("- {child}: still running"));
+                        }
+                        Some(run) => {
+                            let status =
+                                if run.reason.is_empty() { "finished" } else { &run.reason };
+                            let report =
+                                run.report.clone().unwrap_or_else(|| "(no report)".to_string());
+                            lines.push(format!("- {child} ({status}):\n{report}"));
+                        }
+                    }
+                }
+                (lines, running)
+            };
+            let body = lines.join("\n");
+            if !running {
+                return ToolOutput::ok(body.clone(), "子会话都跑完了");
+            }
+            if Instant::now() >= deadline {
+                return ToolOutput::fail(
+                    format!("Timed out after {timeout_secs}s; still running:\n{body}"),
+                    "等待超时",
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `task_close`：停掉并释放一个托管子会话（报告留在对话里）。
+    fn run_task_close(&self, session: &str, child_arg: &str) -> ToolOutput {
+        let (child, call) = match Self::own_child(session, child_arg) {
+            Ok(found) => found,
+            Err(message) => return ToolOutput::fail(message, "没有这个子会话"),
+        };
+        let (report, tokens, already) = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(run) =
+                sessions.get_mut(session).and_then(|parent| parent.subagents.get_mut(&call))
+            else {
+                return ToolOutput::fail(
+                    format!("No subagent `{child_arg}` in this conversation."),
+                    "没有这个子会话",
+                );
+            };
+            let already = run.closed;
+            run.closed = true;
+            run.running = false;
+            (
+                run.report.clone(),
+                (run.input_tokens, run.output_tokens, run.reasoning_tokens),
+                already,
+            )
+        };
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(flag) = sessions.get(&child).and_then(|state| state.turn.clone()) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            sessions.remove(&child);
+        }
+        bgtasks::stop_session(self.kernel_id, &child);
+        let (input_tokens, output_tokens, reasoning_tokens) = tokens;
+        self.emit(
+            Some(session),
+            KernelEvent::SubagentFinished {
+                task: call.clone(),
+                outcome: SubagentOutcome::Cancelled,
+                reason: "closed".into(),
+                report: report.clone(),
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+            },
+        );
+        self.emit(
+            Some(session),
+            KernelEvent::ChildSessionClosed {
+                child_session_id: child.clone(),
+                call_id: call,
+                outcome: SubagentOutcome::Cancelled,
+                reason: "closed".into(),
+                report,
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+            },
+        );
+        if already {
+            ToolOutput::ok(format!("`{child}` was already closed."), "子会话已关闭")
+        } else {
+            ToolOutput::ok(
+                format!("Closed `{child}`. Its report stays in this conversation."),
+                "已关闭子会话",
+            )
         }
     }
 }

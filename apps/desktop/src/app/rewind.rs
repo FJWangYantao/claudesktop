@@ -161,6 +161,9 @@ impl ChatApp {
         cx: &mut Context<Self>,
     ) {
         let active = self.active;
+        if self.refuse_managed(active, cx) {
+            return;
+        }
         let Some(p) = self.rewind.take() else {
             return;
         };

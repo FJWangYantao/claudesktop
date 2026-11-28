@@ -209,7 +209,45 @@ impl Action {
                     description: a.description.trim().to_string(),
                     prompt: a.prompt,
                     agent: a.subagent_type.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+                    wait: a.wait.unwrap_or(true),
                 }
+            }
+            crate::subagent::TASK_SEND => {
+                let a: crate::subagent::TaskSendArgs = de(name, args)?;
+                if a.child_id.trim().is_empty() {
+                    return Err("task_send: `child_id` is required".into());
+                }
+                if a.prompt.trim().is_empty() {
+                    return Err("task_send: `prompt` is empty".into());
+                }
+                Self::TaskSend {
+                    child: a.child_id.trim().to_string(),
+                    prompt: a.prompt,
+                    wait: a.wait.unwrap_or(true),
+                }
+            }
+            crate::subagent::TASK_WAIT => {
+                let a: crate::subagent::TaskWaitArgs = de(name, args)?;
+                let secs = a
+                    .timeout_secs
+                    .unwrap_or(crate::subagent::WAIT_DEFAULT_SECS)
+                    .clamp(1, crate::subagent::WAIT_MAX_SECS);
+                Self::TaskWait {
+                    children: a
+                        .child_ids
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| !id.is_empty())
+                        .collect(),
+                    timeout_secs: secs,
+                }
+            }
+            crate::subagent::TASK_CLOSE => {
+                let a: crate::subagent::TaskCloseArgs = de(name, args)?;
+                if a.child_id.trim().is_empty() {
+                    return Err("task_close: `child_id` is required".into());
+                }
+                Self::TaskClose { child: a.child_id.trim().to_string() }
             }
             other => return Err(format!("Unknown tool `{other}`")),
         })
@@ -230,7 +268,10 @@ impl Action {
             | Self::List { .. }
             | Self::Glob { .. }
             | Self::Grep { .. }
-            | Self::Task { .. } => Access::Read,
+            | Self::Task { .. }
+            | Self::TaskSend { .. }
+            | Self::TaskWait { .. }
+            | Self::TaskClose { .. } => Access::Read,
             // 读后台输出 / 停任务是对已有调用的跟进，不再问
             Self::ShellOutput { .. } | Self::ShellFollowup { .. } | Self::ShellStop { .. } => {
                 Access::Read
@@ -254,7 +295,10 @@ impl Action {
             }
             Self::Fetch { .. } | Self::Search { .. } => "fetch",
             Self::Mcp { .. } => "other",
-            Self::Task { .. } => "think",
+            Self::Task { .. }
+            | Self::TaskSend { .. }
+            | Self::TaskWait { .. }
+            | Self::TaskClose { .. } => "think",
         }
     }
 
@@ -272,6 +316,15 @@ impl Action {
             Self::ShellStop { id } => format!("结束后台任务 {id}"),
             Self::Fetch { url, .. } => format!("Fetch {url}"),
             Self::Search { query } => format!("Search {query}"),
+            Self::TaskSend { child, .. } => format!("Task send {child}"),
+            Self::TaskWait { children, .. } => {
+                if children.is_empty() {
+                    "Wait for subagents".to_string()
+                } else {
+                    format!("Wait for {}", children.join(", "))
+                }
+            }
+            Self::TaskClose { child } => format!("Close {child}"),
             Self::Task { description, agent, .. } => match agent {
                 Some(agent) if agent != crate::subagent::GENERAL => {
                     format!("Task {description}（{agent}）")
@@ -465,7 +518,12 @@ impl Action {
             Self::Mcp { .. } => {
                 ToolOutput::fail("MCP tool was not routed to its server", "内部错误")
             }
-            Self::Task { .. } => ToolOutput::fail("task was not routed to a subagent", "内部错误"),
+            Self::Task { .. }
+            | Self::TaskSend { .. }
+            | Self::TaskWait { .. }
+            | Self::TaskClose { .. } => {
+                ToolOutput::fail("task tool was not routed to a subagent", "内部错误")
+            }
         }
     }
 }

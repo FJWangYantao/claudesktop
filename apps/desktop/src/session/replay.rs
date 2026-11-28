@@ -30,6 +30,8 @@ impl Session {
         // 跑在 git worktree 里的会话：侧栏仍归到主项目，分支 chip 用它
         s.worktree = meta.worktree.clone();
         s.title = meta.title.clone().into();
+        // 托管子会话的归属：只读标记和父会话反查都靠它（老元信息没有，读成普通会话）
+        s.origin = meta.origin.clone();
         s.restored = true;
         s.replaying = true;
         // 最新一轮每个文件最后一次写盘时处于「已撤回」的块（agent 写的清空），恢复改动卡片的撤回状态
@@ -649,6 +651,61 @@ impl Session {
                         }
                         _ => {}
                     }
+                }
+                self.merge_permissions();
+            }
+            // 托管子会话的生命周期事件（新日志）：父会话这边和 `Subagent*` 是同一套卡片
+            KernelEvent::ChildSessionCreated {
+                child_session_id, call_id, agent, prompt, ..
+            } => {
+                let run = self.subagent(&call_id);
+                run.agent = agent.into();
+                run.prompt = prompt.into();
+                run.child_id = child_session_id.into();
+                run.bump_content();
+                if self.next_subagent_view.as_deref() == Some(&call_id) {
+                    self.viewing_task = self.next_subagent_view.take();
+                }
+            }
+            KernelEvent::ChildSessionPrompted { .. } => {}
+            KernelEvent::ChildSessionClosed {
+                child_session_id: _,
+                call_id,
+                outcome,
+                report,
+                reason,
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+            } => {
+                if let Some(card) = self.tool_card(&call_id) {
+                    card.phase = tool_phase(outcome.tool_status());
+                    card.result = match (outcome, reason.as_str()) {
+                        (claudesktop_core::SubagentOutcome::Cancelled, _) => "已停止".into(),
+                        (claudesktop_core::SubagentOutcome::Failed, "max_tokens") => {
+                            "报告被输出上限截断".into()
+                        }
+                        (claudesktop_core::SubagentOutcome::Failed, "max_turn_requests") => {
+                            "子任务达到请求上限".into()
+                        }
+                        (claudesktop_core::SubagentOutcome::Failed, "no_final_report") => {
+                            "子任务没有给出结果".into()
+                        }
+                        (claudesktop_core::SubagentOutcome::Failed, _) => "子任务未完成".into(),
+                        _ => report.as_deref().map(summarize_output).unwrap_or_default().into(),
+                    };
+                }
+                if let Some(run) = self.subagents.get_mut(&call_id) {
+                    run.streamed.clear();
+                    if input_tokens > 0 || output_tokens > 0 || reasoning_tokens > 0 {
+                        run.usage = TurnUsage {
+                            input: input_tokens,
+                            output: output_tokens,
+                            reasoning: reasoning_tokens,
+                            reported: true,
+                        };
+                    }
+                    run.finish(outcome, report);
                 }
                 self.merge_permissions();
             }

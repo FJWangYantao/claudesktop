@@ -708,6 +708,7 @@ mod tests {
             web: None,
             mode: None,
             queued: Vec::new(),
+            origin: None,
         }
     }
 

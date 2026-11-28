@@ -39,8 +39,9 @@ pub use diff::{
 pub use json_error::json_error_text;
 pub use process_guard::kill_children_on_exit;
 pub use store::{
-    QueuedImageMeta, QueuedPromptMeta, Record, SessionKind, SessionLog, SessionMeta, SessionStore,
-    WorktreeMeta, default_data_dir, effective, into_effective, iter_effective, read_log,
+    QueuedImageMeta, QueuedPromptMeta, Record, SessionKind, SessionLog, SessionMeta, SessionOrigin,
+    SessionStore, WorktreeMeta, default_data_dir, effective, into_effective, iter_effective,
+    read_log,
 };
 
 pub use plugin::Plugin;
@@ -459,6 +460,44 @@ pub enum KernelEvent {
         #[serde(default, skip_serializing_if = "is_zero")]
         reasoning_tokens: u64,
     },
+    /// 父会话的 agent 创建了一个托管子会话：界面据此建一个只读 `Session`（按普通会话重放
+    /// `child_session_id` 的事件），并把父会话里的任务卡片关联到它
+    ChildSessionCreated {
+        /// 内核侧子会话 ID（与后续 `RoutedEvent.session` 一致，格式 `<父会话>/<调用 ID>`）
+        child_session_id: String,
+        /// 触发它的父会话工具调用 ID
+        call_id: String,
+        /// 展示标题（来自 `description`）
+        title: String,
+        /// 角色名
+        agent: String,
+        /// 初始任务提示词（界面落成子会话首条任务气泡）
+        prompt: String,
+        /// 子会话工作目录
+        cwd: PathBuf,
+        /// 子会话使用的模型
+        model: String,
+        /// 是否异步后台运行（false = 同步阻塞，true = 异步）
+        #[serde(default)]
+        async_run: bool,
+    },
+    /// 父会话 agent 向已有托管子会话追加了一轮指令（多轮协作）
+    ChildSessionPrompted { child_session_id: String, prompt: String },
+    /// 托管子会话结束（完成 / 失败 / 取消 / 被父会话关闭）：界面据此自动归档子会话
+    ChildSessionClosed {
+        child_session_id: String,
+        call_id: String,
+        outcome: SubagentOutcome,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        input_tokens: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        output_tokens: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        reasoning_tokens: u64,
+    },
     /// 工具调用更新（状态推进、原始输出）
     ToolCallUpdated {
         id: String,
@@ -779,6 +818,9 @@ impl KernelEvent {
             Self::SubagentActivityChanged { .. } => "subagent_activity_changed",
             Self::SubagentMessage { .. } => "subagent_message",
             Self::SubagentFinished { .. } => "subagent_finished",
+            Self::ChildSessionCreated { .. } => "child_session_created",
+            Self::ChildSessionPrompted { .. } => "child_session_prompted",
+            Self::ChildSessionClosed { .. } => "child_session_closed",
             Self::ToolCallUpdated { .. } => "tool_call_updated",
             Self::ToolCallProgress { .. } => "tool_call_progress",
             Self::ToolCallDiff { .. } => "tool_call_diff",

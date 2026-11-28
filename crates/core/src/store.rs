@@ -81,6 +81,28 @@ pub struct SessionMeta {
     /// 只在内存里排队的会话也要靠它保住这一串待办。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedPromptMeta>,
+    /// Agent 托管的子会话归属（普通用户会话为 None；老元信息读成 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SessionOrigin>,
+}
+
+/// Agent 托管子会话的归属：哪个主会话的哪次工具调用开的，用户不能操作它。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOrigin {
+    /// 父会话的持久化 ID（[`SessionMeta::id`]）
+    pub parent_id: String,
+    /// 角色名（general-purpose / explore / 插件角色）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    /// 触发创建它的父会话工具调用 ID（父会话卡片点击跳转用）
+    pub call_id: String,
+    /// 只读托管标记（true = 用户不可操作）
+    #[serde(default = "default_true")]
+    pub managed: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 排队消息的落盘形态（界面重建时再变回可发送的 `UserPrompt`）。
@@ -234,6 +256,9 @@ impl Record {
                 | KernelEvent::SubagentActivityChanged { .. }
                 | KernelEvent::SubagentMessage { .. }
                 | KernelEvent::SubagentFinished { .. }
+                | KernelEvent::ChildSessionCreated { .. }
+                | KernelEvent::ChildSessionPrompted { .. }
+                | KernelEvent::ChildSessionClosed { .. }
                 | KernelEvent::PlanReplaced { .. }
                 | KernelEvent::PermissionAuto { .. }
                 | KernelEvent::PermissionRequest { .. }
@@ -331,6 +356,7 @@ impl SessionStore {
             web: None,
             mode: None,
             queued: Vec::new(),
+            origin: None,
         };
         self.save_meta(&meta)?;
         let log = self.append_log(&meta.id)?;
@@ -669,6 +695,58 @@ mod tests {
         let text = serde_json::to_string(&chat).unwrap();
         assert!(text.contains("\"kind\":\"chat\""), "{text}");
         assert_eq!(serde_json::from_str::<SessionMeta>(&text).unwrap(), chat);
+    }
+
+    #[test]
+    fn session_origin_round_trips_and_old_metas_read_as_plain() {
+        // 老元信息没有 origin：读成普通用户会话
+        let old = r#"{"id":"s","title":"t","cwd":".","agent":"a","created_ms":1,"updated_ms":2}"#;
+        let meta: SessionMeta = serde_json::from_str(old).unwrap();
+        assert!(meta.origin.is_none());
+        let mut child = meta.clone();
+        child.origin = Some(SessionOrigin {
+            parent_id: "p".into(),
+            role: "explore".into(),
+            call_id: "c1".into(),
+            managed: true,
+        });
+        let text = serde_json::to_string(&child).unwrap();
+        assert!(text.contains("\"origin\""), "{text}");
+        assert_eq!(serde_json::from_str::<SessionMeta>(&text).unwrap(), child);
+        // managed 缺省为 true：手改 / 旧写法都按只读处理
+        let bare = r#"{"parent_id":"p","call_id":"c1"}"#;
+        let origin: SessionOrigin = serde_json::from_str(bare).unwrap();
+        assert!(origin.managed);
+        assert!(origin.role.is_empty());
+    }
+
+    #[test]
+    fn child_session_events_are_worth_keeping() {
+        let created = KernelEvent::ChildSessionCreated {
+            child_session_id: "s/c1".into(),
+            call_id: "c1".into(),
+            title: "查一下".into(),
+            agent: "explore".into(),
+            prompt: "找找".into(),
+            cwd: ".".into(),
+            model: "m".into(),
+            async_run: true,
+        };
+        assert!(Record::worth_keeping(&created));
+        assert!(Record::worth_keeping(&KernelEvent::ChildSessionPrompted {
+            child_session_id: "s/c1".into(),
+            prompt: "再看".into(),
+        }));
+        assert!(Record::worth_keeping(&KernelEvent::ChildSessionClosed {
+            child_session_id: "s/c1".into(),
+            call_id: "c1".into(),
+            outcome: crate::SubagentOutcome::Completed,
+            reason: "end_turn".into(),
+            report: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+        }));
     }
 
     #[test]

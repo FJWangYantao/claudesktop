@@ -139,6 +139,11 @@ pub struct Session {
     pub worktree_repair_tried: bool,
     /// 持久化元信息：首条消息发出后才建档（空会话不落盘）
     pub meta: Option<SessionMeta>,
+    /// 托管子会话的归属（父会话元信息 ID 等）；普通会话为 None
+    pub origin: Option<claudesktop_core::SessionOrigin>,
+    /// 运行期父会话令牌：`ChildSessionCreated` 时按内核会话 ID 找父会话填上；
+    /// 冷启动的历占位按 `origin.parent_id` 反查。用户永远不能操作子会话
+    pub parent_token: Option<u64>,
     /// 追加式日志；恢复的会话在第一次写入时才打开
     pub log: Option<SessionLog>,
     /// 从磁盘恢复、还没接上内核会话的历史会话（不自动 session/new）
@@ -346,6 +351,10 @@ pub struct SubagentRun {
     /// 子任务内容变更序号（供详情页自动跟底待命态 & 「回到底部」未读点判断）
     #[serde(skip)]
     pub content_seq: u64,
+    /// 托管子会话的内核侧 ID（`父会话/调用 ID`）：卡片点开时直接跳到那个只读会话。
+    /// 旧日志和老的 `Subagent*` 路径没有，为空
+    #[serde(default)]
+    pub child_id: SharedString,
 }
 
 impl SubagentRun {
@@ -583,6 +592,8 @@ impl Session {
             worktree_config: None,
             worktree_repair_tried: false,
             meta: None,
+            origin: None,
+            parent_token: None,
             log: None,
             restored: false,
             history_loaded: true,
@@ -1416,6 +1427,8 @@ impl Session {
             && self.acp_id.is_none()
             && !self.waiting_permission()
             && !self.waiting_question()
+            // 托管子会话可能还在跑（界面不显示忙）：冷回收会把它读成历史会话
+            && !self.is_agent_managed()
     }
 
     /// 显示数据换回占位会话（元信息、模式、滚动、展开状态保留；正文释放）。
@@ -1430,7 +1443,9 @@ impl Session {
         let folded_live_groups = std::mem::take(&mut self.folded_live_groups);
         let changes_open = std::mem::take(&mut self.changes_open);
         let plan_folded = self.plan_folded;
+        let parent_token = self.parent_token;
         let mut cold = Self::placeholder(self.token, meta, settings);
+        cold.parent_token = parent_token;
         cold.pending_reveal_turn = reveal;
         cold.display_scroll = scroll;
         cold.follow = follow;
@@ -1475,6 +1490,11 @@ impl Session {
     /// 是不是聊天会话（没有工作目录：没有目录 chip、权限模式、`@` 文件补全那套）。
     pub fn is_chat(&self) -> bool {
         self.kind == SessionKind::Chat
+    }
+
+    /// 托管子会话（`task` 工具开的）：用户只能看，不能发消息、停止、改名、归档、删除。
+    pub fn is_agent_managed(&self) -> bool {
+        self.origin.as_ref().is_some_and(|origin| origin.managed)
     }
 
     pub fn mode_id(&self) -> Option<&str> {
@@ -2644,6 +2664,7 @@ mod tests {
             web: None,
             mode: None,
             queued: Vec::new(),
+            origin: None,
         }
     }
 
@@ -2673,6 +2694,27 @@ mod tests {
         assert!(!s.history_loaded && !s.history_loading);
         assert!(s.transcript.is_empty());
         assert_eq!(s.title.as_ref(), "读 README");
+    }
+
+    #[core::prelude::v1::test]
+    fn managed_child_sessions_restore_origin_and_read_only() {
+        let mut m = meta();
+        m.origin = Some(claudesktop_core::SessionOrigin {
+            parent_id: "p".into(),
+            role: "explore".into(),
+            call_id: "c1".into(),
+            managed: true,
+        });
+        let mut s = Session::placeholder(9, m, &Default::default());
+        assert!(s.is_agent_managed());
+        assert_eq!(s.origin.as_ref().unwrap().parent_id, "p");
+        // 冷回收换占位：归属留着，父链接也留着
+        s.parent_token = Some(42);
+        s.evict_to_placeholder(&Default::default());
+        assert!(s.is_agent_managed());
+        assert_eq!(s.parent_token, Some(42));
+        // 老元信息 / 普通会话不受影响
+        assert!(!Session::placeholder(10, meta(), &Default::default()).is_agent_managed());
     }
 
     #[core::prelude::v1::test]
@@ -5525,6 +5567,7 @@ mod tests {
             web: None,
             mode: None,
             queued: Vec::new(),
+            origin: None,
         };
         let replayed =
             Session::from_records(2, meta, records, &crate::settings::Settings::default());

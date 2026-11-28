@@ -19,6 +19,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub const TASK: &str = "task";
+/// 向已有的托管子会话续发一轮指令（多轮协作）
+pub const TASK_SEND: &str = "task_send";
+/// 等一个或多个异步子会话跑完本轮
+pub const TASK_WAIT: &str = "task_wait";
+/// 主动结束并不再需要某个托管子会话
+pub const TASK_CLOSE: &str = "task_close";
+/// 单父会话同时运行的子会话上限
+pub const MAX_ACTIVE_CHILDREN: usize = 4;
+/// 单父会话累计创建的子会话上限（含已结束的）
+pub const MAX_TOTAL_CHILDREN: usize = 12;
+/// `task_wait` 的默认 / 最长等待（秒）
+pub const WAIT_DEFAULT_SECS: u64 = 120;
+pub const WAIT_MAX_SECS: u64 = 600;
 pub const GENERAL: &str = "general-purpose";
 pub const EXPLORE: &str = "explore";
 /// 只读调研角色能用的工具：只看不改，读文件、搜代码不用审批（联网照常按模式问）
@@ -47,6 +60,16 @@ pub(super) struct RunRecord {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    /// 托管子会话的内核侧 ID（`父会话/调用 ID`）；老日志重建的记录为空
+    pub child_id: String,
+    /// 异步后台运行：跑完保持空闲，等 `task_send` / `task_wait` / `task_close`
+    pub async_run: bool,
+    /// 这一轮是否还在跑（`task_wait` / `task_send` 据此判断能不能续发）
+    pub running: bool,
+    /// 已经关闭（`task_close` 或同步调用跑完）：不再接受续发
+    pub closed: bool,
+    /// 本轮结束原因（`completed` / `failed` / `cancelled`），`task_wait` 回报用
+    pub reason: String,
 }
 
 impl super::Inner {
@@ -99,7 +122,9 @@ impl super::Inner {
                         .as_ref()
                         .zip(state.parent_turn.as_ref())
                         .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-                    if owner != session || (!closing && !same_turn) {
+                    // 父会话停下时，同步和异步子会话一视同仁地取消：异步子会话跨轮，
+                    // 不能只看是不是同一轮（那也是「父会话停止级联停掉全部子会话」的落点）
+                    if owner != session {
                         return None;
                     }
                     state.turn.as_ref()?.store(true, Ordering::SeqCst);
@@ -196,7 +221,7 @@ pub(super) fn run_requested(
     let output = inner.run_task(
         session,
         &cwd,
-        RunSpec { task, agent: Some(&source.agent), prompt, context },
+        RunSpec { task, description, agent: Some(&source.agent), prompt, context, wait: true },
         &flag,
     );
     let phase = if output.ok { "completed" } else { "failed" };
@@ -229,7 +254,22 @@ impl RunRecord {
             input_tokens: 0,
             output_tokens: 0,
             reasoning_tokens: 0,
+            child_id: String::new(),
+            async_run: false,
+            running: false,
+            closed: false,
+            reason: String::new(),
         }
+    }
+
+    /// 记为托管子会话（`task` 开出它时调用）。
+    pub fn manage(&mut self, child_id: String, async_run: bool) {
+        self.child_id = child_id;
+        self.async_run = async_run;
+        self.running = true;
+        self.closed = false;
+        self.finished = false;
+        self.reason.clear();
     }
 
     pub fn follow_up(&self, instruction: &str) -> String {
@@ -248,9 +288,13 @@ impl RunRecord {
 
 pub(super) struct RunSpec<'a> {
     pub task: &'a str,
+    /// 展示用的短标题（`task` 的 `description`；重试 / 续跑时是「重试」「继续」）
+    pub description: &'a str,
     pub agent: Option<&'a str>,
     pub prompt: &'a str,
     pub context: Option<&'a RunRecord>,
+    /// 同步等结果（默认）还是异步后台跑
+    pub wait: bool,
 }
 
 pub(super) fn report_result(
@@ -274,6 +318,31 @@ pub struct TaskArgs {
     pub prompt: String,
     #[serde(default)]
     pub subagent_type: Option<String>,
+    /// true（默认）= 同步等到报告；false = 立刻返回，之后用 `task_wait` / `task_send` 协作
+    #[serde(default)]
+    pub wait: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct TaskSendArgs {
+    pub child_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub wait: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct TaskWaitArgs {
+    /// 空 = 等全部子会话
+    #[serde(default)]
+    pub child_ids: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct TaskCloseArgs {
+    pub child_id: String,
 }
 
 /// 内置的角色（插件里有同名的就用插件的），按在工具说明里的顺序。
@@ -351,7 +420,8 @@ pub fn spec(agents: &[AgentDef]) -> Value {
                 "properties": {
                     "description": { "type": "string", "description": "A short (3-5 word) label for the task, shown to the user" },
                     "prompt": { "type": "string", "description": "The full task for the subagent" },
-                    "subagent_type": { "type": "string", "enum": names, "description": format!("Which agent to use (default: {GENERAL})") }
+                    "subagent_type": { "type": "string", "enum": names, "description": format!("Which agent to use (default: {GENERAL})") },
+                    "wait": { "type": "boolean", "description": "Wait for the report before continuing (default true). Set false to keep working while it runs in the background; collect it with task_wait or continue it with task_send." }
                 },
                 "required": ["description", "prompt"]
             }
@@ -359,9 +429,74 @@ pub fn spec(agents: &[AgentDef]) -> Value {
     })
 }
 
+/// 托管子会话的配套工具：续发、等待、关闭。只在主会话里声明（子会话一律不给）。
+pub fn child_specs() -> [Value; 3] {
+    [
+        json!({
+            "type": "function",
+            "function": {
+                "name": TASK_SEND,
+                "description": "Send another round of instructions to a subagent you started \
+                    with `wait: false`. Use this to continue the same subagent with its context \
+                    intact (its previous report and work are still there). It must be idle: if it \
+                    is still running, wait for it with task_wait first. Set `wait` to false to \
+                    start the round in the background and collect it later with task_wait.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "child_id": { "type": "string", "description": "The child_session_id returned by task or task_send" },
+                        "prompt": { "type": "string", "description": "The next instruction for the subagent" },
+                        "wait": { "type": "boolean", "description": "Wait for the report (default true)" }
+                    },
+                    "required": ["child_id", "prompt"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": TASK_WAIT,
+                "description": "Wait for one or more background subagents to finish their current \
+                    round and read their reports. Returns as soon as all of them are idle, or at \
+                    the timeout; a timed-out subagent keeps running and can be waited on again.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "child_ids": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Child session ids to wait for (empty = all of this conversation's subagents)"
+                        },
+                        "timeout_secs": { "type": "integer", "description": "Maximum wait in seconds (default 120, max 600)" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": TASK_CLOSE,
+                "description": "Stop a subagent you no longer need and release it. Its report is \
+                    still kept in the conversation for the user to read. Use it when the total \
+                    number of subagents is about to hit the limit.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "child_id": { "type": "string", "description": "The child_session_id to close" }
+                    },
+                    "required": ["child_id"]
+                }
+            }
+        }),
+    ]
+}
+
 /// 这个角色能不能用这个工具。
 pub fn allows(agent: &AgentDef, tool: &str) -> bool {
     tool != TASK
+        && tool != TASK_SEND
+        && tool != TASK_WAIT
+        && tool != TASK_CLOSE
         && tool != crate::tools::TODO_WRITE
         // 用户看不见子会话，问了没人答（提示词里让它自己假设并说明）
         && tool != crate::tools::ASK_USER
@@ -494,5 +629,24 @@ mod tests {
     fn run_record_starts_with_zero_tokens() {
         let rec = RunRecord::new(EXPLORE.into(), "search".into());
         assert_eq!((rec.input_tokens, rec.output_tokens, rec.reasoning_tokens), (0, 0, 0));
+    }
+
+    #[test]
+    fn managed_children_are_not_controlled_through_the_legacy_tools() {
+        let agent = general();
+        for tool in [TASK_SEND, TASK_WAIT, TASK_CLOSE] {
+            assert!(!allows(&agent, tool), "{tool}");
+        }
+        assert_eq!(split_id("parent/call-1"), Some(("parent", "call-1")));
+        assert_eq!(split_id("plain"), None);
+    }
+
+    #[test]
+    fn manage_marks_the_run_as_a_live_child_session() {
+        let mut rec = RunRecord::new(EXPLORE.into(), "找".into());
+        assert!(rec.child_id.is_empty() && !rec.running);
+        rec.manage("p/c1".into(), true);
+        assert_eq!(rec.child_id, "p/c1");
+        assert!(rec.running && rec.async_run && !rec.closed && !rec.finished);
     }
 }

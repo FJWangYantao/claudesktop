@@ -370,6 +370,14 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             if agent.is_none() && include(subagent::TASK) {
                 specs.push(subagent::spec(&inner.agents(plugin_scope.as_deref())).into());
             }
+            // 托管子会话的续发 / 等待 / 关闭：同样只在主会话里声明（子会话一律不给）
+            if agent.is_none() {
+                for spec in subagent::child_specs() {
+                    if include(subagent::spec_name(&spec)) {
+                        specs.push(spec.into());
+                    }
+                }
+            }
             specs
         };
         // 记下本步工具定义的体积（悬停卡的五类拆分按它算工具那一类）

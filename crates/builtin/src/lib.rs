@@ -520,6 +520,8 @@ struct Inner {
     chat_instructions: Option<PathBuf>,
     /// 闲置历史快照目录（None = 功能关闭）
     hibernation_dir: Option<PathBuf>,
+    /// 内核自己的弱引用：异步子会话线程要拿着它跑完整一轮
+    me: Mutex<std::sync::Weak<Inner>>,
 }
 
 /// 「自动」模式的运行时：配置 + 每个会话的拒绝计数。
@@ -634,13 +636,21 @@ enum Reply {
 }
 
 impl Inner {
+    /// 内核自己的强引用：异步子会话线程拿着它跑完整一轮（内核已经释放时为 None）。
+    fn me(&self) -> Option<Arc<Inner>> {
+        self.me.lock().unwrap().upgrade()
+    }
+
     fn emit(&self, session: Option<&str>, event: KernelEvent) {
-        // 子会话的过程和审批转到主会话，生命周期事件由父任务发出。
+        // 子会话的过程事件直发它自己（界面把它当普通会话重放），同时给父会话镜像一份：
+        // 任务卡片、审批和用量都挂在父会话上。权限和提问只给父会话——子会话是只读的，
+        // 用户没法在里面应答。
         if let Some((parent, call)) = session.and_then(subagent::split_id) {
+            let child = session.unwrap_or_default();
             let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
             let active = sessions
-                .get(session.unwrap_or_default())
+                .get(child)
                 .and_then(|child| child.turn.as_ref())
                 .is_some_and(|flag| !flag.load(Ordering::SeqCst));
             if !active {
@@ -665,6 +675,16 @@ impl Inner {
                 run.reasoning_tokens = run.reasoning_tokens.saturating_add(*reasoning_tokens);
             }
             drop(sessions);
+            // 审批 / 提问只给父会话：子会话是只读托管，界面上没有可操作的地方
+            let approval = matches!(
+                &event,
+                KernelEvent::PermissionRequest { .. }
+                    | KernelEvent::PermissionAuto { .. }
+                    | KernelEvent::UserQuestion { .. }
+            );
+            if !approval {
+                (self.sink)(RoutedEvent { session: Some(child.to_owned()), event: event.clone() });
+            }
             if let Some(event) = event.for_subagent(call) {
                 self.emit(Some(parent), event);
             }
@@ -1527,7 +1547,9 @@ impl BuiltinKernel {
             chat_web: config.chat_web,
             chat_instructions: config.chat_instructions,
             hibernation_dir: config.hibernation_dir,
+            me: Mutex::new(std::sync::Weak::new()),
         });
+        *inner.me.lock().unwrap() = Arc::downgrade(&inner);
         inner.emit(None, KernelEvent::Status(format!("自研内核: {}", config.provider.base_url)));
         inner.emit(None, KernelEvent::Connected { agent_name, auth_methods: Vec::new() });
         // 后台命令的状态变化整份发一次（表是进程级的，出口在这里装上）
@@ -1848,6 +1870,18 @@ fn append_to_last_text(message: &mut ChatMessage, extra: &str) {
     }
 }
 
+/// 托管子会话（`task` 开的，带内核侧 ID）只能由主会话通过 `task_wait` / `task_close` 管理，
+/// 界面上的「停止 / 续跑」一律不认。
+fn is_managed_child(inner: &Inner, session: &str, task: &str) -> bool {
+    inner
+        .sessions
+        .lock()
+        .unwrap()
+        .get(session)
+        .and_then(|state| state.subagents.get(task))
+        .is_some_and(|record| !record.child_id.is_empty())
+}
+
 impl Kernel for BuiltinKernel {
     fn kind(&self) -> &'static str {
         "builtin"
@@ -1943,6 +1977,9 @@ impl Kernel for BuiltinKernel {
     }
 
     fn can_cancel_subagent(&self, session: &str, task: &str) -> bool {
+        if is_managed_child(&self.inner, session, task) {
+            return false;
+        }
         let child = format!("{session}/{task}");
         self.inner
             .sessions
@@ -1954,6 +1991,9 @@ impl Kernel for BuiltinKernel {
     }
 
     fn cancel_subagent(&self, session: &str, task: &str) -> anyhow::Result<()> {
+        if is_managed_child(&self.inner, session, task) {
+            anyhow::bail!("托管子会话由主会话管理");
+        }
         let child = format!("{session}/{task}");
         {
             let _write = dispatch::FILE_WRITES.lock().unwrap();
@@ -1977,6 +2017,9 @@ impl Kernel for BuiltinKernel {
     ) -> anyhow::Result<SubagentDispatch> {
         if matches!(&request, SubagentRequest::FollowUp(text) if text.trim().is_empty()) {
             anyhow::bail!("请输入追加指令");
+        }
+        if is_managed_child(&self.inner, session, task) {
+            anyhow::bail!("托管子会话由主会话管理");
         }
         let child = format!("{session}/{task}");
         let (source, flag) = {
@@ -2219,9 +2262,25 @@ impl Kernel for BuiltinKernel {
     }
 
     /// 会话结束（切走 / 关掉）时把它起的后台命令停掉：模型再也读不到输出了。
+    /// 主会话关掉时托管的子会话一并收走（异步线程会被取消标志送走）。
     fn close_session(&self, session: &str) {
         self.inner.cancel_child_runs(session, true);
         bgtasks::stop_session(self.inner.kernel_id, session);
+        let children: Vec<String> = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            let children: Vec<String> = sessions
+                .keys()
+                .filter(|id| subagent::split_id(id).is_some_and(|(owner, _)| owner == session))
+                .cloned()
+                .collect();
+            for child in &children {
+                sessions.remove(child);
+            }
+            children
+        };
+        for child in children {
+            bgtasks::stop_session(self.inner.kernel_id, &child);
+        }
     }
 
     fn resume_background(&self, session: &str) -> anyhow::Result<bool> {

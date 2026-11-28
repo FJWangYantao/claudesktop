@@ -167,6 +167,29 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                             crate::subagent::report_result(*outcome, reason, report.as_deref());
                     }
                 }
+                // 托管子会话的生命周期事件（新日志）：语义和上面的 `Subagent*` 一样，
+                // 老日志里没有这两条时照旧走 `SubagentStarted` / `SubagentFinished`
+                KernelEvent::ChildSessionCreated { call_id, agent, prompt, .. } => {
+                    if let Some(tool) = assistant.tool(call_id) {
+                        tool.subagent = true;
+                    }
+                    subagents.entry(call_id.clone()).or_insert_with(|| {
+                        crate::subagent::RunRecord::new(agent.clone(), prompt.clone())
+                    });
+                }
+                KernelEvent::ChildSessionPrompted { .. } => {}
+                KernelEvent::ChildSessionClosed { call_id, outcome, reason, report, .. } => {
+                    legacy_reports.remove(call_id);
+                    if let Some(run) = subagents.get_mut(call_id) {
+                        run.finished = true;
+                        run.report.clone_from(report);
+                    }
+                    if let Some(tool) = assistant.tool(call_id) {
+                        tool.status = outcome.tool_status().into();
+                        tool.output =
+                            crate::subagent::report_result(*outcome, reason, report.as_deref());
+                    }
+                }
                 // 运行中插话：内核当时就当成一条新的用户消息追加了，续接时按同样的位置重建
                 KernelEvent::SteerInjected { text } => {
                     messages.extend(assistant.take());

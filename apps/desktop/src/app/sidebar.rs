@@ -380,6 +380,9 @@ impl ChatApp {
                 archived,
                 s.task,
                 s.worktree.as_ref().map(|w| (&w.branch, &w.repo)),
+                // 托管子会话挂在父会话下、行更窄：归属变了要重画
+                s.is_agent_managed(),
+                s.parent_token,
             )
                 .hash(&mut h);
         }
@@ -1150,19 +1153,48 @@ impl ChatApp {
         let space = self.space().kind();
         let archived = |i: usize| self.sessions[i].meta.as_ref().is_some_and(|m| m.archived);
         let is_task = |i: usize| self.sessions[i].task;
+        // 托管子会话不进顶层的项目 / 任务 / 日期桶，只挂在父会话行下面
+        let managed = |i: usize| self.sessions[i].is_agent_managed();
         let by_project = self.sidebar_by_project();
         // 按项目时任务独立成组（下面 `assemble_groups` 补），其余分法把任务混进日期桶
-        let groups =
-            self.active_session_groups(|i| !(archived(i) || by_project && is_task(i)), by_project);
-        assemble_groups(
+        let groups = self.active_session_groups(
+            |i| !(archived(i) || managed(i) || by_project && is_task(i)),
+            by_project,
+        );
+        let mut groups = assemble_groups(
             groups,
             self.sessions.len(),
             |i| self.session_activity(i).0,
             is_task,
-            archived,
-            |i| self.sessions[i].kind == space,
+            |i| archived(i) && !managed(i),
+            |i| self.sessions[i].kind == space && !managed(i),
             by_project,
-        )
+        );
+        self.nest_managed_children(&mut groups);
+        groups
+    }
+
+    /// 把托管子会话挂在父会话行下面（父会话后面依次插入它的子会话，按打开顺序）。
+    fn nest_managed_children(&self, groups: &mut [SessionGroup]) {
+        for group in groups {
+            let members = std::mem::take(&mut group.members);
+            let mut nested = Vec::with_capacity(members.len());
+            for i in members {
+                nested.push(i);
+                let parent = &self.sessions[i];
+                let parent_id = parent.meta.as_ref().map(|m| m.id.as_str());
+                nested.extend((0..self.sessions.len()).filter(|&child| {
+                    let s = &self.sessions[child];
+                    s.is_agent_managed()
+                        && !s.meta.as_ref().is_some_and(|m| m.archived)
+                        && (s.parent_token == Some(parent.token)
+                            || parent_id.is_some_and(|id| {
+                                s.origin.as_ref().is_some_and(|o| o.parent_id == id)
+                            }))
+                }));
+            }
+            group.members = nested;
+        }
     }
 
     /// 侧栏此刻是不是「按项目」组织（聊天空间没有工作目录，永远是按时间）。
@@ -1276,6 +1308,8 @@ impl ChatApp {
             .px_2()
             .py(px(5.))
             .rounded_md()
+            // 托管子会话缩进一格挂在父会话下面
+            .when(s.is_agent_managed(), |d| d.ml_6())
             .bg(if active { rgb(SELECTED) } else { rgba(CLEAR) });
 
         // 重命名中：标题换成输入框
@@ -1470,41 +1504,49 @@ impl ChatApp {
                                     },
                                 )),
                             )
-                            .child(
-                                icon_button("session-rename", IconAll::SquarePen, "重命名")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.start_rename(i, window, cx);
-                                    })),
-                            )
-                            .when_some(archived, |d, archived| {
-                                let (icon, tip) = if archived {
-                                    (IconAll::ArchiveRestore, "取消归档")
-                                } else {
-                                    (IconAll::Archive, "归档")
-                                };
-                                d.child(icon_button("session-archive", icon, tip).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.set_archived(i, !archived, cx);
-                                    }),
-                                ))
-                            })
-                            .child(icon_button("session-delete", IconAll::X, "删除").on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.renaming = None;
-                                    // 侧栏同一时间只留一条编辑 / 确认态
-                                    this.confirm_remove_project = None;
-                                    this.confirm_delete = Some(this.sessions[i].token);
-                                    cx.notify();
-                                }),
-                            )),
+                            // 托管子会话只读：只留「并排打开」，改名 / 归档 / 删除都不给
+                            .when(!s.is_agent_managed(), |d| {
+                                d.child(
+                                    icon_button("session-rename", IconAll::SquarePen, "重命名")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.start_rename(i, window, cx);
+                                        })),
+                                )
+                                .when_some(archived, |d, archived| {
+                                    let (icon, tip) = if archived {
+                                        (IconAll::ArchiveRestore, "取消归档")
+                                    } else {
+                                        (IconAll::Archive, "归档")
+                                    };
+                                    d.child(icon_button("session-archive", icon, tip).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_archived(i, !archived, cx);
+                                        }),
+                                    ))
+                                })
+                                .child(
+                                    icon_button("session-delete", IconAll::X, "删除").on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.renaming = None;
+                                            // 侧栏同一时间只留一条编辑 / 确认态
+                                            this.confirm_remove_project = None;
+                                            this.confirm_delete = Some(this.sessions[i].token);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            }),
                     ),
             )
     }
 
     pub(crate) fn start_rename(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_managed(idx, cx) {
+            return;
+        }
         let s = &self.sessions[idx];
         self.renaming = Some(s.token);
         self.rename_focused = false;
@@ -1523,6 +1565,9 @@ impl ChatApp {
     /// 归档 / 取消归档第 `idx` 个会话（写进元信息）。归档的是正看着的会话时换走：
     /// 有还没发过消息的新会话就切过去，没有就开一个，免得它留在眼前像没归档成功。
     pub(crate) fn set_archived(&mut self, idx: usize, archived: bool, cx: &mut Context<Self>) {
+        if self.refuse_managed(idx, cx) {
+            return;
+        }
         // 归档一个建过 worktree 但什么都没改的会话：顺手清掉那个空目录
         if archived {
             self.cleanup_worktree(idx);
@@ -1674,7 +1719,11 @@ impl ChatApp {
         if idx >= self.sessions.len() {
             return;
         }
+        if self.refuse_managed(idx, cx) {
+            return;
+        }
         let kernel = self.session_kernel(idx);
+        let parent_token = self.sessions[idx].token;
         let s = &mut self.sessions[idx];
         s.cancel_pending_permissions(kernel.as_ref());
         s.cancel_token += 1;
@@ -1698,6 +1747,28 @@ impl ChatApp {
                 && let Err(err) = store.delete(&id)
             {
                 self.toast(Notification::error(format!("删除会话文件失败：{err}")), cx);
+            }
+        }
+        // 托管子会话跟着父会话一起删：它们不在侧栏里，留着只会成孤儿
+        let children: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter(|s| s.is_agent_managed() && s.parent_token == Some(parent_token))
+            .map(|s| s.token)
+            .collect();
+        for token in children {
+            let Some(i) = self.sessions.iter().position(|s| s.token == token) else { continue };
+            if let (Some(kernel), Some(id)) =
+                (self.session_kernel(i), self.sessions[i].acp_id.clone())
+            {
+                kernel.close_session(&id);
+            }
+            let removed = self.sessions.remove(i);
+            if let Some(id) = removed.meta.as_ref().map(|m| m.id.clone()) {
+                self.usage.retain(|t| t.session != id);
+                if let Some(store) = &self.store {
+                    let _ = store.delete(&id);
+                }
             }
         }
         if self.sessions.is_empty() {
@@ -1861,6 +1932,7 @@ mod tests {
             web: None,
             mode: None,
             queued: Vec::new(),
+            origin: None,
         };
         let restored =
             crate::session::Session::from_records(3, meta.clone(), Vec::new(), &Default::default());

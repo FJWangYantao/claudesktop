@@ -622,6 +622,16 @@ impl ChatApp {
     /// 打开当前会话里某个子任务的详情页。
     pub(super) fn open_task(&mut self, task: String, cx: &mut Context<Self>) {
         let active = self.active;
+        // 托管子会话是独立的一等会话：卡片直接切过去看（只读，输入框换成返回链接）
+        if let Some(child) = self.sessions[active].subagents.get(&task).map(|r| r.child_id.clone())
+            && !child.is_empty()
+            && let Some(idx) =
+                self.sessions.iter().position(|s| s.acp_id.as_deref() == Some(child.as_ref()))
+        {
+            self.sessions[active].next_subagent_view = None;
+            self.activate_session(idx, cx);
+            return;
+        }
         let token = self.sessions[active].token;
         let content_seq = self.sessions[active].subagents.get(&task).map_or(0, |r| r.content_seq);
         self.sessions[active].next_subagent_view = None;

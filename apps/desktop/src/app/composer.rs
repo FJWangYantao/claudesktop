@@ -606,6 +606,33 @@ impl ChatApp {
     }
 
     pub(super) fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        // 托管子会话只读：输入框换成一行说明，点回到父会话
+        if self.session().is_agent_managed() {
+            let parent =
+                self.session().parent_token.and_then(|token| self.session_index_by_token(token));
+            return div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .py_2()
+                .text_size(TEXT_BODY)
+                .text_color(rgb(INK_SOFT))
+                .child(Icon::new(IconAll::Bot).size_4())
+                .child("子会话由 agent 管理，只读")
+                .when_some(parent, |d, idx| {
+                    d.child(
+                        div()
+                            .id("child-parent-link")
+                            .cursor_pointer()
+                            .text_color(rgb(INK))
+                            .hover(|d| d.text_color(rgb(CORAL)))
+                            .child(format!("← {}", self.sessions[idx].title))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.activate_session(idx, cx);
+                            })),
+                    )
+                });
+        }
         let app = cx.entity();
         let busy = self.session().busy;
         let mode_name: SharedString = self

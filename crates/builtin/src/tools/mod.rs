@@ -202,6 +202,23 @@ pub enum Action {
         prompt: String,
         /// 角色名；None = 通用
         agent: Option<String>,
+        /// 同步等报告（默认）还是异步后台跑
+        wait: bool,
+    },
+    /// 向已有的托管子会话续发一轮指令
+    TaskSend {
+        child: String,
+        prompt: String,
+        wait: bool,
+    },
+    /// 等托管子会话跑完本轮
+    TaskWait {
+        children: Vec<String>,
+        timeout_secs: u64,
+    },
+    /// 关闭托管子会话
+    TaskClose {
+        child: String,
     },
 }
 
@@ -294,6 +311,9 @@ const DEFERRED: &[&str] = &[
     SHELL_STOP,
     SHELL_FOLLOWUP,
     "task",
+    crate::subagent::TASK_SEND,
+    crate::subagent::TASK_WAIT,
+    crate::subagent::TASK_CLOSE,
 ];
 
 /// 工具名 → 暴露档位。改暴露档位就改 [`DEFERRED`]，别在调用处散着写。

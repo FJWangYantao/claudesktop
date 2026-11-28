@@ -3176,8 +3176,12 @@ fn task_runs_a_subagent_and_returns_its_report() {
     h.kernel.send_prompt(&sid, UserPrompt::text("秘密是什么")).unwrap();
     h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
 
-    // 子会话的事件都转到主会话：工具行带前缀和 parent，文字换成子任务自己的块（不混进主会话的回复）
-    assert!(h.events.lock().unwrap().iter().all(|r| r.session.as_deref().is_none_or(|s| s == sid)));
+    // 子会话的事件直接送到子会话 ID，同时镜像一份给主会话（父卡片照样完整）；
+    // 主会话看不到别的会话的东西
+    let child_prefix = format!("{sid}/");
+    assert!(h.events.lock().unwrap().iter().all(|r| {
+        r.session.as_deref().is_none_or(|s| s == sid || s.starts_with(&child_prefix))
+    }));
     assert_eq!(
         h.count(|e| matches!(e, KernelEvent::SubagentStarted { task, agent, prompt }
             if task == "t1" && agent == "scout" && prompt == "Find the secret in notes.txt")),
@@ -3202,8 +3206,20 @@ fn task_runs_a_subagent_and_returns_its_report() {
     );
     assert_eq!(h.tool_status("t1/c1").as_deref(), Some("completed"));
     assert_eq!(h.tool_status("t1").as_deref(), Some("completed"));
-    // 两步工具调用各带一句「我先看看。」（tool_search 那步也算一步）
-    assert_eq!(h.text(false), "我先看看。我先看看。子任务说秘密是 42。");
+    // 两步工具调用各带一句「我先看看。」（tool_search 那步也算一步）；
+    // 只看主会话自己的正文，子会话的 chunk 现在直接送到子会话
+    let main_text: String = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.session.as_deref() == Some(sid.as_str()))
+        .filter_map(|r| match &r.event {
+            KernelEvent::AgentMessageChunk { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(main_text, "我先看看。我先看看。子任务说秘密是 42。");
     // 子会话每步的用量都并进主会话这一轮，但不带上下文大小（那个是主会话自己的）；
     // 子会话走了两步（读文件、交报告），所以有两条
     assert_eq!(
@@ -3853,7 +3869,7 @@ fn subagent_step_limit_does_not_return_a_tool_preamble_as_report() {
 }
 
 #[test]
-fn canceling_one_subagent_keeps_its_sibling_and_parent_running() {
+fn canceling_the_parent_stops_every_managed_child() {
     let delayed_report = || Reply::Sse {
         lines: vec![delta("content", "子任务结果"), finish("stop"), "data: [DONE]".into()],
         gap_ms: 350,
@@ -3881,48 +3897,50 @@ fn canceling_one_subagent_keeps_its_sibling_and_parent_running() {
     h.wait_n("both children have requested the provider", 2, |event| {
         matches!(event, KernelEvent::SubagentChunk { .. })
     });
-    assert!(h.kernel.can_cancel_subagent(&sid, "stop-this"));
-    h.kernel.cancel_subagent(&sid, "stop-this").unwrap();
-    h.wait("parent ended normally", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"));
+    // 托管子会话不归界面停：单个取消一律拒绝，停主会话才连坐
+    assert!(!h.kernel.can_cancel_subagent(&sid, "stop-this"));
+    assert!(h.kernel.cancel_subagent(&sid, "stop-this").is_err());
+    h.kernel.cancel(&sid).unwrap();
+    h.wait_n("both children cancelled", 2, |event| {
+        matches!(event, KernelEvent::SubagentFinished { outcome: SubagentOutcome::Cancelled, .. })
+    });
     assert_eq!(
         h.count(|event| matches!(event, KernelEvent::SubagentFinished {
         task, outcome: SubagentOutcome::Cancelled, ..
     } if task == "stop-this")),
         1
     );
-    assert_eq!(h.tool_status("keep-this").as_deref(), Some("completed"));
+    assert_eq!(
+        h.count(|event| matches!(event, KernelEvent::SubagentFinished {
+        task, outcome: SubagentOutcome::Cancelled, ..
+    } if task == "keep-this")),
+        1
+    );
     h.kernel.shutdown();
 }
 
 #[test]
-fn running_subagent_accepts_user_instructions_between_requests() {
-    let (base, bodies) = serve(vec![
+fn managed_children_refuse_legacy_follow_ups() {
+    let (base, _) = serve(vec![
         dispatch_task("task-steer"),
         Reply::Sse {
             lines: vec![delta("content", "先给一版"), finish("stop"), "data: [DONE]".into()],
             gap_ms: 350,
         },
-        happy_stream("按追加指令交报告"),
-        happy_stream("主轮结束"),
+        happy_stream("按原任务交报告"),
     ]);
     let h = Harness::new(base);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("开始")).unwrap();
     h.wait("child starts streaming", |event| matches!(event, KernelEvent::SubagentChunk { .. }));
-    assert_eq!(
-        h.kernel
-            .request_subagent(&sid, "task-steer", SubagentRequest::FollowUp("只汇报样本 B".into()))
-            .unwrap(),
-        SubagentDispatch::Queued
-    );
+    // 续发 / 停止都归主会话的 `task_send` / `task_close`，界面这两条老路一律拒绝
+    let err = h
+        .kernel
+        .request_subagent(&sid, "task-steer", SubagentRequest::FollowUp("只汇报样本 B".into()))
+        .unwrap_err();
+    assert!(err.to_string().contains("托管子会话"), "{err}");
     h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
-    assert!(body(&bodies, 2)["messages"].to_string().contains("只汇报样本 B"));
-    assert_eq!(task_result(&body(&bodies, 3), "task-steer"), "按追加指令交报告");
-    assert_eq!(
-        h.count(|event| matches!(event, KernelEvent::SubagentInstruction { task, text }
-        if task == "task-steer" && text == "只汇报样本 B")),
-        1
-    );
+    assert_eq!(h.count(|event| matches!(event, KernelEvent::SubagentInstruction { .. })), 0);
     h.kernel.shutdown();
 }
 
@@ -4065,15 +4083,28 @@ fn parallel_subagents_reject_a_stale_write_and_keep_the_checkpoint() {
     h.kernel.resolve_permission(second, Some("allow_once".into())).unwrap();
     h.wait("turn end", |event| matches!(event, KernelEvent::TurnEnded { .. }));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
-    assert_eq!(h.count(|event| matches!(event, KernelEvent::FileChanged { before: Some(before), after: Some(after), .. }
-        if before == "original" && after == &written)), 1);
-    assert_eq!(
-        h.count(
-            |event| matches!(event, KernelEvent::ToolCallUpdated { raw_output: Some(summary), .. }
-        if summary == "文件已变化，请重新读取后修改")
-        ),
-        1
-    );
+    // 子会话自己的日志里一份、镜像给主会话一份（两边各自能回退）
+    let child_prefix = format!("{sid}/");
+    let count_for = |owner: &dyn Fn(&str) -> bool, event: &dyn Fn(&KernelEvent) -> bool| {
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.session.as_deref().is_some_and(owner) && event(&r.event))
+            .count()
+    };
+    let is_file_changed = |event: &KernelEvent| {
+        matches!(event, KernelEvent::FileChanged { before: Some(before), after: Some(after), .. }
+            if before == "original" && after == &written)
+    };
+    assert_eq!(count_for(&|s| s == sid, &is_file_changed), 1);
+    assert_eq!(count_for(&|s| s.starts_with(&child_prefix), &is_file_changed), 1);
+    let stale_write = |event: &KernelEvent| {
+        matches!(event, KernelEvent::ToolCallUpdated { raw_output: Some(summary), .. }
+            if summary == "文件已变化，请重新读取后修改")
+    };
+    assert_eq!(count_for(&|s| s == sid, &stale_write), 1);
+    assert_eq!(count_for(&|s| s.starts_with(&child_prefix), &stale_write), 1);
     h.kernel.shutdown();
 }
 
