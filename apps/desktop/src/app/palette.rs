@@ -187,6 +187,8 @@ impl Entry {
 /// 按当前状态列出面板的各组命令（空组不出现）。
 fn palette_groups(app: &ChatApp) -> Vec<(&'static str, Vec<Entry>)> {
     let s = app.session();
+    // 子会话由 agent 管理、只读：写入口不给（别的会话还能正常切换 / 新建）
+    let managed = s.is_agent_managed();
     let mut actions = vec![
         Entry::new(IconAll::MessageSquarePlus, "新会话", PaletteCmd::NewSession)
             .key(NEW_SESSION_KEY)
@@ -238,6 +240,17 @@ fn palette_groups(app: &ChatApp) -> Vec<(&'static str, Vec<Entry>)> {
             .desc("每个请求一行的 JSONL"),
         Entry::new(IconAll::Keyboard, "键盘快捷键", PaletteCmd::Shortcuts).key(SHORTCUTS_KEY),
     ]);
+    if managed {
+        actions.retain(|e| {
+            !matches!(
+                e.cmd,
+                PaletteCmd::PickWorkspace
+                    | PaletteCmd::AddProject
+                    | PaletteCmd::Worktree
+                    | PaletteCmd::SideChat
+            )
+        });
+    }
     if s.has_user_message() {
         actions.push(Entry::new(IconAll::Share, "导出为 Markdown", PaletteCmd::Export));
         // 聊天没有工作目录：把它接进某个项目的 Code 会话（顶栏 `⋯` 里也有这一项）
@@ -247,10 +260,12 @@ fn palette_groups(app: &ChatApp) -> Vec<(&'static str, Vec<Entry>)> {
                     .desc("复制这段聊天到选定项目的代码会话"),
             );
         }
-        actions.push(
-            Entry::new(IconAll::ListCollapse, "压缩上下文", PaletteCmd::Compact)
-                .desc("把较早的对话换成摘要"),
-        );
+        if !managed {
+            actions.push(
+                Entry::new(IconAll::ListCollapse, "压缩上下文", PaletteCmd::Compact)
+                    .desc("把较早的对话换成摘要"),
+            );
+        }
     }
 
     // 切空间：两个都列出来，当前那个打勾（点了只回去，不新建）
@@ -353,19 +368,22 @@ fn palette_groups(app: &ChatApp) -> Vec<(&'static str, Vec<Entry>)> {
         })
         .collect();
 
-    let modes = s
-        .modes
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            Entry::new(m.icon, m.name.clone(), PaletteCmd::Mode(i))
-                .desc(m.desc.clone())
-                .checked(i == s.permission_mode)
-        })
-        .collect();
+    let modes = if managed {
+        Vec::new()
+    } else {
+        s.modes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                Entry::new(m.icon, m.name.clone(), PaletteCmd::Mode(i))
+                    .desc(m.desc.clone())
+                    .checked(i == s.permission_mode)
+            })
+            .collect()
+    };
 
     // 只有自研内核能在这里换模型（别的内核由 agent 自己决定）；所有来源的模型都列
-    let models = if s.kernel == KernelChoice::Builtin {
+    let models = if s.kernel == KernelChoice::Builtin && !managed {
         let current = s.model_label.clone();
         app.settings
             .builtin

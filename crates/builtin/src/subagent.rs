@@ -102,7 +102,6 @@ impl super::Inner {
 
     /// 主轮取消先封住子任务输出，再结束这一轮。子任务自己的线程随后退场。
     pub(super) fn cancel_child_runs(&self, session: &str, closing: bool) -> (bool, usize) {
-        use std::sync::Arc;
         use std::sync::atomic::Ordering;
         let (cancelled, dropped, children) = {
             let _write = super::dispatch::FILE_WRITES.lock().unwrap();
@@ -114,54 +113,77 @@ impl super::Inner {
             if let Some(flag) = &flag {
                 flag.store(true, Ordering::SeqCst);
             }
-            let mut children: Vec<_> = sessions
+            // 父会话停下时，同步和异步子会话一视同仁地取消（异步子会话跨轮，不能只看
+            // 是不是同一轮）；终态只在这里发一次——子线程收尾时看到 `running == false`
+            // 就不再重复（见 `dispatch::finish_child`）
+            let mut children: Vec<(String, String)> = sessions
                 .iter()
                 .filter_map(|(child, state)| {
                     let (owner, task) = split_id(child)?;
-                    let same_turn = flag
-                        .as_ref()
-                        .zip(state.parent_turn.as_ref())
-                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-                    // 父会话停下时，同步和异步子会话一视同仁地取消：异步子会话跨轮，
-                    // 不能只看是不是同一轮（那也是「父会话停止级联停掉全部子会话」的落点）
                     if owner != session {
                         return None;
                     }
                     state.turn.as_ref()?.store(true, Ordering::SeqCst);
-                    Some((child.clone(), task.to_owned(), same_turn, (0u64, 0u64, 0u64)))
+                    Some((child.clone(), task.to_owned()))
                 })
                 .collect();
+            let mut done = Vec::new();
             if let Some(parent) = sessions.get_mut(session) {
-                for (_, task, same_turn, tokens) in &mut children {
-                    if *same_turn && let Some(run) = parent.subagents.get_mut(task) {
-                        run.finished = true;
-                        *tokens = (run.input_tokens, run.output_tokens, run.reasoning_tokens);
+                for (child, task) in &children {
+                    let Some(run) = parent.subagents.get_mut(task) else { continue };
+                    if !std::mem::replace(&mut run.running, false) {
+                        // 这一轮已经报过终态（刚跑完 / 刚关闭），别二次收尾
+                        continue;
                     }
+                    run.closed = true;
+                    run.finished = true;
+                    run.reason = "cancelled".into();
+                    done.push((
+                        child.clone(),
+                        task.clone(),
+                        (run.input_tokens, run.output_tokens, run.reasoning_tokens),
+                    ));
                 }
             }
+            for (child, _) in &children {
+                sessions.remove(child);
+            }
+            children.clear();
             drop(sessions);
-            for (_, task, same_turn, (input_tokens, output_tokens, reasoning_tokens)) in &children {
-                if *same_turn {
-                    self.emit(
-                        Some(session),
-                        KernelEvent::SubagentFinished {
-                            task: task.clone(),
-                            outcome: SubagentOutcome::Cancelled,
-                            reason: "cancelled".into(),
-                            report: None,
-                            input_tokens: *input_tokens,
-                            output_tokens: *output_tokens,
-                            reasoning_tokens: *reasoning_tokens,
-                        },
-                    );
-                }
+            for (child, task, (input_tokens, output_tokens, reasoning_tokens)) in done {
+                self.emit(
+                    Some(session),
+                    KernelEvent::SubagentFinished {
+                        task: task.clone(),
+                        outcome: SubagentOutcome::Cancelled,
+                        reason: "cancelled".into(),
+                        report: None,
+                        input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                    },
+                );
+                self.emit(
+                    Some(session),
+                    KernelEvent::ChildSessionClosed {
+                        child_session_id: child.clone(),
+                        call_id: task.clone(),
+                        outcome: SubagentOutcome::Cancelled,
+                        reason: "cancelled".into(),
+                        report: None,
+                        input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                    },
+                );
+                children.push((child, task));
             }
             if closing {
                 self.close_history(session);
             }
             (flag.is_some(), dropped, children)
         };
-        for (child, _, _, _) in children {
+        for (child, _) in children {
             super::bgtasks::stop_session(self.kernel_id, &child);
         }
         (cancelled, dropped)

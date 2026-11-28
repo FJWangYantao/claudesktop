@@ -865,6 +865,18 @@ impl ChatApp {
                     ));
                     app.next_token += 1;
                 }
+                // 托管子会话的运行期父链接不在元信息里：按 `origin.parent_id` 回填，
+                // 侧栏嵌套、面包屑、删父会话级联都靠它
+                let by_meta: std::collections::HashMap<String, u64> = app
+                    .sessions
+                    .iter()
+                    .filter_map(|s| s.meta.as_ref().map(|m| (m.id.clone(), s.token)))
+                    .collect();
+                for s in app.sessions.iter_mut() {
+                    if let Some(parent_id) = s.origin.as_ref().map(|o| o.parent_id.clone()) {
+                        s.parent_token = by_meta.get(&parent_id).copied();
+                    }
+                }
                 app.store = Some(store);
                 app.start_usage_index(metas, cx);
             }
@@ -1444,6 +1456,9 @@ impl ChatApp {
     /// 原来的聊天不动（转换会让原聊天消失，复制干净）。
     pub(crate) fn continue_in_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let src = self.active;
+        if self.refuse_managed(src, cx) {
+            return;
+        }
         if !self.sessions[src].history_loaded {
             self.toast(Notification::warning("这段对话还在读取，稍等再接到项目里"), cx);
             return;
@@ -1918,6 +1933,8 @@ impl ChatApp {
         }
         for token in &tokens {
             self.chat_drafts.remove(token);
+            // 侧问的影子会话指着被回收的主会话：一并摘掉，免得指向不存在的 token
+            self.side_chat_sources.retain(|_, source| source != token);
             for slot in &mut self.last_active {
                 if *slot == Some(*token) {
                     *slot = None;
@@ -2017,6 +2034,9 @@ impl ChatApp {
     /// 空会话里换内核，并把这次选择记成默认：之后新建的 Code 会话沿用。
     /// 只对还没对话、没在跑的 Code 会话生效（聊天会话永远是自研内核）。
     pub(crate) fn choose_session_kernel(&mut self, kind: KernelChoice, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         let s = &self.sessions[self.active];
         if s.is_chat() || s.has_user_message() || s.busy || s.kernel == kind {
             return;
@@ -2060,6 +2080,9 @@ impl ChatApp {
     /// 当前会话还没对话就原地换到这个目录，已有对话就在那里开一个新会话（对话中途不换目录）。
     /// 选过文件夹之后，在当前这个目录里的对话不再算「任务」（见 `Session::task`）
     pub(crate) fn switch_workspace(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         self.register_project(&dir, cx);
         self.project_name = project_label(&dir);
         self.cwd = dir.clone();
@@ -2092,6 +2115,9 @@ impl ChatApp {
     /// 侧栏「项目」菜单里的「不选项目（任务）」：当前对话回到任务区。
     /// 已经跑在默认目录里就只改归类；还没对话就原地换到默认目录，否则在默认目录另开一个（对话中途不换目录）。
     pub(crate) fn as_task(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         let default_dir = self.acp_base.cwd.clone();
         let s = self.session();
         let (same_dir, has_chat, kind) =
@@ -2398,6 +2424,9 @@ impl ChatApp {
     /// （上下文里有做过的步骤和失败记录），不把整轮重来。
     pub(crate) fn resume_turn(&mut self, cx: &mut Context<Self>) {
         let idx = self.active;
+        if self.refuse_managed(idx, cx) {
+            return;
+        }
         if self.sessions[idx].busy {
             return;
         }
@@ -2411,6 +2440,9 @@ impl ChatApp {
     /// 失败卡片上的「重试」：把第 `failed_idx` 行所在这一轮的用户消息原样再发一遍。
     pub(crate) fn retry_turn(&mut self, failed_idx: usize, cx: &mut Context<Self>) {
         let idx = self.active;
+        if self.refuse_managed(idx, cx) {
+            return;
+        }
         let s = &self.sessions[idx];
         if s.busy {
             return;
@@ -4159,16 +4191,16 @@ impl ChatApp {
         // 和磁盘恢复的会话同一套：不向内核 session/new，重放走本地日志
         child.restored = true;
         child.task = false;
+        // 托管子会话从建立起就在跑，侧栏显示运行点
+        child.busy = true;
         child.parent_token = Some(self.sessions[parent_idx].token);
         if !model.is_empty() {
             child.model_label = model.into();
         }
-        child.origin = self.sessions[parent_idx].meta.as_ref().map(|meta| SessionOrigin {
-            parent_id: meta.id.clone(),
-            role: agent,
-            call_id,
-            managed: true,
-        });
+        // 只读归属绝不能因为存储不可用 / 父会话还没建档就丢掉
+        let parent_id =
+            self.sessions[parent_idx].meta.as_ref().map(|meta| meta.id.clone()).unwrap_or_default();
+        child.origin = Some(SessionOrigin { parent_id, role: agent, call_id, managed: true });
         let idx = self.sessions.len();
         self.sessions.push(child);
         // 首条任务气泡也在内存里摆好（落盘的重放路径只补日志）
@@ -4179,6 +4211,38 @@ impl ChatApp {
         });
         self.ensure_log(idx);
         self.persist(idx, Record::user(prompt));
+        cx.notify();
+    }
+
+    /// 托管子会话收到新一轮指令：取消归档、恢复运行态，指令落成它的用户气泡。
+    fn resume_managed_child(&mut self, idx: usize, prompt: String, cx: &mut Context<Self>) {
+        if !self.sessions[idx].is_agent_managed() {
+            return;
+        }
+        let mut unarchived = false;
+        if let Some(mut meta) = self.sessions[idx].meta.clone()
+            && meta.archived
+        {
+            meta.archived = false;
+            if let Some(store) = &self.store
+                && let Err(err) = store.save_meta(&meta)
+            {
+                self.toast(Notification::error(format!("保存会话失败：{err}")), cx);
+            }
+            self.sessions[idx].meta = Some(meta);
+            unarchived = true;
+        }
+        let s = &mut self.sessions[idx];
+        s.busy = true;
+        s.transcript.push(crate::model::ChatItem::User {
+            text: prompt.as_str().into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        self.persist(idx, Record::user(prompt));
+        if unarchived {
+            self.sync_sidebar(cx);
+        }
         cx.notify();
     }
 
@@ -4394,6 +4458,21 @@ impl ChatApp {
                 {
                     self.add_managed_child(&key, &kind, parent_idx, created, cx);
                 }
+                // 子会话续发一轮：取消归档、恢复运行态，并把这条指令记成它的用户气泡
+                let child_prompted = match &event {
+                    KernelEvent::ChildSessionPrompted { child_session_id, prompt } => {
+                        Some((child_session_id.clone(), prompt.clone()))
+                    }
+                    _ => None,
+                };
+                if let Some((child_id, prompt)) = child_prompted
+                    && let Some(child_idx) = self
+                        .sessions
+                        .iter()
+                        .position(|s| s.acp_id.as_deref() == Some(child_id.as_str()))
+                {
+                    self.resume_managed_child(child_idx, prompt, cx);
+                }
                 // 会话级事件：Started 按令牌认领，其余按 sessionId
                 let idx = match &event {
                     KernelEvent::Started { token, .. } => {
@@ -4406,9 +4485,16 @@ impl ChatApp {
                     }),
                 };
                 if let Some(idx) = idx {
-                    // 托管子会话结束：自动归档（正在看也不换走，卡片还能点回来）
-                    if matches!(&event, KernelEvent::ChildSessionClosed { .. }) {
-                        self.archive_managed_child(idx, cx);
+                    // 托管子会话一轮结束：事件是按父会话发的，归档要找到子会话自己
+                    if let KernelEvent::ChildSessionClosed { child_session_id, .. } = &event
+                        && let Some(child_idx) = self
+                            .sessions
+                            .iter()
+                            .position(|s| s.acp_id.as_deref() == Some(child_session_id.as_str()))
+                    {
+                        self.sessions[child_idx].busy = false;
+                        self.sessions[child_idx].flush_stream();
+                        self.archive_managed_child(child_idx, cx);
                     }
                     if !self.sessions[idx].history_loaded
                         && self.sessions[idx].display_snapshot.is_some()

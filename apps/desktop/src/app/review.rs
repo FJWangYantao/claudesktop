@@ -195,6 +195,9 @@ impl ChatApp {
     /// 改动卡片上的「撤回」/「恢复」：不打开审查页，把这一轮能撤回的文件整个撤回（`undo`）或全部恢复。
     /// 走审查页同一套写盘和记日志（[`Self::set_reverted`]），所以之后在审查页里还能逐块改。
     pub(super) fn undo_turn(&mut self, item: usize, undo: bool, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         let was_open = self.review_open();
         self.open_review(item, cx);
         if !self.review_open() {

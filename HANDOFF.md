@@ -477,6 +477,14 @@
   （内置内核会顺带删掉子会话状态），异步线程靠 `Inner.me` 弱引用拿 `Arc`，别改成强引用（循环）。
   桌面端：子会话 `restored = true` 不向内核 session/new，冷回收跳过托管子会话，父会话还有未结束
   子会话时不能休眠；删父会话要连带删子会话，否则侧栏里它们没有父行可挂、直接消失。
+- **子会话终态只发一次，闸门是 `RunRecord.running` 的 CAS**（2026-11-28）：`finish_child` /
+  `cancel_child_runs` / `task_close` 都会收尾，用 `std::mem::replace(&mut run.running, false)`
+  判断这一轮是否已经报过；谁先抢到谁发 `SubagentFinished` + `ChildSessionClosed`，后来者只改
+  内存不补事件（重复发会让桌面归档 / 卡片状态错乱）。由此：①`task_close` 关空闲子会话只释放、
+  不能把已报的 Completed 改写成 Cancelled；②主轮取消时 `task_wait` 每轮循环都要看取消标志，
+  否则会阻塞到 600 秒超时；③配额（同时 4 / 累计 12）必须在插入子会话的那把写锁里查，否则同一轮
+  并行的 `task` 会一起挤过；④`ChildSessionClosed` 路由在父会话上，桌面要按 `child_session_id`
+  找子会话，不能拿事件的路由会话当子会话。
 - **`max_tokens` 必须按模型下发，别再全局写死**（2026-11-28）：magpie `/v1/models` 的 99/100 个模型都带精确的 `max_output_tokens`（`auto/deepseek-v4.1-flash` 是 200,000，`...-flash-fast` 只有 32,768，`nemotron-3.5-lightning-free` 是 4,096），原来 `ModelInfo` 只解析窗口、`anthropic.rs` 硬编码 16,384，把 200K 的模型砍到 1/12（思考一长就「空回复 / 额度耗尽」），反向写死 64K 又会打爆 4K 的模型。现在 `parse_model_list` 同时取窗口和输出上限（`max_output_tokens` / `max_completion_tokens` / `output_token_limit` / `max_output` / `max_tokens` / OpenRouter 的 `top_provider`），`ProviderProfile::max_output_tokens` → `Kernel::set_max_output_tokens` → `run_steps` 里按 `(模型, 上限, 档位)` 造 provider。优先级：用户显式 `params.max_tokens` > 端点上报 > `fallback_max_tokens` 家族表 > `clamp_to_window` 夹紧（输入 × 1.1 + 1024 的余量，至少 4K），所以 `grok-4.7`（窗口 = 上限）不会每轮 400。模型列表拿到的三个入口（`start_fetch_models` / 批量获取 / `magpie_bootstrap`）都要同步调用两个 setter，只推窗口会让输出上限一直走兜底。**只有 Anthropic 协议自动下发推导值**（它必填）；OpenAI 兼容 / Responses 在用户没设 `params.max_tokens` 时**不发这个字段**——推理模型只认 `max_completion_tokens`，硬塞会 400。
 - **网关日志只看 HTTP 状态会漏掉流内错误**（2026-11-28）：三种协议的 SSE 错误都是 `status: 200` + 事件里带 `error`（OpenAI 顶层、Responses 的 `response.failed`、Anthropic 的 `type: "error"`），`StreamStats` 现在把它回填进 `RequestLog.error`，状态码保持原样。Responses 还有不带 `error` 包的扁平 `{"type":"error"}`；流末最后一行可能没有换行（上游直接断），结束前要 `flush` 一次。排查「全 200 但实际报错」要先看 `error` 字段。
 - **自动模式的子会话没有 `ask_user`**（2026-11-28）：`denial_text` / `FAILED` / `denials_give_up` 都让模型「去问用户」，子会话照着做只会拿到「未知工具」。按 `is_subagent(session)` 换成 `denial_text_subagent` / `FAILED_SUBAGENT`，要求它换只读路子或停下回报主会话。

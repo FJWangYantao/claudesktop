@@ -63,6 +63,9 @@ impl ChatApp {
     /// 还没建立的会话等 Started 时再交给内核
     pub(crate) fn choose_mode(&mut self, i: usize, cx: &mut Context<Self>) {
         let idx = self.active;
+        if self.refuse_managed(idx, cx) {
+            return;
+        }
         let Some(mode) = self.sessions[idx].modes.get(i).map(|m| m.id.clone()) else {
             return;
         };
@@ -117,6 +120,9 @@ impl ChatApp {
     /// 模型菜单底栏里选了一档：只作用于**这个会话**，不动设置文件里的档案。
     /// 已建立的内核会话下一轮请求起生效；还没建立的等 `Started` 再补（`flush_pending_thinking`）。
     pub(crate) fn choose_thinking(&mut self, level: Option<ThinkingLevel>, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         let kernel = self.session_kernel(self.active);
         let s = &mut self.sessions[self.active];
         s.thinking = level;
@@ -135,6 +141,9 @@ impl ChatApp {
     /// ACP 会话在模型菜单底栏里选了一档思考强度：原生 `thought_level` 或思考型 `modes`
     /// 都由内核自己挑通道，这里只管把选中的值交给它并乐观更新界面。
     pub(crate) fn choose_acp_thinking(&mut self, value: String, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         let kernel = self.session_kernel(self.active);
         let s = &mut self.sessions[self.active];
         let Some(index) = s.config_options.iter().position(claudesktop_core::is_selectable_thought)
@@ -172,6 +181,9 @@ impl ChatApp {
     /// 聊天会话的「联网」开关（输入框工具栏的 chip）：会话级，下一轮开头生效。
     /// 已建立的内核会话立刻交给内核；还没建立的等 `Started` 再补（`flush_pending_web`）。
     pub(crate) fn toggle_web(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.refuse_managed(self.active, cx) {
+            return;
+        }
         let kernel = self.session_kernel(self.active);
         let s = &mut self.sessions[self.active];
         if !s.is_chat() {

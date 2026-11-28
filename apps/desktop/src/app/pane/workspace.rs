@@ -798,7 +798,9 @@ impl ChatApp {
     ) -> AnyElement {
         // 这一段里 `self.session()` 指向这块 pane 的会话（画完还原）
         self.with_active(token, |app| {
-            let composer = if focused {
+            // 托管子会话只读：不聚焦也画只读底条，也不接拖拽文件
+            let managed = app.session().is_agent_managed();
+            let composer = if focused || managed {
                 app.reading_column(div().pb_4().pt_2()).child(app.render_composer(window, cx))
             } else {
                 app.reading_column(div().pb_4().pt_2())
@@ -812,7 +814,8 @@ impl ChatApp {
                 .when(app.session().has_user_message(), |d| d.bg(rgb(PAPER)))
                 .child(app.content_slot_with(content))
                 .when(!app.settings_open, |d| d.child(composer));
-            body.when(!app.settings_open, |d| app.with_file_drop(d, cx)).into_any_element()
+            body.when(!app.settings_open && !managed, |d| app.with_file_drop(d, cx))
+                .into_any_element()
         })
     }
 }

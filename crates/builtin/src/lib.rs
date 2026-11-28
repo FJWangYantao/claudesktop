@@ -400,8 +400,6 @@ struct SessionState {
     tools_tokens: u64,
     /// 进行中的一轮的取消标志。子会话也有自己的标志，可单独取消。
     turn: Option<Arc<AtomicBool>>,
-    /// 子会话所属的主轮，用来区分取消后立即发起的新一轮。
-    parent_turn: Option<Arc<AtomicBool>>,
     /// 子会话在决定收尾时关掉插话入口，避免刚接受的指令被丢在队列里。
     accepts_subagent_input: bool,
     /// 第几轮（每发一条消息、每次手动压缩加一；子会话沿用主会话的）：用量网关的日志按它把请求归到轮
@@ -1677,7 +1675,6 @@ impl BuiltinKernel {
             measured: None,
             tools_tokens: 0,
             turn: None,
-            parent_turn: None,
             accepts_subagent_input: false,
             turns: 0,
             agent: None,

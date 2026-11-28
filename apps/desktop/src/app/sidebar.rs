@@ -451,7 +451,7 @@ impl ChatApp {
         };
         let keep = |i: usize| {
             let s = &self.sessions[i];
-            i == self.active || s.busy || s.unread
+            i == self.active || s.busy || s.unread || self.has_managed_child(i)
         };
         for (g, SessionGroup { key, name, dir, members }) in groups.into_iter().enumerate() {
             let group_name = name.clone();
@@ -1181,20 +1181,24 @@ impl ChatApp {
             let mut nested = Vec::with_capacity(members.len());
             for i in members {
                 nested.push(i);
-                let parent = &self.sessions[i];
-                let parent_id = parent.meta.as_ref().map(|m| m.id.as_str());
-                nested.extend((0..self.sessions.len()).filter(|&child| {
-                    let s = &self.sessions[child];
-                    s.is_agent_managed()
-                        && !s.meta.as_ref().is_some_and(|m| m.archived)
-                        && (s.parent_token == Some(parent.token)
-                            || parent_id.is_some_and(|id| {
-                                s.origin.as_ref().is_some_and(|o| o.parent_id == id)
-                            }))
-                }));
+                nested.extend(
+                    (0..self.sessions.len()).filter(|&child| self.managed_child_of(child, i)),
+                );
             }
             group.members = nested;
         }
+    }
+
+    /// `child` 是不是挂在 `parent` 下面、还没归档的托管子会话
+    /// （重启前后两种关联都要认，见 [`Session::is_managed_child_of`]）。
+    fn managed_child_of(&self, child: usize, parent: usize) -> bool {
+        self.sessions[child].is_managed_child_of(&self.sessions[parent])
+    }
+
+    /// 父会话被收进「显示其余 N 个」时，它下面的子会话会跟着消失：
+    /// 有没归档的托管子会话的父行永远列出来。
+    fn has_managed_child(&self, parent: usize) -> bool {
+        (0..self.sessions.len()).any(|child| self.managed_child_of(child, parent))
     }
 
     /// 侧栏此刻是不是「按项目」组织（聊天空间没有工作目录，永远是按时间）。
@@ -1724,6 +1728,8 @@ impl ChatApp {
         }
         let kernel = self.session_kernel(idx);
         let parent_token = self.sessions[idx].token;
+        // 重启后的子会话运行期父链接可能没回填，删的时候同时认磁盘上的 parent_id
+        let parent_meta_id = self.sessions[idx].meta.as_ref().map(|m| m.id.clone());
         let s = &mut self.sessions[idx];
         s.cancel_pending_permissions(kernel.as_ref());
         s.cancel_token += 1;
@@ -1753,7 +1759,13 @@ impl ChatApp {
         let children: Vec<u64> = self
             .sessions
             .iter()
-            .filter(|s| s.is_agent_managed() && s.parent_token == Some(parent_token))
+            .filter(|s| {
+                s.is_agent_managed()
+                    && (s.parent_token == Some(parent_token)
+                        || parent_meta_id
+                            .as_deref()
+                            .is_some_and(|id| s.origin.as_ref().is_some_and(|o| o.parent_id == id)))
+            })
             .map(|s| s.token)
             .collect();
         for token in children {

@@ -622,12 +622,21 @@ impl ChatApp {
     /// 打开当前会话里某个子任务的详情页。
     pub(super) fn open_task(&mut self, task: String, cx: &mut Context<Self>) {
         let active = self.active;
-        // 托管子会话是独立的一等会话：卡片直接切过去看（只读，输入框换成返回链接）
-        if let Some(child) = self.sessions[active].subagents.get(&task).map(|r| r.child_id.clone())
-            && !child.is_empty()
-            && let Some(idx) =
-                self.sessions.iter().position(|s| s.acp_id.as_deref() == Some(child.as_ref()))
-        {
+        // 托管子会话是独立的一等会话：卡片直接切过去看（只读，输入框换成返回链接）。
+        // 运行中按内核会话 ID 认；重启后的磁盘占位没有 acp_id，按 (父会话 ID, 调用 ID) 认
+        let child = self.sessions[active].subagents.get(&task).map(|r| r.child_id.clone());
+        let parent_id = self.sessions[active].meta.as_ref().map(|m| m.id.clone());
+        let child = self.sessions.iter().position(|s| {
+            let by_id = child.as_ref().is_some_and(|child| {
+                !child.is_empty() && s.acp_id.as_deref() == Some(child.as_ref())
+            });
+            let by_origin = s.origin.as_ref().is_some_and(|origin| {
+                origin.call_id == task
+                    && parent_id.as_deref().is_some_and(|id| origin.parent_id == id)
+            });
+            by_id || by_origin
+        });
+        if let Some(idx) = child {
             self.sessions[active].next_subagent_view = None;
             self.activate_session(idx, cx);
             return;
@@ -863,7 +872,10 @@ impl ChatApp {
         let tokens = task_token_meta(run, running);
 
         let mut actions = div().h_flex().gap_1().flex_shrink_0();
-        if running
+        // 托管子会话（新 `task`）由主会话管理，旧详情页不再给停止 / 重试 / 追加指令
+        let managed = !run.child_id.is_empty();
+        if !managed
+            && running
             && self
                 .session_kernel(active)
                 .zip(s.acp_id.as_deref())
@@ -887,7 +899,7 @@ impl ChatApp {
         }
         let builtin = s.kernel == KernelChoice::Builtin && !run.prompt.is_empty();
         let idle = !s.busy && !s.stopping && !s.kernel_rewinding && s.pending_subagent.is_none();
-        if builtin && !running && idle {
+        if builtin && !managed && !running && idle {
             let task = task.to_owned();
             actions =
                 actions.child(Self::text_button("retry-subagent", "重试", false).small().on_click(
@@ -901,7 +913,7 @@ impl ChatApp {
                     }),
                 ));
         }
-        if builtin && (running || idle) {
+        if builtin && !managed && (running || idle) {
             let task = task.to_owned();
             let label = if running { "追加指令" } else { "继续" };
             actions = actions.child(
