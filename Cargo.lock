@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "claudesktop"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "claudesktop-builtin"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "claudesktop-core"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
