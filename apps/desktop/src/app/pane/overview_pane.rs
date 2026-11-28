@@ -289,7 +289,7 @@ impl ChatApp {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_pane(PaneKind::Plan, window, cx);
                 }));
-            card_box().child(head).child(Self::render_plan(&plan_rows, false))
+            card_box().child(head).child(Self::render_plan_rows(&plan_rows))
         });
 
         // ---------- 卡 3：Outputs / 本轮已改文件卡（改过文件才长出来，点哪行跳哪个 Diff） ----------

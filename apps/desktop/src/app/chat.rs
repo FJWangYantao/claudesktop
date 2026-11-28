@@ -1855,6 +1855,11 @@ impl ChatApp {
             .children(rows.iter().map(plan_row))
     }
 
+    /// 纯步骤列表（不带外框和标题），供概览卡等自带外壳的容器复用。
+    pub(super) fn render_plan_rows(rows: &[PlanRow]) -> Div {
+        div().v_flex().gap_1().children(rows.iter().map(plan_row))
+    }
+
     /// 输入框上方钉着的计划（进行中的一轮才有）：最多露出 [`PINNED_PLAN_ROWS`] 条，
     /// 窗口跟着正在做的那一项走；点标题收成一行（只显示进度和当前项）。
     pub(super) fn render_pinned_plan(&self, cx: &mut Context<Self>) -> Option<Div> {

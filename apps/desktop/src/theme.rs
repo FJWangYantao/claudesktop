@@ -1007,8 +1007,8 @@ pub const FORM_W: Pixels = px(720.);
 pub const SETTINGS_NAV_W: Rems = rems(11.);
 /// 侧栏默认宽度（Kimi 264px，可拖拽调整）
 pub const SIDEBAR_W: Rems = rems(16.5);
-/// 右侧辅助面板默认宽度（Kimi 460px，可拖拽调整）
-pub const PANEL_DEFAULT_W: Rems = rems(28.75);
+/// 右侧辅助面板默认宽度（320px，可拖拽调整）
+pub const PANEL_DEFAULT_W: Rems = rems(20.);
 /// 右侧文件树宽度（Kimi 224px）
 pub const FILE_TREE_W: Rems = rems(14.);
 /// 输入卡片外圆角（Kimi 32px 超椭圆的圆角近似：26px）
@@ -1182,7 +1182,7 @@ mod tests {
         // 放大后侧栏、导航、顶栏跟着变宽变高
         assert_eq!(as_rems(SIDEBAR_W).to_pixels(rem), px(264. * scale));
         assert_eq!(as_rems(SETTINGS_NAV_W).to_pixels(rem), px(176. * scale));
-        assert_eq!(as_rems(PANEL_DEFAULT_W).to_pixels(rem), px(460. * scale));
+        assert_eq!(as_rems(PANEL_DEFAULT_W).to_pixels(rem), px(320. * scale));
         // 阅读列是 measure：不跟字号走（一行字数的量纲不变）
         assert_eq!(READING_W, px(760.));
         assert_eq!(READING_WIDE_W, px(920.));

@@ -110,6 +110,8 @@
 
 ## UI / gpui
 
+- **概览卡里嵌计划卡会画出双层框**（2026-11-28）：`ChatApp::render_plan` 自己带 `rounded_xl + border + CARD` 外壳和「计划 N/M」标题，`overview_pane` 的 `card_box()` 也有一层，于是同一条计划出现两层边框、两个标题。共用外壳的容器改用 `render_plan_rows`（纯步骤列表，`gap_1` + 每行 `plan_row`），对话流和计划 Pane 仍用 `render_plan`。
+- **改右侧栏默认宽度后老用户看不到变化**（2026-11-28）：`workspace.rs` 启动时优先读 `<数据目录>/layout.json` 里的 `right_dock.size`，存过 460 就不会再跑 `right_dock_w()`。`PANEL_DEFAULT_W` 从 `rems(28.75)`(460px) 收到 `rems(20.)`(320px) 后，验默认值要删 `layout.json` 或走「重置工作区布局」；不要为此升 `persist.rs` 的 `LAYOUT_SCHEMA_VERSION`（会连用户所有分屏和弹出窗存档一起清掉）。
 - **侧栏覆盖层不能拿窗口坐标直接当绝对定位 `top/left`**：全局顶栏 `chrome_bar` 独立占顶部 `CHROME_H` 后，主体 `h_flex` 容器的原点在 `(0, CHROME_H)`。`SidebarSpinners` 若按 `prepaint` 记下的窗口坐标去摆 `div().absolute().top(clip.origin.y)`，会把 `CHROME_H` 再加一遍（往下偏约 48px）。现改由 `SidebarSpinners` 在 `canvas` 的 `paint` 阶段直接用窗口坐标绘制闪烁圆点（`motion::paint_pulse_dot`），并在 `prepaint` 取数、同时按侧栏开合滑移量 `slide_dx` 裁切平移，既消除了顶栏高度偏移也省掉了 `render` 时的 1 帧滞后。
 - **命令运行中的双块 / 扫光跳帧**（2026-11-27）：原先在绘制阶段记时，下一拍却在绘制前检查 14ms 门槛。60Hz 下，前一帧从回调到画出动画若用了 3ms，下一拍只过去约 13.7ms，就再等一拍。现由 `wait_for_tick` 在发出通知时更新 `LAST_LOOP_TICK`，正文、侧栏和并排面板的绘制都不改这个时刻。真实 PowerShell + 隐藏窗口的两对对照，持续输出时绘制间隔 p95 从 32.1–35.2ms 降到 17.8–18.3ms（`.claudesktop/bench/command-frame-1127/native-summary.json`）。
 - **`Reveal` 必须一直挂着，自动收起不能播弹簧**（2026-11-24）：只在 `reveal < 1.0` 时包 `Reveal`，展开期间它的高度从没量过（`height == None`），一收起第一帧按 0 排，整页塌一下再弹回。列表里 `layout.member` 的行一律挂 `Reveal::new(..)`，进度 1.0 也挂。反过来，自动收起（新行涌入、正文到达、`apply_event`）得走 `reveal_progress_when(.., animate=false)`（内部 `Spring::with_travel(false)`，直接落位、不请求帧），否则每出一行列表高度都一涨一缩。只有用户点过的组（`Session::animated_group`）才播。

@@ -27,7 +27,7 @@ use std::time::Duration;
 /// 拖分割条时 `LayoutChanged` 每帧都来，写盘要防抖（和滚轮落定一个量级）。
 const LAYOUT_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
-/// 右侧那一列的默认宽度：沿用原来辅助面板的 460px（`PANEL_DEFAULT_W`），
+/// 右侧那一列的默认宽度：取辅助面板的 320px（`PANEL_DEFAULT_W`），
 /// 换算成像素是因为 dock 的尺寸不跟字号缩放走。
 fn right_dock_w(window: &Window) -> Pixels {
     crate::theme::PANEL_DEFAULT_W.to_pixels(window.rem_size())
