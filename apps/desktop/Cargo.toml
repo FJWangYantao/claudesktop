@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [features]
 headless-screenshot = ["gpui-screenshot/test-support", "gpui-platform-screenshot/test-support"]
+parallel-trace = []
 
 [dependencies]
 gpui-kit = { workspace = true }

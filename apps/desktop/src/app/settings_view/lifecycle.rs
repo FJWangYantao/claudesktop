@@ -84,6 +84,9 @@ impl ChatApp {
         self.settings_form
             .subagent_model
             .update(cx, |state, cx| state.set_value(s.subagent_model.clone(), window, cx));
+        self.settings_form.subagent_concurrency.update(cx, |state, cx| {
+            state.set_value(s.subagent_concurrency.to_string(), window, cx);
+        });
         // 聊天空间的一组（模型 / 默认联网 / 聊天说明文件）
         self.settings_form.chat_web = s.chat.web;
         self.settings_form

@@ -9,7 +9,7 @@ gpui-kit 0.7.3 的基础组件层（Markdown 的 `TextView`、表格、列表都
 删了 `.cargo-ok` / `.cargo_vcs_info.json` / `Cargo.toml.orig` / `benches/` / `tests/`，并把清单里
 对应的 `[[test]]` / `[[bench]]` 条目一并去掉，否则 `cargo` 会去找不存在的文件。
 
-**当前有三处改动**（`grep -rn "claudesktop patch" vendor/gpui-base/` 核对）：
+**当前有四处改动**（`grep -rn "claudesktop patch" vendor/gpui-base/` 核对）：
 
 - **Dock 跨窗原语**（`src/dock/dock_area.rs`）：给 `crate::dock` 补三样宿主需要、上游没给的东西，
   撑起「拖出成独立窗 / 再吸回原处」：`DockArea::detach_panel`（活着剥离，返回值就是面板句柄，
@@ -22,6 +22,9 @@ gpui-kit 0.7.3 的基础组件层（Markdown 的 `TextView`、表格、列表都
   `HitboxId::placeholder` 之类 API 不一致，约 1600 条既有错误），所以 `cargo test -p gpui-base`
   跑不起来，`dock` 的新用例只是随源码放着，验证靠桌面端那边。
 
+- **Dock 临时隐藏**（`src/dock/dock_area.rs`）：`set_hidden_dock` 让设置页临时让出右侧空间，
+  同时停用其中显示的面板，包括最大化的面板。清除隐藏后沿用原来的展开状态、宽度和选中项，
+  期间无需发送布局变更事件或改写保存的布局。
 - **光标滑行**（`src/input/base/smooth_caret.rs`，新文件；接线在 `src/input/base/element.rs` 的 `paint`
   与 `src/input/base/state.rs` 的 `smooth_caret_frame`）：光标换位置时用 100ms 从旧位置滑过去，
   曲线 `cubic-bezier(0.22, 0.90, 0.36, 1)`（二分反解 `x(t)`）；路过的位置对齐设备像素，`paint_quad` 留 1px 圆角，

@@ -589,6 +589,27 @@ pub fn rgb(color: Color) -> Rgba {
     gpui_kit::rgb(pick(palette(), color, is_dark()))
 }
 
+/// 用量图按模型着色，浅色和深色用相同色相。
+pub fn usage_model_color(index: usize) -> Rgba {
+    const SERIES: [Shade; 8] = [
+        s(0x4D77BC, 0x86AAF0),
+        s(0xBD6547, 0xEB9C7C),
+        s(0x3E876D, 0x78C9AA),
+        s(0x8660AD, 0xBEA0E8),
+        s(0xA47730, 0xE6BC6D),
+        s(0xB65E83, 0xE398BA),
+        s(0x3E8399, 0x7CC0D7),
+        s(0x727F42, 0xBCCB87),
+    ];
+    let dark = is_dark();
+    if let Some(shade) = SERIES.get(index) {
+        return gpui_kit::rgb(if dark { shade.dark } else { shade.light });
+    }
+    // 模型更多时沿色环分散取色，避免直接复用前八种颜色。
+    let hue = (index as f32 * 0.618_034).fract();
+    gpui_kit::hsla(hue, 0.52, if dark { 0.64 } else { 0.40 }, 1.).into()
+}
+
 /// 同一个颜色加一层透明度（0..1）：只用在「状态色描边」「光晕」这类不该抢前景的地方。
 pub fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: color.a * alpha, ..color }

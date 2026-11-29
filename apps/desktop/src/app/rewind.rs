@@ -18,6 +18,7 @@ use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::base::PopoverState;
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -172,6 +173,10 @@ impl ChatApp {
             return;
         }
         let conversation = conversation && p.conversation;
+        if s.subagents.values().any(|run| run.background && run.outcome.is_none()) {
+            self.toast(Notification::error("等待运行中的子任务结束后再回退"), cx);
+            return;
+        }
         let overwrite = std::mem::take(&mut self.rewind_overwrite);
         let (Some(store), Some(id)) = (self.store.clone(), s.meta.as_ref().map(|m| m.id.clone()))
         else {

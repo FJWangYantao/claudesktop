@@ -3,6 +3,8 @@
 use crate::provider::{ChatMessage, ContentPart, FunctionCall, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -149,6 +151,15 @@ fn decode(bytes: &[u8], session: &str, generation: u64) -> anyhow::Result<Vec<Ch
     Ok(snapshot.messages.into_iter().map(MessageSnapshot::into_message).collect())
 }
 
+/// 子会话标识包含路径分隔符，快照文件名仍只占一个路径组件。
+fn snapshot_key(session: &str) -> Cow<'_, str> {
+    if session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        Cow::Borrowed(session)
+    } else {
+        Cow::Owned(format!("~{:x}", Sha256::digest(session.as_bytes())))
+    }
+}
+
 pub(crate) fn write(
     root: &Path,
     session: &str,
@@ -158,7 +169,7 @@ pub(crate) fn write(
     let snapshot =
         Snapshot { version: VERSION, session, generation, messages: SnapshotMessages(messages) };
     std::fs::create_dir_all(root)?;
-    let base = format!("{session}-{generation}");
+    let base = format!("{}-{generation}", snapshot_key(session));
     let final_path = root.join(format!("{base}.json"));
     let temporary_path = root.join(format!("{base}.tmp"));
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary_path)?;
@@ -375,7 +386,7 @@ impl super::Inner {
             };
             if state.turn.is_some()
                 || state.history_activity != 0
-                || state.agent.is_some()
+                || state.subagents.values().any(|run| run.running)
                 || !matches!(&state.history_storage, super::HistoryStorage::Resident)
                 || super::bgtasks::has_running(self.kernel_id, session)
             {
@@ -467,18 +478,23 @@ impl super::Inner {
     }
 
     pub(crate) fn close_history(&self, session: &str) {
-        let state = self.sessions.lock().unwrap().remove(session);
-        if let Some(flag) = state.as_ref().and_then(|state| state.turn.as_ref()) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let (Some(state), Some(root)) = (state, self.hibernation_dir.clone()) else {
-            return;
+        self.close_histories([session]);
+    }
+
+    pub(crate) fn close_histories<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
+        let states = {
+            let mut sessions = self.sessions.lock().unwrap();
+            ids.into_iter()
+                .filter_map(|id| {
+                    let state = sessions.remove(id)?;
+                    if let Some(flag) = &state.turn {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Some((id.to_owned(), state))
+                })
+                .collect()
         };
-        let session = session.to_string();
-        std::thread::spawn(move || {
-            let _guard = state.history_io.lock().unwrap();
-            remove_session_files(&root, &session);
-        });
+        cleanup_history(states, self.hibernation_dir.clone());
     }
 
     pub(crate) fn shutdown_history(&self) {
@@ -491,17 +507,23 @@ fn cleanup_history(states: Vec<(String, super::SessionState)>, root: Option<Path
     let Some(root) = root else {
         return;
     };
+    if states.is_empty() {
+        return;
+    }
     std::thread::spawn(move || {
         for (session, state) in states {
             let _guard = state.history_io.lock().unwrap();
             remove_storage(&state.history_storage);
-            remove_session_files(&root, &session);
+            // 子任务标识只分配一次，保留已提交的快照路径就能清理，无需遍历目录。
+            if state.agent.is_none() {
+                remove_session_files(&root, &session);
+            }
         }
     });
 }
 
 fn remove_session_files(root: &Path, session: &str) {
-    let prefix = format!("{session}-");
+    let prefix = format!("{}-", snapshot_key(session));
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };

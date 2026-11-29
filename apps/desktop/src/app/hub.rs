@@ -50,6 +50,8 @@ pub(crate) enum HubEvent {
     BgTasksChanged,
     /// 主题或字号变了（Pane 里的自绘元素要重算尺寸）
     ThemeOrFontChanged,
+    /// 右侧概览的卡片顺序或预览高度变了。
+    OverviewLayoutChanged,
     /// 主窗上有浮层（命令面板 / 设置 / 对话框 / Popover）开合了。
     /// `BrowserPane` 的遮挡保护靠它决定要不要先把 WebView2 藏起来贴占位帧。
     OverlayVisibilityChanged(bool),
@@ -164,6 +166,7 @@ impl super::ChatApp {
     /// （以前每帧 clone 一次 `Settings` 再重建一遍 `Vec<SessionSummary>` + 每个 `PathBuf`，
     /// 100 个会话就是每帧几百次分配）。浮层只有一个 bool，顺手比掉。
     pub(super) fn sync_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _trace = crate::parallel_trace::span("hub_sync", "");
         // 改动 Pane 的 badge 也要在面板收起时跟上（它不渲染就不会自己刷新）
         self.refresh_changed_file_count();
         let active = self.session().token;

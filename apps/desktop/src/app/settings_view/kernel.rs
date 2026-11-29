@@ -35,6 +35,12 @@ impl ChatApp {
                                 .w(rems(20.))
                                 .child(Input::new(&f.subagent_model).small().cleanable(true)),
                         ),
+                        setting_row(
+                            "子任务并发上限",
+                            div()
+                                .w(NUMBER_INPUT_W)
+                                .child(NumberInput::new(&f.subagent_concurrency).small()),
+                        ),
                     ]),
                 )
                 .gap_2(),

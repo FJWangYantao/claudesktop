@@ -33,6 +33,12 @@ const PAGE_ROWS: usize = 20;
 /// 视口上下各多排这么远（滚得快时边上不露白）
 const OVERSCAN: Pixels = px(200.);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestRange {
+    All,
+    Since(u64),
+}
+
 /// 「请求」页签的状态。
 #[derive(Default)]
 pub(super) struct RequestsView {
@@ -40,8 +46,8 @@ pub(super) struct RequestsView {
     logs: Option<Vec<RequestLog>>,
     groups: Groups,
     cursor: LogCursor,
-    /// 读的是哪个时间范围（`overview_range`）
-    loaded_range: Option<usize>,
+    /// 读到的范围。用起始零点作键，跨天后同一个档位也需要补读。
+    loaded_range: Option<RequestRange>,
     loading: Option<Task<()>>,
     needs_reload: bool,
     reload_timer: Option<Task<()>>,
@@ -202,7 +208,10 @@ impl ChatApp {
             return;
         }
         if self.requests_shown() {
-            if self.requests_view.hidden_since.is_some() {
+            let v = &self.requests_view;
+            if v.hidden_since.is_some()
+                || (!v.needs_reload && v.loaded_range.is_some_and(|r| r != self.request_range()))
+            {
                 self.sync_requests(cx);
             }
         } else if let Some((rows, bytes)) = self.requests_view.reclaim_hidden(Instant::now())
@@ -218,11 +227,33 @@ impl ChatApp {
         if !self.requests_shown() {
             return;
         }
+        let range = self.request_range();
         let v = &mut self.requests_view;
         v.hidden_since = None;
-        if v.loading.is_none() && (v.needs_reload || v.loaded_range != Some(self.overview_range)) {
+        if v.loading.is_none() && (v.needs_reload || v.loaded_range != Some(range)) {
             self.load_requests(false, cx);
         }
+    }
+
+    fn request_range(&self) -> RequestRange {
+        let days = if self.settings_open && self.settings_form.tab == super::usage_view::USAGE_TAB {
+            self.usage_range_days()
+        } else {
+            match self.overview_range {
+                1 => Some(30),
+                2 => Some(7),
+                _ => None,
+            }
+        };
+        days.map_or(RequestRange::All, |days| {
+            let now = super::now_ms();
+            RequestRange::Since(usage::range_start_ms(now, usage::local_offset_secs(), days))
+        })
+    }
+
+    fn loaded_requests(&self) -> Option<&[RequestLog]> {
+        let v = &self.requests_view;
+        if v.loaded_range == Some(self.request_range()) { v.logs.as_deref() } else { None }
     }
 
     /// 列表所在的整页滚动区：首页，或用量页。
@@ -231,6 +262,7 @@ impl ChatApp {
     }
 
     fn load_requests(&mut self, from_start: bool, cx: &mut Context<Self>) {
+        let range = self.request_range();
         let v = &mut self.requests_view;
         if v.loading.is_some() {
             return;
@@ -238,13 +270,10 @@ impl ChatApp {
         let Some(dir) = gateway::default_dir() else {
             return;
         };
-        let range = self.overview_range;
-        let days = match range {
-            1 => Some(30),
-            2 => Some(7),
-            _ => None,
+        let since = match range {
+            RequestRange::All => None,
+            RequestRange::Since(ms) => Some(ms),
         };
-        let since = days.map(|d: u64| super::now_ms().saturating_sub(d * 86_400_000));
         let cursor = if !from_start && v.loaded_range == Some(range) {
             v.cursor.clone()
         } else {
@@ -255,9 +284,10 @@ impl ChatApp {
             let update =
                 cx.background_executor().spawn(async move { cursor.read(&dir, since) }).await;
             let _ = this.update(cx, |app, cx| {
+                let current = app.request_range();
                 let v = &mut app.requests_view;
                 v.loading = None;
-                if app.overview_range != range {
+                if current != range {
                     v.needs_reload = true;
                     app.sync_requests(cx);
                     cx.notify();
@@ -353,7 +383,7 @@ impl ChatApp {
         self.requests_view = RequestsView {
             logs: Some(logs),
             groups,
-            loaded_range: Some(self.overview_range),
+            loaded_range: Some(self.request_range()),
             more: if all { n / PAGE_ROWS } else { 0 },
             ..Default::default()
         };
@@ -445,7 +475,7 @@ impl ChatApp {
         if !self.settings.usage_gateway {
             return None;
         }
-        let logs = self.requests_view.logs.as_deref()?;
+        let logs = self.loaded_requests()?;
         Some(self.derived_requests(logs, self.requests_view.day))
     }
 
@@ -461,7 +491,7 @@ impl ChatApp {
         }
         let v = &self.requests_view;
         v.window.borrow_mut().select_page(embedded);
-        let Some(logs) = v.logs.as_deref() else {
+        let Some(logs) = self.loaded_requests() else {
             return div()
                 .relative()
                 .child(ListWindow::measure_top(v.window.clone(), self.list_scroll().clone(), true))
@@ -1062,7 +1092,7 @@ mod tests {
         let key = ("session".into(), 1);
         let mut view = RequestsView {
             logs: Some(logs),
-            loaded_range: Some(2),
+            loaded_range: Some(RequestRange::Since(42)),
             day: Some(1),
             model: Some("example".into()),
             session: Some(7),
@@ -1080,7 +1110,7 @@ mod tests {
         assert!(view.window.borrow().heights.is_empty() && view.needs_reload);
         assert_eq!(
             (view.loaded_range, view.day, view.session, view.more),
-            (Some(2), Some(1), Some(7), 2)
+            (Some(RequestRange::Since(42)), Some(1), Some(7), 2)
         );
         assert_eq!(view.model.as_deref(), Some("example"));
         assert!(view.open.contains(&key));

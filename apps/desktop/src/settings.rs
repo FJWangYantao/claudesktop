@@ -491,6 +491,9 @@ pub struct Settings {
     /// 侧栏会话的人工顺序（会话 ID，按先后的显示顺序）：在侧栏里上下拖动会话排出来的。
     /// 不在这里的会话排在排过的后面（各自保持原来的先后）。「按最近活动排列」时不套用
     pub sidebar_order: Vec<String>,
+    /// 左栏各空间和分组方式、右栏概览的卡片顺序。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_group_order: BTreeMap<String, Vec<String>>,
     /// 启用了的插件（按插件名）；插件目录里新放进来的不在这里 = 停用，在设置页「插件」里打开
     pub plugins_enabled: Vec<String>,
     /// 自研内核一轮里最多请求模型的次数（工具循环上限，默认 200）；
@@ -539,6 +542,8 @@ pub struct Settings {
     pub suggest_model: String,
     /// 子任务（自研内核的 `task`）用的模型（同一端点）；空 = 跟主会话。插件角色自己写了模型的以角色为准
     pub subagent_model: String,
+    /// 单个父会话同时运行的子任务上限。
+    pub subagent_concurrency: usize,
     /// 一轮结束后让模型提炼「候选」记忆（只进设置页「待确认」，收下才落盘）。默认关：
     /// 每一轮都多一次请求
     pub memory_suggest: bool,
@@ -655,6 +660,7 @@ impl Default for Settings {
             sidebar_by_date: None,
             sidebar_folded: Vec::new(),
             sidebar_order: Vec::new(),
+            sidebar_group_order: BTreeMap::new(),
             plugins_enabled: Vec::new(),
             max_steps: claudesktop_builtin::DEFAULT_MAX_STEPS,
             usage_gateway: yes(),
@@ -674,6 +680,7 @@ impl Default for Settings {
             next_suggestion: false,
             suggest_model: String::new(),
             subagent_model: String::new(),
+            subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             memory_suggest: false,
             auto_mode: AutoModeSettings::default(),
             space: Space::default(),
@@ -807,10 +814,10 @@ impl SidebarGrouping {
 /// 两个目录路径是不是同一个项目：Windows 不区分大小写、斜杠方向混用、
 /// 末尾多一个斜杠、`\\?\` 前缀都会让同一个目录走出两个组，比较前先归一。
 pub fn same_project_path(a: &Path, b: &Path) -> bool {
-    project_path_key(a) == project_path_key(b)
+    a.as_os_str() == b.as_os_str() || project_path_key(a) == project_path_key(b)
 }
 
-fn project_path_key(p: &Path) -> String {
+pub(crate) fn project_path_key(p: &Path) -> String {
     let mut s = p.to_string_lossy().replace('/', "\\");
     // `\\?\D:\…` 和 `\\?\UNC\server\share` 是同一位置的另一种写法
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -1151,6 +1158,8 @@ impl Settings {
         s.max_steps = s
             .max_steps
             .clamp(claudesktop_builtin::MIN_MAX_STEPS, claudesktop_builtin::MAX_MAX_STEPS);
+        s.subagent_concurrency =
+            claudesktop_builtin::clamp_subagent_concurrency(s.subagent_concurrency);
         // 请求参数：老设置文件里的「思考预算」折算成档位（`thinking` 已经有了就不动，
         // 那说明是手改过的新格式）；服务端工具里认不得的名字丢掉（手写错的、以后版本删掉的）
         for profile in &mut s.builtin.profiles {
@@ -1367,6 +1376,7 @@ impl Settings {
         // 子任务用的模型（空 = 跟主会话）
         config.subagent_model =
             Some(self.subagent_model.trim().to_string()).filter(|m| !m.is_empty());
+        config.subagent_concurrency = self.subagent_concurrency;
         // 「自动」模式没配好时不出现（设置页保存时会拦住，这里再兜一次）
         config.auto_mode = self.auto_mode.to_config(p);
         // 聊天空间：模型（空 = 跟档案）、默认联网、聊天说明文件
@@ -1790,14 +1800,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 步数上限：旧设置文件缺这项时用默认 200；手改成越界的值读取时夹住；
-    /// 值原样进自研内核配置。
+    /// 内核运行上限在旧设置里取默认值，读取时夹住越界值，并传入自研内核配置。
     #[core::prelude::v1::test]
-    fn max_steps_default_clamp_and_roundtrip() {
+    fn builtin_limits_default_clamp_and_roundtrip() {
         let default = claudesktop_builtin::DEFAULT_MAX_STEPS;
         assert_eq!(default, 200);
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.max_steps, default);
+        assert_eq!(s.subagent_concurrency, 8);
 
         let dir = std::env::temp_dir().join(format!("claudesktop-steps-{}", std::process::id()));
         let path = dir.join("settings.json");
@@ -1807,16 +1817,22 @@ mod tests {
         s.builtin.current_mut().base_url = "http://x/v1".into();
         s.builtin.current_mut().model = "m".into();
         s.max_steps = 30;
+        s.subagent_concurrency = 12;
         s.save(&path).unwrap();
         let back = Settings::load(Some(&path)).0;
-        assert_eq!(back.max_steps, 30);
-        assert_eq!(back.builtin_config(PathBuf::from(".")).unwrap().max_steps, 30);
+        assert_eq!((back.max_steps, back.subagent_concurrency), (30, 12));
+        let config = back.builtin_config(PathBuf::from(".")).unwrap();
+        assert_eq!((config.max_steps, config.subagent_concurrency), (30, 12));
 
         // 手改坏了：0 抬到下限，天文数字压到上限
-        std::fs::write(&path, r#"{"max_steps":0}"#).unwrap();
-        assert_eq!(Settings::load(Some(&path)).0.max_steps, claudesktop_builtin::MIN_MAX_STEPS);
-        std::fs::write(&path, r#"{"max_steps":999999}"#).unwrap();
-        assert_eq!(Settings::load(Some(&path)).0.max_steps, claudesktop_builtin::MAX_MAX_STEPS);
+        std::fs::write(&path, r#"{"max_steps":0,"subagent_concurrency":0}"#).unwrap();
+        let low = Settings::load(Some(&path)).0;
+        assert_eq!(low.max_steps, claudesktop_builtin::MIN_MAX_STEPS);
+        assert_eq!(low.subagent_concurrency, claudesktop_builtin::MIN_SUBAGENT_CONCURRENCY);
+        std::fs::write(&path, r#"{"max_steps":999999,"subagent_concurrency":999999}"#).unwrap();
+        let high = Settings::load(Some(&path)).0;
+        assert_eq!(high.max_steps, claudesktop_builtin::MAX_MAX_STEPS);
+        assert_eq!(high.subagent_concurrency, claudesktop_builtin::MAX_SUBAGENT_CONCURRENCY);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

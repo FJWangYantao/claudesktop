@@ -26,6 +26,22 @@
   `CLAUDESKTOP_HIBERNATE_BENCH` 是仅截图构建可用的文件控制入口；采样按精确 PID，PB 峰值读 Windows 保存值，原始结果在 `.claudesktop/bench/`。
   界面回收 A/B 加 `--compare=display --mode=ab --sessions=50`（200 会话同理）；两边都开内核休眠，只切界面回收。长测可 `--resume` 复用已完成组。
 
+## 多会话、子代理与工具混合基线
+
+用包含本地控制接口的 Windows Release。脚本使用独立数据目录、隐藏窗口、回环上的 Anthropic 模拟端点和 stdio MCP 夹具。模型脚本在隔离工作区执行读文件、MCP 回显和固定的 shell 回显。
+
+```powershell
+node tools/parallel-bench.mjs --exe=D:/t3/release/claudesktop.exe --sessions=1,4,12 --children=4 --cold=200 --rounds=3
+```
+
+- 每轮重新启动实例，交替测试顺序。用 `--cold=1000 --sessions=12 --rounds=1` 单独检查历史规模，用 `--faults=1` 注入首次请求 429 并取消一条额外的流。
+- `.claudesktop/bench/parallel-*/summary.json` 保存构建哈希与汇总。每组保留请求和探针时序、主进程与进程树的资源采样及父子会话日志。退出后验证每条子代理终态唯一、报告归属正确。
+- `/health` 往返包含控制端、回环和主线程处理，是负载下的代理指标。首个请求到达由本地模型端点记录。两项都不能直接当成输入到绘制延迟。
+- 资源采样走 `hibernate-sample.ps1 -LiveTree`。独立记录主进程私有提交高水位、采样线程峰值和进程树私有提交采样峰值。短命工具进程可能落在采样间隙。
+- 分段诊断用 `cargo build --release -p claudesktop --features parallel-trace -j 1`，给压测传 `--trace=1`。此特性只编入桌面端探针，不启用截图依赖。探针按请求编号对齐控制口接收、GPUI 排队及处理；另记录内核事件、会话查找、日志和无头绘制。时间线在应用退出时写入 `trace.json`，`trace-summary.json` 列出最慢探针的重叠区间。嵌套区间不可相加，探针之外的耗时仍包含驱动调度和回环往返。普通构建不采样。
+- 调度对照在同一个诊断构建上交替使用 `--trace=1 --input=1 --event-budget-ms=0` 和 `--event-budget-ms=4`。4 ms 是应用默认值。消费到预算后在相邻事件之间让出一次调度，单个事件可以超过预算。
+- 输入驱动向已聚焦输入框的隐藏 HWND 投递带编号的 `WM_CHAR`。样本从投递到输入变化触发的离屏绘制完成，时间用微秒精度的 Windows UTC 对齐。原始记录在 `input.json`，仅把并发执行期间发出的探针计入汇总。投递与绘制之间可以有多条输入合入同一帧。
+
 ## 用量网关
 
 - 网关在 `crates/builtin/src/gateway.rs`：provider 经 `gateway::route` 发请求，开着（`ProviderConfig::gateway`）就转给本地网关、

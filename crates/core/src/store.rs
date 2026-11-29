@@ -245,6 +245,7 @@ impl Record {
                 | KernelEvent::AgentThoughtChunk { .. }
                 | KernelEvent::SteerInjected { .. }
                 | KernelEvent::BackgroundResumed { .. }
+                | KernelEvent::SubagentResumed { .. }
                 | KernelEvent::BackgroundExited { .. }
                 | KernelEvent::ToolCallStarted { .. }
                 | KernelEvent::ToolCallUpdated { .. }

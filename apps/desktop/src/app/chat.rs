@@ -353,6 +353,10 @@ pub(super) fn code_block_header(
 /// 计划的一条：完成的打勾、变淡；进行中的橙点、加粗；待办空心圈。
 /// 完成项不划线：删除线按拉丁字体的度量画，压在中文上偏低，像下划线。
 fn plan_row(row: &PlanRow) -> Div {
+    plan_step(row, false)
+}
+
+fn plan_step(row: &PlanRow, compact: bool) -> Div {
     let (icon, color) = match row.status {
         PlanStatus::Done => (IconAll::CircleCheck, GREEN),
         PlanStatus::InProgress => (IconAll::CircleDot, CORAL),
@@ -370,6 +374,7 @@ fn plan_row(row: &PlanRow) -> Div {
                 .min_w_0()
                 .text_size(TEXT_BODY)
                 .line_height(LEADING)
+                .when(compact, |d| d.line_clamp(2))
                 .map(|d| match row.status {
                     PlanStatus::Done => d.text_color(rgb(INK_SOFT)),
                     PlanStatus::InProgress => {
@@ -1852,9 +1857,9 @@ impl ChatApp {
             .children(rows.iter().map(plan_row))
     }
 
-    /// 纯步骤列表（不带外框和标题），供概览卡等自带外壳的容器复用。
+    /// 概览卡中的步骤最多两行，完整文本在计划 Pane 中查看。
     pub(super) fn render_plan_rows(rows: &[PlanRow]) -> Div {
-        div().v_flex().gap_1().children(rows.iter().map(plan_row))
+        div().v_flex().gap_1().children(rows.iter().map(|row| plan_step(row, true)))
     }
 
     /// 输入框上方钉着的计划（进行中的一轮才有）：最多露出 [`PINNED_PLAN_ROWS`] 条，
@@ -2365,6 +2370,13 @@ impl ChatApp {
 
     /// 后台任务回执行：等宽命令 + 退出码 + 耗时，右端标「自动续办 / 已结束」。
     fn render_background_receipt(idx: usize, receipt: &BackgroundReceipt) -> Div {
+        if receipt.subagent_count.is_some() {
+            return step_line(Icon::new(IconAll::Check).size_3p5().text_color(rgb(INK_SOFT)))
+                .pt_1()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(receipt.label());
+        }
         let (icon, color) = match receipt.exit_code {
             Some(0) => (IconAll::Check, GREEN),
             Some(_) => (IconAll::X, RED),

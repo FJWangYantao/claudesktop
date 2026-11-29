@@ -134,9 +134,9 @@ use claudesktop_core::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tools::{Access, Action};
 
 /// 一轮里最多请求模型的次数的默认值（防止工具循环停不下来）。
@@ -146,6 +146,15 @@ pub const DEFAULT_MAX_STEPS: usize = 200;
 pub const MIN_MAX_STEPS: usize = 1;
 /// 上限：防止手滑填个天文数字，工具循环真的停不下来。
 pub const MAX_MAX_STEPS: usize = 5_000;
+/// 单个父会话同时运行的子任务数，可在设置页「内核」里调整。
+pub const DEFAULT_SUBAGENT_CONCURRENCY: usize = 8;
+pub const MIN_SUBAGENT_CONCURRENCY: usize = 1;
+pub const MAX_SUBAGENT_CONCURRENCY: usize = 16;
+
+pub fn clamp_subagent_concurrency(limit: usize) -> usize {
+    limit.clamp(MIN_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY)
+}
+
 /// 用量达到窗口的这个比例时，下一次请求前自动压缩上下文（见 `compact` 模块）。
 /// 界面上的上下文用量卡据此算「还剩多少到自动压缩」，不要再写一份数字。
 pub const AUTO_COMPACT_PERCENT: u64 = compact::AUTO_COMPACT_PERCENT;
@@ -217,6 +226,8 @@ pub struct BuiltinConfig {
     pub chat_model: Option<String>,
     /// 子任务（`task`）用的模型（同一端点）；None = 跟主会话。角色自己写了模型的以角色为准
     pub subagent_model: Option<String>,
+    /// 每个父会话同时运行的子任务上限（新建与续跑共用）。
+    pub subagent_concurrency: usize,
     /// 新建的聊天会话默认开不开联网（输入框里随时能改）
     pub chat_web: bool,
     /// 用户的「聊天说明」文件（每轮重读）：每次聊天都带上的话
@@ -245,6 +256,7 @@ impl BuiltinConfig {
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
             chat_instructions: None,
             hibernation_dir: None,
@@ -408,6 +420,7 @@ struct SessionState {
     agent: Option<AgentDef>,
     /// 已经派过的子任务。用于校验操作归属，并给重试和续跑提供上下文。
     subagents: HashMap<String, subagent::RunRecord>,
+    subagent_waits: Vec<subagent::WaitingBatch>,
     /// 项目级配置停用的 MCP 服务器名（`.claudesktop/settings.json` 的 `mcpDisabled`）
     mcp_disabled: Vec<String>,
     /// 项目级配置指定的插件范围（`pluginsEnabled`）；None = 用全部启用的插件
@@ -512,6 +525,8 @@ struct Inner {
     chat_model: Option<String>,
     /// 子任务用的模型（见 [`BuiltinConfig::subagent_model`]）
     subagent_model: Option<String>,
+    /// 保存设置时可直接调整，派发和续跑时现读。
+    subagent_concurrency: AtomicUsize,
     /// 新建聊天会话默认的联网开关
     chat_web: bool,
     /// 用户的「聊天说明」文件（每轮重读）
@@ -1542,6 +1557,9 @@ impl BuiltinKernel {
             }),
             chat_model: config.chat_model,
             subagent_model: config.subagent_model,
+            subagent_concurrency: AtomicUsize::new(clamp_subagent_concurrency(
+                config.subagent_concurrency,
+            )),
             chat_web: config.chat_web,
             chat_instructions: config.chat_instructions,
             hibernation_dir: config.hibernation_dir,
@@ -1679,6 +1697,7 @@ impl BuiltinKernel {
             turns: 0,
             agent: None,
             subagents: history.subagents,
+            subagent_waits: Vec::new(),
             mcp_disabled,
             plugins_enabled,
             memory_project: Vec::new(),
@@ -2156,6 +2175,10 @@ impl Kernel for BuiltinKernel {
         *self.inner.no_vision_models.lock().unwrap() = models;
     }
 
+    fn set_subagent_concurrency(&self, limit: usize) {
+        self.inner.subagent_concurrency.store(clamp_subagent_concurrency(limit), Ordering::Relaxed);
+    }
+
     /// 会话级思考档位：存进会话状态，之后每轮请求现取（见 `run_steps`）。
     /// `None` = 回到档案里的那份。会话还没建立时由界面记着，`Started` 之后再补一次。
     fn set_thinking(&self, session: &str, level: Option<&str>) -> anyhow::Result<()> {
@@ -2184,7 +2207,17 @@ impl Kernel for BuiltinKernel {
         if state.turn.is_some() {
             anyhow::bail!("这一轮还没结束");
         }
+        if state.subagents.values().any(|run| run.running) {
+            anyhow::bail!("等待运行中的子任务结束后再回退");
+        }
+        let idle_children: Vec<_> = state
+            .subagents
+            .values()
+            .filter(|run| !run.child_id.is_empty())
+            .map(|run| run.child_id.clone())
+            .collect();
         bgtasks::forget_followups(self.inner.kernel_id, session);
+        state.subagent_waits.clear();
         state.history = rebuilt.messages;
         state.summary = rebuilt.summary;
         // 撤回的消息和答案里的授权跟着作废
@@ -2197,6 +2230,9 @@ impl Kernel for BuiltinKernel {
         state.steps_since_todo = 0;
         state.restored = true;
         state.measured = None;
+        for child in idle_children {
+            sessions.remove(&child);
+        }
         Ok(())
     }
 
@@ -2263,21 +2299,16 @@ impl Kernel for BuiltinKernel {
     fn close_session(&self, session: &str) {
         self.inner.cancel_child_runs(session, true);
         bgtasks::stop_session(self.inner.kernel_id, session);
-        let children: Vec<String> = {
-            let mut sessions = self.inner.sessions.lock().unwrap();
-            let children: Vec<String> = sessions
-                .keys()
-                .filter(|id| subagent::split_id(id).is_some_and(|(owner, _)| owner == session))
-                .cloned()
-                .collect();
-            for child in &children {
-                sessions.remove(child);
-            }
-            children
-        };
-        for child in children {
-            bgtasks::stop_session(self.inner.kernel_id, &child);
-        }
+        let children: Vec<String> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| subagent::split_id(id).is_some_and(|(owner, _)| owner == session))
+            .cloned()
+            .collect();
+        self.inner.close_histories(children.iter().map(String::as_str));
     }
 
     fn resume_background(&self, session: &str) -> anyhow::Result<bool> {
@@ -2286,20 +2317,41 @@ impl Kernel for BuiltinKernel {
         if state.turn.is_some() {
             return Ok(false);
         }
-        let inner = self.inner.clone();
-        bgtasks::dispatch_ready(inner.kernel_id, session, |req| {
+        let launch = |state: &mut SessionState, resume| -> anyhow::Result<()> {
+            let inner = self.inner.clone();
             let flag = Arc::new(AtomicBool::new(false));
             let worker_flag = flag.clone();
             let session = session.to_owned();
             std::thread::Builder::new().name("builtin-background-resume".into()).spawn(
                 move || {
-                    runner::run_background(inner, session, worker_flag, req);
+                    runner::run_background(inner, session, worker_flag, resume);
                 },
             )?;
             state.turn = Some(flag);
             state.turns += 1;
             Ok(())
+        };
+        let mut ready = Vec::new();
+        let now = Instant::now();
+        for batch in &state.subagent_waits {
+            batch.collect_ready(now, &mut ready);
+        }
+        if !ready.is_empty() {
+            let resume = subagent::Resume::new(&state.subagent_waits, &ready, now);
+            launch(state, runner::BackgroundResume::Subagents(resume))?;
+            for round in &ready {
+                round.mark_reported();
+            }
+            state.subagent_waits.retain_mut(|batch| !batch.remove_delivered(now, &ready));
+            return Ok(true);
+        }
+        bgtasks::dispatch_ready(self.inner.kernel_id, session, |req| {
+            launch(state, runner::BackgroundResume::Command(req))
         })
+    }
+
+    fn subagent_resume_ready(&self, session: &str) -> bool {
+        self.inner.subagent_resume_ready(session)
     }
 
     fn stop_background_task(&self, id: &str) {
@@ -2330,6 +2382,7 @@ impl Kernel for BuiltinKernel {
 
     fn shutdown(&self) {
         for state in self.inner.sessions.lock().unwrap().values_mut() {
+            state.subagent_waits.clear();
             if let Some(flag) = state.turn.take() {
                 flag.store(true, Ordering::SeqCst);
             }

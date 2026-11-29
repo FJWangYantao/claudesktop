@@ -355,6 +355,8 @@ pub struct SubagentRun {
     /// 旧日志和老的 `Subagent*` 路径没有，为空
     #[serde(default)]
     pub child_id: SharedString,
+    #[serde(default)]
+    pub background: bool,
 }
 
 impl SubagentRun {
@@ -1548,17 +1550,10 @@ impl Session {
         self.origin.as_ref().is_some_and(|origin| origin.managed)
     }
 
-    /// 是不是挂在 `parent` 下面、还没归档的托管子会话。
-    /// 重启前后两种关联都要认：运行期的 `parent_token` 和元信息里的 `origin.parent_id`。
-    pub fn is_managed_child_of(&self, parent: &Session) -> bool {
-        if !self.is_agent_managed() || self.meta.as_ref().is_some_and(|m| m.archived) {
-            return false;
-        }
-        self.parent_token == Some(parent.token)
-            || parent
-                .meta
-                .as_ref()
-                .is_some_and(|m| self.origin.as_ref().is_some_and(|o| o.parent_id == m.id))
+    /// 托管子会话的父 ID，重启后用它恢复侧栏归属。
+    pub(crate) fn managed_parent_id(&self) -> Option<&str> {
+        let origin = self.origin.as_ref()?;
+        origin.managed.then_some(origin.parent_id.as_str())
     }
 
     pub fn mode_id(&self) -> Option<&str> {
@@ -1860,6 +1855,9 @@ impl Session {
                     out += "\n";
                 }
                 ChatItem::Note(text) => out += &format!("*{text}*\n\n"),
+                ChatItem::BackgroundResume(receipt) if receipt.subagent_count.is_some() => {
+                    out += &format!("*{} · 自动续办*\n\n", receipt.label());
+                }
                 ChatItem::BackgroundResume(receipt) => {
                     let code = match receipt.exit_code {
                         Some(code) => format!("退出码 {code}"),
@@ -2779,36 +2777,6 @@ mod tests {
         assert_eq!(s.parent_token, Some(42));
         // 老元信息 / 普通会话不受影响
         assert!(!Session::placeholder(10, meta(), &Default::default()).is_agent_managed());
-    }
-
-    /// 子会话挂靠父会话的两种关联：运行期的父令牌（重启后丢失）和元信息里的父 ID；
-    /// 归档的子会话不算（侧栏不该再把父行撑出来）。
-    #[core::prelude::v1::test]
-    fn managed_children_link_to_parent_by_token_or_origin() {
-        let parent = Session::placeholder(1, meta(), &Default::default());
-        let child = |parent_token, parent_id: &str, archived: bool| {
-            let mut m = meta();
-            m.id = "child".into();
-            m.archived = archived;
-            m.origin = Some(claudesktop_core::SessionOrigin {
-                parent_id: parent_id.into(),
-                role: "explore".into(),
-                call_id: "c1".into(),
-                managed: true,
-            });
-            let mut s = Session::placeholder(2, m, &Default::default());
-            s.parent_token = parent_token;
-            s
-        };
-        // 运行期：父令牌对上即可（父 ID 可能是空的）
-        assert!(child(Some(1), "", false).is_managed_child_of(&parent));
-        // 重启后：父令牌没了，靠元信息里的父会话 ID
-        assert!(child(None, "s1", false).is_managed_child_of(&parent));
-        // 归档的子会话不挂在侧栏
-        assert!(!child(Some(1), "s1", true).is_managed_child_of(&parent));
-        // 别的父会话 / 普通会话
-        assert!(!child(Some(99), "other", false).is_managed_child_of(&parent));
-        assert!(!Session::placeholder(3, meta(), &Default::default()).is_managed_child_of(&parent));
     }
 
     /// 重放托管子会话的日志：建会话时记下内核子会话 ID，关闭时把卡片收成终态。

@@ -405,6 +405,10 @@ pub enum KernelEvent {
         #[serde(default)]
         duration_secs: u64,
     },
+    /// 子任务报告或等待超时已可领取。只唤醒宿主，不进日志。
+    SubagentWaitReady,
+    /// 后台子任务唤起主会话。上下文是任务数据，不代表用户授权。
+    SubagentResumed { context: String, count: usize },
     /// 一条普通后台命令自己退出了（没有待续办）：只在对话里留一道轻回执，
     /// 不进重建的上下文，也不切开当前用户轮次
     BackgroundExited {
@@ -809,6 +813,8 @@ impl KernelEvent {
             Self::AgentThoughtChunk { .. } => "agent_thought_chunk",
             Self::UserMessageChunk { .. } => "user_message_chunk",
             Self::BackgroundResumed { .. } => "background_resumed",
+            Self::SubagentWaitReady => "subagent_wait_ready",
+            Self::SubagentResumed { .. } => "subagent_resumed",
             Self::BackgroundExited { .. } => "background_exited",
             Self::SteerInjected { .. } => "steer_injected",
             Self::ToolCallStarted { .. } => "tool_call_started",
@@ -1218,6 +1224,8 @@ pub trait Kernel: Send + Sync {
     fn set_no_vision_models(&self, models: Vec<String>) {
         let _ = models;
     }
+    /// 更新每个父会话同时运行的子任务上限，对之后的派发和续跑生效。
+    fn set_subagent_concurrency(&self, _limit: usize) {}
     /// 把某会话较早的对话压缩成摘要（手动压缩，会话空闲时）：经 `Compacting` →
     /// `Compacted` / `CompactFailed` → `TurnEnded` 回报。默认不支持。
     fn compact(&self, session: &str) -> anyhow::Result<()> {
@@ -1259,6 +1267,10 @@ pub trait Kernel: Send + Sync {
     /// 会话空闲时尝试领取一个已完成任务；重复通知不会重复开轮。
     fn resume_background(&self, _session: &str) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// 只检查后台子任务的续办。后台命令的就绪状态随任务快照送达。
+    fn subagent_resume_ready(&self, _session: &str) -> bool {
+        false
     }
     /// 把空闲会话的完整历史落盘；默认不实现（ACP 内核不做）。
     /// 实现方在自身工作线程里做磁盘 I/O，调用方不得在界面线程直接调用。

@@ -5,7 +5,7 @@
 
 use claudesktop_core::{Record, SessionMeta, SessionStore};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -25,6 +25,13 @@ pub struct TurnStat {
     pub at_ms: u64,
     pub model: Option<String>,
     pub tokens: u64,
+}
+
+impl TurnStat {
+    /// 压测等旧记录可能没有轮次时间，缓存中的 0 也只参与全部用量的总计。
+    fn day(&self, offset_secs: i64) -> Option<i64> {
+        (self.at_ms != 0).then(|| day_of(self.at_ms, offset_secs))
+    }
 }
 
 /// 从一个会话的日志里取出每轮统计。
@@ -194,7 +201,17 @@ pub struct Overview {
 
 /// 本地日历日的天序号（1970-01-01 = 0）。
 pub fn day_of(ms: u64, offset_secs: i64) -> i64 {
-    (ms as i64 / 1000 + offset_secs).div_euclid(86_400)
+    ((ms / 1000) as i64 + offset_secs).div_euclid(86_400)
+}
+
+fn first_day(today: i64, days: u64) -> i64 {
+    today - days as i64 + 1
+}
+
+/// 包含今天的最近 `days` 个本地日历日，从第一天的零点算起。
+pub fn range_start_ms(now_ms: u64, offset_secs: i64, days: u64) -> u64 {
+    let first = first_day(day_of(now_ms, offset_secs), days);
+    ((first * 86_400 - offset_secs).max(0) as u64) * 1000
 }
 
 /// 汇总。`range_days` = None 表示全部；`offset_secs` 是本地时区相对 UTC 的偏移。
@@ -211,11 +228,14 @@ pub fn overview(
     let in_range = in_range(turns, now_ms, offset_secs, range_days);
 
     let sessions: HashSet<&str> = in_range.iter().map(|t| t.session.as_str()).collect();
-    let days: HashSet<i64> = in_range.iter().map(|t| day_of(t.at_ms)).collect();
+    let mut days = HashSet::new();
     let mut hours = [0usize; 24];
     let mut models: HashMap<&str, (ModelRow, HashSet<&str>)> = HashMap::new();
     for t in &in_range {
-        hours[hour_of(t.at_ms) as usize] += 1;
+        if let Some(day) = t.day(offset_secs).filter(|&d| d <= today) {
+            days.insert(day);
+            hours[hour_of(t.at_ms) as usize] += 1;
+        }
         if let Some(name) = t.model.as_deref() {
             let (row, sessions) = models.entry(name).or_insert_with(|| {
                 let row = ModelRow {
@@ -245,8 +265,8 @@ pub fn overview(
     // 热力图：一列一周，周一在上
     let first = today - weekday(today) as i64 - (HEAT_COLS as i64 - 1) * 7;
     let mut per_day: HashMap<i64, usize> = HashMap::new();
-    for t in turns {
-        *per_day.entry(day_of(t.at_ms)).or_default() += 1;
+    for day in turns.iter().filter_map(|t| t.day(offset_secs)).filter(|&d| d <= today) {
+        *per_day.entry(day).or_default() += 1;
     }
     let max = (0..(HEAT_COLS * HEAT_ROWS) as i64)
         .filter_map(|i| per_day.get(&(first + i)))
@@ -283,7 +303,7 @@ pub fn overview(
 }
 
 fn hour_of(ms: u64, offset_secs: i64) -> u32 {
-    ((ms as i64 / 1000 + offset_secs).rem_euclid(86_400) / 3600) as u32
+    (((ms / 1000) as i64 + offset_secs).rem_euclid(86_400) / 3600) as u32
 }
 
 /// 时间范围内的轮（`range_days` = None 是全部）。
@@ -294,19 +314,36 @@ fn in_range(
     range_days: Option<u64>,
 ) -> Vec<&TurnStat> {
     let today = day_of(now_ms, offset_secs);
+    let range = range_days.map(|n| first_day(today, n)..=today);
     turns
         .iter()
-        .filter(|t| range_days.is_none_or(|d| today - day_of(t.at_ms, offset_secs) < d as i64))
+        .filter(|t| {
+            range.as_ref().is_none_or(|r| t.day(offset_secs).is_some_and(|d| r.contains(&d)))
+        })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UsageCount {
+    pub turns: usize,
+    pub tokens: u64,
+}
+
+impl UsageCount {
+    fn add(&mut self, t: &TurnStat) {
+        self.turns += 1;
+        self.tokens += t.tokens;
+    }
 }
 
 /// 趋势图的一根柱子：一天，或者（时间跨度长时）一周。
 #[derive(Clone, Debug, PartialEq)]
-pub struct DayRow {
+pub struct DayRow<'a> {
     /// [`day_of`] 的天序号（按周时是那周的周一）
     pub day: i64,
-    pub turns: usize,
-    pub tokens: u64,
+    pub total: UsageCount,
+    /// 模型用量。没有模型名的轮次也计入柱高。
+    pub models: BTreeMap<Option<&'a str>, UsageCount>,
 }
 
 /// 一个会话的汇总（用量页的会话排行）。
@@ -330,7 +367,7 @@ pub struct Filter<'a> {
 
 impl Filter<'_> {
     fn keeps(&self, t: &TurnStat, offset_secs: i64) -> bool {
-        self.keeps_except_day(t) && self.day.is_none_or(|d| day_of(t.at_ms, offset_secs) == d)
+        self.keeps_except_day(t) && self.day.is_none_or(|d| t.day(offset_secs) == Some(d))
     }
 
     fn keeps_except_day(&self, t: &TurnStat) -> bool {
@@ -344,7 +381,7 @@ pub const WEEKLY_AFTER_DAYS: i64 = 62;
 
 /// 用量页一整页的数据。
 #[derive(Clone, Debug, PartialEq)]
-pub struct Board {
+pub struct Board<'a> {
     pub turns: usize,
     pub tokens: u64,
     pub sessions: usize,
@@ -352,7 +389,7 @@ pub struct Board {
     /// 上一个同样长的时段的（轮数, token），算涨跌用；范围是「全部」或只看某天时没有
     pub prev: Option<(usize, u64)>,
     /// 趋势图：从早到晚连续排（没对话的日子也有一根 0），不受「某天」的筛选影响
-    pub series: Vec<DayRow>,
+    pub series: Vec<DayRow<'a>>,
     /// `series` 一根是一周
     pub weekly: bool,
     /// 按轮数从多到少
@@ -364,13 +401,13 @@ pub struct Board {
 }
 
 /// 汇总时间范围里、筛选留下的轮。`range_days` = None 是全部。
-pub fn board(
-    turns: &[TurnStat],
+pub fn board<'a>(
+    turns: &'a [TurnStat],
     now_ms: u64,
     offset_secs: i64,
     range_days: Option<u64>,
-    filter: Filter,
-) -> Board {
+    filter: Filter<'_>,
+) -> Board<'a> {
     let today = day_of(now_ms, offset_secs);
     let in_range = in_range(turns, now_ms, offset_secs, range_days);
     let picked: Vec<&TurnStat> =
@@ -381,9 +418,10 @@ pub fn board(
     let mut days: HashSet<i64> = HashSet::new();
     let mut heat = [[0usize; 24]; 7];
     for t in &picked {
-        let d = day_of(t.at_ms, offset_secs);
-        days.insert(d);
-        heat[weekday(d)][hour_of(t.at_ms, offset_secs) as usize] += 1;
+        if let Some(day) = t.day(offset_secs).filter(|&d| d <= today) {
+            days.insert(day);
+            heat[weekday(day)][hour_of(t.at_ms, offset_secs) as usize] += 1;
+        }
         let row = sessions.entry(&t.session).or_insert_with(|| SessionRow {
             session: t.session.clone(),
             turns: 0,
@@ -425,8 +463,7 @@ pub fn board(
             let n = n as i64;
             let (mut turns_n, mut tokens) = (0, 0);
             for t in turns.iter().filter(|t| filter.keeps_except_day(t)) {
-                let ago = today - day_of(t.at_ms, offset_secs);
-                if (n..2 * n).contains(&ago) {
+                if t.day(offset_secs).is_some_and(|day| (n..2 * n).contains(&(today - day))) {
                     turns_n += 1;
                     tokens += t.tokens;
                 }
@@ -437,24 +474,29 @@ pub fn board(
     };
 
     // 趋势：范围内连续的日子；「全部」从有记录的第一天起，跨度长了按周
-    let trend: Vec<&TurnStat> =
-        in_range.iter().copied().filter(|t| filter.keeps_except_day(t)).collect();
+    let trend: Vec<(i64, &TurnStat)> = in_range
+        .into_iter()
+        .filter(|t| filter.keeps_except_day(t))
+        .filter_map(|t| t.day(offset_secs).filter(|&d| d <= today).map(|day| (day, t)))
+        .collect();
     let first = match range_days {
-        Some(n) => today - n as i64 + 1,
-        None => trend.iter().map(|t| day_of(t.at_ms, offset_secs)).min().unwrap_or(today),
+        Some(n) => first_day(today, n),
+        None => trend.iter().map(|&(day, _)| day).min().unwrap_or(today),
     };
     let weekly = today - first >= WEEKLY_AFTER_DAYS;
     let bucket = |d: i64| if weekly { d - weekday(d) as i64 } else { d };
     let (start, step) = (bucket(first), if weekly { 7 } else { 1 });
-    let mut series: Vec<DayRow> = (0..=(today - start) / step)
-        .map(|i| DayRow { day: start + i * step, turns: 0, tokens: 0 })
+    let mut series: Vec<DayRow<'_>> = (0..=(today - start) / step)
+        .map(|i| DayRow {
+            day: start + i * step,
+            total: UsageCount::default(),
+            models: BTreeMap::new(),
+        })
         .collect();
-    for t in &trend {
-        let i = ((bucket(day_of(t.at_ms, offset_secs)) - start) / step) as usize;
-        if let Some(row) = series.get_mut(i) {
-            row.turns += 1;
-            row.tokens += t.tokens;
-        }
+    for (day, t) in trend {
+        let row = &mut series[((bucket(day) - start) / step) as usize];
+        row.total.add(t);
+        row.models.entry(t.model.as_deref()).or_default().add(t);
     }
 
     Board {
@@ -891,8 +933,15 @@ mod tests {
         assert_eq!(week.prev, Some((1, 30)));
         // 7 根柱子，最后一根是今天
         assert_eq!(week.series.len(), 7);
-        assert_eq!((week.series[6].day, week.series[6].turns), (today, 3));
-        assert_eq!(week.series[5].tokens, 400);
+        assert_eq!((week.series[6].day, week.series[6].total.turns), (today, 3));
+        assert_eq!(week.series[5].total.tokens, 400);
+        assert_eq!(
+            week.series[6].models,
+            BTreeMap::from([
+                (Some("m1"), UsageCount { turns: 1, tokens: 100 }),
+                (Some("m2"), UsageCount { turns: 2, tokens: 51 }),
+            ])
+        );
         assert!(!week.weekly);
         // 周三中午 12 点那格
         assert_eq!(week.heat[2][12], 1);
@@ -905,7 +954,8 @@ mod tests {
         assert_eq!(day.series, week.series);
         // 只看一个模型：趋势也只算它
         let m1 = board(&turns, now, 0, Some(7), Filter { model: Some("m1"), ..Default::default() });
-        assert_eq!((m1.turns, m1.series[5].tokens, m1.prev), (1, 0, Some((0, 0))));
+        assert_eq!((m1.turns, m1.series[5].total.tokens, m1.prev), (1, 0, Some((0, 0))));
+        assert_eq!(m1.series[6].models.keys().copied().collect::<Vec<_>>(), [Some("m1")]);
         let b = board(&turns, now, 0, None, Filter { session: Some("b"), ..Default::default() });
         assert_eq!((b.turns, b.tokens), (2, 430));
         assert!(!b.weekly);
@@ -914,11 +964,45 @@ mod tests {
         let all = board(&turns, now, 0, None, Filter::default());
         assert!(all.weekly);
         assert!(all.series.iter().all(|w| weekday(w.day) == 0));
-        assert_eq!(all.series.iter().map(|w| w.turns).sum::<usize>(), 6);
-        assert_eq!(all.series.last().map(|w| w.turns), Some(4));
+        assert_eq!(all.series.iter().map(|w| w.total.turns).sum::<usize>(), 6);
+        assert_eq!(all.series.last().map(|w| w.total.turns), Some(4));
+        assert_eq!(all.series[0].models[&None], UsageCount { turns: 1, tokens: 9 });
 
         assert_eq!(date_label(today, today), "10月14日 周三");
         assert_eq!(date_label(today - 300, today), "2025年12月18日 周四");
+    }
+
+    #[core::prelude::v1::test]
+    fn usage_range_starts_at_local_midnight_and_skips_undated_turns() {
+        // 东八区 2026-10-15 00:30。最近七天从 10 月 9 日零点开始。
+        let now = 1_791_995_400_000;
+        let offset = 8 * 3600;
+        let today = day_of(now, offset);
+        let start = now - 6 * DAY - 30 * 60 * 1000;
+        assert_eq!(range_start_ms(now, offset, 7), start);
+        assert_eq!(range_start_ms(now + DAY, offset, 7), start + DAY);
+        let turns: Vec<_> = [(0, 100), (start - 1, 20), (start, 30), (now, 40), (now + DAY, 50)]
+            .into_iter()
+            .map(|(at_ms, tokens)| TurnStat { session: "s".into(), at_ms, model: None, tokens })
+            .collect();
+
+        let week = board(&turns, now, offset, Some(7), Filter::default());
+        assert_eq!((week.turns, week.tokens, week.active_days), (2, 70, 2));
+        assert_eq!(week.prev, Some((1, 20)));
+        assert_eq!(
+            week.series.iter().map(|d| d.day).collect::<Vec<_>>(),
+            (today - 6..=today).collect::<Vec<_>>()
+        );
+        assert_eq!(week.series[0].total.tokens, 30);
+        assert_eq!(week.series[6].total.tokens, 40);
+        assert!(week.series[1..6].iter().all(|d| d.models.is_empty()));
+
+        let all = board(&turns[..4], now, offset, None, Filter::default());
+        assert!(!all.weekly);
+        assert_eq!((all.series[0].day, all.series.len()), (today - 7, 8));
+        assert_eq!((all.tokens, all.active_days), (190, 3));
+        assert_eq!(all.series.iter().map(|d| d.total.tokens).sum::<u64>(), 90);
+        assert_eq!(overview(&turns[..4], now, offset, None).active_days, 3);
     }
 
     #[core::prelude::v1::test]

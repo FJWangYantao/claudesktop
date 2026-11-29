@@ -46,6 +46,7 @@ mod settings_kit;
 mod settings_view;
 mod shortcuts;
 mod sidebar;
+mod sidebar_cards;
 mod status;
 mod subagent_view;
 mod suggest;
@@ -56,6 +57,7 @@ mod worktree_setup;
 
 use crate::demo::*;
 use crate::model::*;
+use crate::parallel_trace;
 use crate::session::*;
 use crate::settings::*;
 use crate::theme::rgb;
@@ -89,6 +91,9 @@ const AGENT_IDLE_RECLAIM: Duration = Duration::from_secs(10 * 60);
 /// 温会话个数和显示缓存预算是初始提案（见「轻量化」计划 C 节），按实测调。
 const WARM_SESSIONS: usize = 2;
 const SESSION_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+const KERNEL_EVENT_BUDGET: Duration = Duration::from_millis(4);
+
+type KernelDelivery = (String, u64, RoutedEvent, parallel_trace::Stamp);
 
 /// 压测钩子：`CLAUDESKTOP_STRESS_SESSIONS` 的逐会话激活状态机。
 /// 每秒 tick 推进一步：未加载的激活一下、加载中的等下一秒、已加载的推进到下一个。
@@ -219,7 +224,7 @@ pub struct ChatApp {
     /// 内核槽，按 [`KernelChoice::key`] 找：用到时才启动，可以同时在线，会话各自绑定一个
     kernels: Vec<(String, KernelSlot)>,
     /// 事件从哪条内核来（内核 key：`builtin` / `demo` / `acp:<档案 ID>`）
-    ev_tx: UnboundedSender<(String, u64, RoutedEvent)>,
+    ev_tx: UnboundedSender<KernelDelivery>,
     /// 环境变量给的 ACP 基础配置（工作目录、调试开关）
     acp_base: AcpKernelConfig,
     /// 生效中的设置（启动时已合并环境变量）
@@ -324,8 +329,14 @@ pub struct ChatApp {
     sidebar_hover: Option<u64>,
     /// 侧栏只列哪些会话（全部 / 进行中 / 待查看）
     sidebar_filter: sidebar::SidebarFilter,
-    /// 侧栏里点了「显示其余 N 个」的组（`SessionGroup::key`）。只在内存里，重启回到只列最近几个
+    /// 侧栏里点了「显示其余 N 个」的组。重启回到预览高度。
     sidebar_expanded: std::collections::HashSet<String>,
+    sidebar_archive_open: bool,
+    /// 每次手动调整组顺序递增，滚动和内容高度变化不触发换位动画。
+    sidebar_order_revision: usize,
+    sidebar_expanded_children: std::collections::BTreeSet<u64>,
+    overview_order_revision: usize,
+    overview_expanded: std::collections::HashSet<&'static str>,
     /// 插件目录里的全部插件（启动时和设置页「重新扫描」时读；启用哪些见 `enabled_plugins`）
     plugins: Vec<claudesktop_core::Plugin>,
     /// 插件页的安装框和进行中的 git 操作
@@ -542,6 +553,9 @@ impl ChatApp {
                     InputEvent::PressEnter { .. } => {}
                     // 打字时刷新 `/`、`@` 补全。只重画输入区，不碰对话（见 content.rs）
                     InputEvent::Change => {
+                        #[cfg(feature = "parallel-trace")]
+                        let draw_probe =
+                            parallel_trace::input_changed(|| this.input.read(cx).value());
                         // 用户改了内容：退出历史回溯，别让下一条历史把新写的字冲掉
                         this.history.touch();
                         if !this.input.read(cx).value().is_empty() {
@@ -552,6 +566,17 @@ impl ChatApp {
                         // 停顿一下就猜一句下文（见 suggest.rs）
                         this.schedule_suggestion(cx);
                         this.refresh_composer(cx);
+                        #[cfg(feature = "parallel-trace")]
+                        if draw_probe {
+                            cx.spawn_in(window, async move |_, cx| {
+                                let _ = cx.update(|window, cx| {
+                                    let _trace = parallel_trace::span("headless_draw", "input");
+                                    window.draw(cx).clear(cx);
+                                    parallel_trace::input_drawn();
+                                });
+                            })
+                            .detach();
+                        }
                     }
                     // 发送按钮随输入框空 / 非空换样式；输入框卡片随聚焦换边框
                     InputEvent::Focus | InputEvent::Blur => this.refresh_composer(cx),
@@ -587,9 +612,28 @@ impl ChatApp {
             .unwrap_or_else(|| acp_base.cwd.clone());
         let project_name = project_label(&cwd);
 
-        let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<(String, u64, RoutedEvent)>();
+        let (ev_tx, mut ev_rx) = futures::channel::mpsc::unbounded::<KernelDelivery>();
+        let event_budget = parallel_trace::event_budget(KERNEL_EVENT_BUDGET);
         cx.spawn(async move |this, cx| {
-            while let Some((key, generation, event)) = ev_rx.next().await {
+            let mut batch_started = None;
+            while let Some((key, generation, event, _enqueued)) = futures::future::poll_fn(|task| {
+                let delivery = ev_rx.poll_next_unpin(task);
+                if delivery.is_pending() {
+                    batch_started = None;
+                }
+                delivery
+            })
+            .await
+            {
+                if !event_budget.is_zero() {
+                    batch_started.get_or_insert_with(Instant::now);
+                }
+                #[cfg(feature = "parallel-trace")]
+                let trace = {
+                    let detail = event.event.tag();
+                    _enqueued.record("event_queue", detail);
+                    parallel_trace::span("event_dispatch", detail)
+                };
                 if this
                     .update(cx, |app, cx| {
                         // 迟到事件：槽不在了（档案停用）或代号对不上都丢掉
@@ -602,6 +646,23 @@ impl ChatApp {
                     .is_err()
                 {
                     break;
+                }
+                #[cfg(feature = "parallel-trace")]
+                drop(trace);
+                // ready 的 mpsc 不会挂起；给 GPUI 的其他任务和系统消息留出调度机会。
+                if batch_started.is_some_and(|start| start.elapsed() >= event_budget) {
+                    let _trace = parallel_trace::span("event_yield", "");
+                    let mut yielded = false;
+                    futures::future::poll_fn(|task| {
+                        if std::mem::replace(&mut yielded, true) {
+                            std::task::Poll::Ready(())
+                        } else {
+                            task.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    batch_started = None;
                 }
             }
         })
@@ -817,6 +878,11 @@ impl ChatApp {
             sidebar_hover: None,
             sidebar_filter: Default::default(),
             sidebar_expanded: Default::default(),
+            sidebar_archive_open: false,
+            sidebar_order_revision: 0,
+            sidebar_expanded_children: Default::default(),
+            overview_order_revision: 0,
+            overview_expanded: Default::default(),
             plugins_form,
             plugin_versions: Default::default(),
             mcp_form,
@@ -961,7 +1027,12 @@ impl ChatApp {
         let ev_key = key.clone();
         let tx = self.ev_tx.clone();
         let sink: EventSink = Arc::new(move |event| {
-            let _ = tx.unbounded_send((ev_key.clone(), generation, event));
+            let _ = tx.unbounded_send((
+                ev_key.clone(),
+                generation,
+                event,
+                parallel_trace::Stamp::now(),
+            ));
         });
         // 启用的插件：自研内核启动时就带上（MCP 只连一次），ACP 内核起来后交给它
         let plugins = self.enabled_plugins();
@@ -1240,6 +1311,9 @@ impl ChatApp {
 
     /// 激活时后台预恢复；发送路径还有一次同步兜底（在内核工作线程，不占界面线程）。
     fn wake_kernel_session(&self, idx: usize, cx: &mut Context<Self>) {
+        if self.sessions[idx].is_agent_managed() {
+            return;
+        }
         if self.sessions[idx].kernel != KernelChoice::Builtin {
             return;
         }
@@ -1919,6 +1993,7 @@ impl ChatApp {
             kernel.close_session(&id);
         }
         let removed = self.sessions.remove(idx);
+        self.sidebar_expanded_children.remove(&removed.token);
         self.cleanup_worktree_of(&removed, cx);
     }
 
@@ -2396,11 +2471,22 @@ impl ChatApp {
     fn finish_history_load(&mut self, idx: usize, cx: &mut Context<Self>) {
         let token = self.sessions[idx].token;
         let events = std::mem::take(&mut self.sessions[idx].deferred_events);
-        for (key, event) in events {
-            self.on_kernel_event(key, event, cx);
+        let replayed = !events.is_empty();
+        for (key, routed) in events {
+            if let KernelEvent::ChildSessionPrompted { child_session_id, prompt } = &routed.event
+                && routed.session.as_deref() == Some(child_session_id.as_str())
+                && let Some(idx) = self.session_index(token)
+            {
+                self.append_managed_prompt(idx, prompt.clone());
+            } else {
+                self.apply_kernel_event(key, routed, true, cx);
+            }
         }
         let Some(idx) = self.session_index(token) else { return };
         self.sessions[idx].touch();
+        if replayed && self.sessions[idx].is_agent_managed() && !self.sessions[idx].busy {
+            self.finish_managed_display(idx, cx);
+        }
         if self.active == idx {
             self.probe_context_window(idx, cx);
             self.settle_undo();
@@ -3385,22 +3471,21 @@ impl ChatApp {
         {
             return;
         }
-        if !self
+        let Some(kernel) = self.session_kernel(idx) else { return };
+        let shell_ready = self
             .slot(&s.kernel.key())
-            .is_some_and(|slot| slot.tasks.iter().any(|t| t.ready_to_resume && &t.session == id))
-        {
+            .is_some_and(|slot| slot.tasks.iter().any(|t| t.ready_to_resume && &t.session == id));
+        if !shell_ready && !kernel.subagent_resume_ready(id) {
             return;
         }
         if !s.history_loaded {
             self.ensure_history_loaded(idx, cx);
             return;
         }
-        if let Some(kernel) = self.session_kernel(idx) {
-            match kernel.resume_background(id) {
-                Ok(true) => self.sessions[idx].begin_turn(),
-                Ok(false) => {}
-                Err(error) => self.sessions[idx].note(format!("后台续办启动失败：{error}")),
-            }
+        match kernel.resume_background(id) {
+            Ok(true) => self.sessions[idx].begin_turn(),
+            Ok(false) => {}
+            Err(error) => self.sessions[idx].note(format!("后台续办启动失败：{error}")),
         }
     }
 
@@ -4231,6 +4316,7 @@ impl ChatApp {
         let kernel = self.session_kernel(idx);
         let s = &mut self.sessions[idx];
         s.cancel_token += 1;
+        let ended_event_expected = s.busy || s.stopping;
         s.busy = false;
         // 正在流式的思考块收起，不然停下后还挂着「思考中…」；压缩到一半的那行也收尾
         s.flush_stream();
@@ -4240,8 +4326,8 @@ impl ChatApp {
         let thought = s.take_thought_done();
         match (&kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) => {
-                // 等内核回这一轮的结束（见 Session::stopping）；发取消失败就不等了
-                s.stopping = kernel.cancel(&id).is_ok();
+                // 只等前台轮的结束事件。空闲时取消后台等待或重复停止，无需挡住新消息。
+                s.stopping = kernel.cancel(&id).is_ok() && ended_event_expected;
                 s.note("已请求停止");
             }
             _ => s.note("已停止（演示回放）"),
@@ -4312,7 +4398,14 @@ impl ChatApp {
     }
 
     /// 托管子会话收到新一轮指令：取消归档、恢复运行态，指令落成它的用户气泡。
-    fn resume_managed_child(&mut self, idx: usize, prompt: String, cx: &mut Context<Self>) {
+    fn resume_managed_child(
+        &mut self,
+        idx: usize,
+        key: &str,
+        child_session_id: String,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
         if !self.sessions[idx].is_agent_managed() {
             return;
         }
@@ -4331,21 +4424,55 @@ impl ChatApp {
         }
         let s = &mut self.sessions[idx];
         s.busy = true;
-        s.transcript.push(crate::model::ChatItem::User {
-            text: prompt.as_str().into(),
-            images: Vec::new(),
-            files: Default::default(),
-        });
-        self.persist(idx, Record::user(prompt));
+        if s.history_loaded {
+            self.append_managed_prompt(idx, prompt);
+        } else {
+            // 和后续内核事件一起按顺序应用，避免恢复快照时覆盖新指令。
+            s.deferred_events.push((
+                key.to_owned(),
+                RoutedEvent {
+                    session: Some(child_session_id.clone()),
+                    event: KernelEvent::ChildSessionPrompted { child_session_id, prompt },
+                },
+            ));
+            self.ensure_history_loaded(idx, cx);
+        }
         if unarchived {
             self.sync_sidebar(cx);
         }
         cx.notify();
     }
 
-    /// 托管子会话结束：自动归档（不换走正在看的会话），侧栏不再列它，
-    /// 想回看从父会话的子任务卡片点进去。
+    fn append_managed_prompt(&mut self, idx: usize, prompt: String) {
+        self.sessions[idx].flush_stream();
+        self.sessions[idx].transcript.push(crate::model::ChatItem::User {
+            text: prompt.as_str().into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        self.persist(idx, Record::user(prompt));
+    }
+
+    fn finish_managed_display(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let child = &mut self.sessions[idx];
+        if !child.history_loaded {
+            return;
+        }
+        child.flush_stream();
+        // 子会话没有自己的 TurnEnded。归档时把最后一块写出并释放日志句柄。
+        if let Some(mut log) = child.log.take()
+            && let Err(err) = parallel_trace::measure("log_flush", || log.flush())
+        {
+            self.toast(Notification::error(format!("保存子会话失败：{err}")), cx);
+        }
+        if idx != self.active && self.chat_pane_of_token(self.sessions[idx].token, cx).is_none() {
+            self.hibernate_display(idx, cx);
+        }
+    }
+
+    /// 托管子会话结束后保留归档记录，仍可从父会话行和任务卡片打开。
     fn archive_managed_child(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let _trace = parallel_trace::span("child_archive", "");
         if !self.sessions[idx].is_agent_managed() {
             return;
         }
@@ -4355,7 +4482,7 @@ impl ChatApp {
         }
         meta.archived = true;
         if let Some(store) = &self.store
-            && let Err(err) = store.save_meta(&meta)
+            && let Err(err) = parallel_trace::measure("meta_save", || store.save_meta(&meta))
         {
             self.toast(Notification::error(format!("保存会话失败：{err}")), cx);
         }
@@ -4385,7 +4512,19 @@ impl ChatApp {
         routed: RoutedEvent,
         cx: &mut Context<Self>,
     ) {
+        self.apply_kernel_event(key, routed, false, cx);
+    }
+
+    fn apply_kernel_event(
+        &mut self,
+        key: String,
+        routed: RoutedEvent,
+        replaying: bool,
+        cx: &mut Context<Self>,
+    ) {
         let RoutedEvent { session, event } = routed;
+        #[cfg(feature = "parallel-trace")]
+        let _trace = parallel_trace::span("event_apply", event.tag());
         #[cfg(feature = "headless-screenshot")]
         hibernate_bench::record_event(&session, &event);
         let kernel = self.kernel_by_key(&key);
@@ -4492,6 +4631,15 @@ impl ChatApp {
                 }
                 self.refresh_composer(cx);
             }
+            KernelEvent::SubagentWaitReady => {
+                if let Some(idx) = session.as_deref().and_then(|id| {
+                    self.sessions
+                        .iter()
+                        .position(|s| s.kernel == kind && s.acp_id.as_deref() == Some(id))
+                }) {
+                    self.dispatch_background(idx, cx);
+                }
+            }
             KernelEvent::Fatal(message) => {
                 slot.ready = false;
                 slot.error = true;
@@ -4537,7 +4685,7 @@ impl ChatApp {
                         cwd,
                         model,
                         ..
-                    } => Some(ManagedChildCreated {
+                    } if !replaying => Some(ManagedChildCreated {
                         child_session_id: child_session_id.clone(),
                         call_id: call_id.clone(),
                         title: title.clone(),
@@ -4549,31 +4697,36 @@ impl ChatApp {
                     _ => None,
                 };
                 if let Some(created) = child_created
-                    && let Some(parent_idx) = session.as_deref().and_then(|id| {
-                        self.sessions
-                            .iter()
-                            .position(|s| s.kernel == kind && s.acp_id.as_deref() == Some(id))
+                    && let Some(parent_idx) = parallel_trace::measure("session_lookup", || {
+                        session.as_deref().and_then(|id| {
+                            self.sessions
+                                .iter()
+                                .position(|s| s.kernel == kind && s.acp_id.as_deref() == Some(id))
+                        })
                     })
                 {
                     self.add_managed_child(&key, &kind, parent_idx, created, cx);
                 }
                 // 子会话续发一轮：取消归档、恢复运行态，并把这条指令记成它的用户气泡
                 let child_prompted = match &event {
-                    KernelEvent::ChildSessionPrompted { child_session_id, prompt } => {
+                    KernelEvent::ChildSessionPrompted { child_session_id, prompt }
+                        if !replaying =>
+                    {
                         Some((child_session_id.clone(), prompt.clone()))
                     }
                     _ => None,
                 };
                 if let Some((child_id, prompt)) = child_prompted
-                    && let Some(child_idx) = self
-                        .sessions
-                        .iter()
-                        .position(|s| s.acp_id.as_deref() == Some(child_id.as_str()))
+                    && let Some(child_idx) = parallel_trace::measure("session_lookup", || {
+                        self.sessions
+                            .iter()
+                            .position(|s| s.acp_id.as_deref() == Some(child_id.as_str()))
+                    })
                 {
-                    self.resume_managed_child(child_idx, prompt, cx);
+                    self.resume_managed_child(child_idx, &key, child_id, prompt, cx);
                 }
                 // 会话级事件：Started 按令牌认领，其余按 sessionId
-                let idx = match &event {
+                let idx = parallel_trace::measure("session_lookup", || match &event {
                     KernelEvent::Started { token, .. } => {
                         self.sessions.iter().position(|s| s.kernel == kind && s.token == *token)
                     }
@@ -4582,18 +4735,20 @@ impl ChatApp {
                             .iter()
                             .position(|s| s.kernel == kind && s.acp_id.as_deref() == Some(id))
                     }),
-                };
+                });
                 if let Some(idx) = idx {
                     // 托管子会话一轮结束：事件是按父会话发的，归档要找到子会话自己
-                    if let KernelEvent::ChildSessionClosed { child_session_id, .. } = &event
-                        && let Some(child_idx) = self
-                            .sessions
-                            .iter()
-                            .position(|s| s.acp_id.as_deref() == Some(child_session_id.as_str()))
+                    if !replaying
+                        && let KernelEvent::ChildSessionClosed { child_session_id, .. } = &event
+                        && let Some(child_idx) = parallel_trace::measure("session_lookup", || {
+                            self.sessions.iter().position(|s| {
+                                s.acp_id.as_deref() == Some(child_session_id.as_str())
+                            })
+                        })
                     {
                         self.sessions[child_idx].busy = false;
-                        self.sessions[child_idx].flush_stream();
                         self.archive_managed_child(child_idx, cx);
+                        self.finish_managed_display(child_idx, cx);
                     }
                     if !self.sessions[idx].history_loaded
                         && self.sessions[idx].display_snapshot.is_some()
@@ -4751,8 +4906,9 @@ impl ChatApp {
             }
         }
         // 驻留只有 1.5 秒：排一个准点定时器，别让 1 秒心跳把收起拖到两秒多
-        if let Some(until) = self.sessions.iter().filter_map(|s| s.live_linger_until()).min()
-            && self.linger_timer != Some(until)
+        if let Some(until) = parallel_trace::measure("linger_scan", || {
+            self.sessions.iter().filter_map(|s| s.live_linger_until()).min()
+        }) && self.linger_timer != Some(until)
         {
             self.linger_timer = Some(until);
             cx.spawn(async move |this, cx| {
@@ -4824,8 +4980,10 @@ impl ChatApp {
             // 侧问影子会话：整份都不落盘（不建档、不开日志、不写记录）
             return false;
         }
-        self.ensure_log(idx);
-        self.sessions[idx].log.as_mut().is_some_and(|log| log.append(record).is_ok())
+        parallel_trace::measure("log_open", || self.ensure_log(idx));
+        parallel_trace::measure("log_append", || {
+            self.sessions[idx].log.as_mut().is_some_and(|log| log.append(record).is_ok())
+        })
     }
 
     /// 内核改了文件：改动前后的内容存成 blob，日志里记哈希（回退时还原，见 rewind.rs）。
@@ -4963,7 +5121,7 @@ impl ChatApp {
         let s = &mut self.sessions[idx];
         let mode = s.mode_id().map(str::to_string);
         if let Some(log) = &mut s.log {
-            let _ = log.flush();
+            let _ = parallel_trace::measure("log_flush", || log.flush());
         }
         if let Some(meta) = &mut s.meta {
             // 续接到别的 agent 后，会话就归新的 agent 了
@@ -4976,7 +5134,7 @@ impl ChatApp {
             meta.web = (s.kind == SessionKind::Chat).then_some(s.web);
             meta.mode = mode;
             meta.updated_ms = now_ms();
-            let _ = store.save_meta(meta);
+            let _ = parallel_trace::measure("meta_save", || store.save_meta(meta));
         }
     }
 
@@ -5026,6 +5184,7 @@ impl ChatApp {
 
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _trace = parallel_trace::span("root_render", "");
         static FIRST_FRAME: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if !FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -5074,7 +5233,7 @@ impl Render for ChatApp {
 
         // 顶栏是主窗的固定一条（见 chrome.rs）：侧栏、工作区、弹出面板都在它下面
         let chrome_bar = self.render_header(window, cx);
-        let workspace = self.render_workspace(cx);
+        let workspace = self.render_workspace(window, cx);
 
         let mut root = div();
         // 中文回退字体：根上设一次，子元素换 font_family 时继承

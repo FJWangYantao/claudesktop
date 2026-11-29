@@ -28,6 +28,7 @@ struct ToolSummary {
     status: String,
     output: String,
     subagent: bool,
+    dispatched: bool,
 }
 
 #[derive(Default)]
@@ -57,9 +58,9 @@ impl Assistant {
             match seg {
                 Segment::Text(t) => out.push_str(&t),
                 Segment::Tool(ToolSummary { title, status, output, .. }) => {
-                    // 没等到结果的调用（上次退出时还在进行 / 等权限）
+                    // 已派发的后台任务有回执；没有回执的悬空调用按中断恢复。
                     let (status, output) = match status.as_str() {
-                        "completed" | "failed" | "cancelled" => (status, output),
+                        "dispatched" | "completed" | "failed" | "cancelled" => (status, output),
                         _ => ("interrupted".to_string(), String::new()),
                     };
                     if !out.is_empty() && !out.ends_with('\n') {
@@ -122,7 +123,8 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                 in_turn = true;
             }
             Record::Event { event } => match event {
-                KernelEvent::BackgroundResumed { context, .. } => {
+                KernelEvent::BackgroundResumed { context, .. }
+                | KernelEvent::SubagentResumed { context, .. } => {
                     messages.extend(assistant.take());
                     questions.clear();
                     messages.push(ChatMessage::new("user", context.clone()));
@@ -159,9 +161,12 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                     legacy_reports.remove(task);
                     if let Some(run) = subagents.get_mut(task) {
                         run.finished = true;
+                        run.reason.clone_from(reason);
                         run.report.clone_from(report);
                     }
-                    if let Some(tool) = assistant.tool(task) {
+                    if let Some(tool) = assistant.tool(task)
+                        && !tool.dispatched
+                    {
                         tool.status = outcome.tool_status().into();
                         tool.output =
                             crate::subagent::report_result(*outcome, reason, report.as_deref());
@@ -182,9 +187,12 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                     legacy_reports.remove(call_id);
                     if let Some(run) = subagents.get_mut(call_id) {
                         run.finished = true;
+                        run.reason.clone_from(reason);
                         run.report.clone_from(report);
                     }
-                    if let Some(tool) = assistant.tool(call_id) {
+                    if let Some(tool) = assistant.tool(call_id)
+                        && !tool.dispatched
+                    {
                         tool.status = outcome.tool_status().into();
                         tool.output =
                             crate::subagent::report_result(*outcome, reason, report.as_deref());
@@ -220,6 +228,15 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                     if let Some(tool) = assistant.tool(id) {
                         if let Some(t) = new_title {
                             tool.title = t.clone();
+                        }
+                        if tool.subagent
+                            && new_status.as_deref() == Some("in_progress")
+                            && let Some(receipt) = raw_output
+                        {
+                            tool.dispatched = true;
+                            tool.status = "dispatched".into();
+                            tool.output = receipt.clone();
+                            continue;
                         }
                         let run = tool.subagent.then(|| subagents.get_mut(id)).flatten();
                         if run.as_ref().is_some_and(|run| run.finished) {

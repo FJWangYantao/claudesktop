@@ -116,6 +116,8 @@ pub struct DockArea {
 
     center: PaneTree,
     docks: HashMap<DockPlacement, DockRegion>,
+    // claudesktop patch: 宿主页面临时隐藏的区域，不写入布局。
+    hidden_dock: Option<DockPlacement>,
 
     groups: HashMap<NodeId, Cached<TabGroup>>,
     splits: HashMap<NodeId, CachedSplit>,
@@ -154,6 +156,7 @@ impl DockArea {
             this: cx.weak_entity(),
             center: PaneTree::new(RootKind::Split),
             docks: HashMap::new(),
+            hidden_dock: None,
             groups: HashMap::new(),
             splits: HashMap::new(),
             panels: HashMap::new(),
@@ -304,13 +307,31 @@ impl DockArea {
         self.docks.contains_key(&placement)
     }
 
-    /// Whether a dock is on screen. A dock the area does not have is never
-    /// open, so this answers the question a caller usually means without a
-    /// preceding [`Self::has_dock`].
+    /// Whether a dock is set to open, even when temporarily hidden. A dock
+    /// the area does not have is never open.
     pub fn is_dock_open(&self, placement: DockPlacement) -> bool {
         self.docks
             .get(&placement)
             .is_some_and(|pane| pane.dock.is_open())
+    }
+
+    /// claudesktop patch: Temporarily hide a side dock while retaining its layout.
+    /// This changes panel visibility without emitting a layout change.
+    pub fn set_hidden_dock(
+        &mut self,
+        placement: Option<DockPlacement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placement = placement.filter(|placement| *placement != DockPlacement::Center);
+        if self.hidden_dock != placement {
+            self.hidden_dock = placement;
+            self.reconcile(window, cx);
+        }
+    }
+
+    pub fn hidden_dock(&self) -> Option<DockPlacement> {
+        self.hidden_dock
     }
 
     /// Open a closed dock or close an open one. A dock that is not
@@ -896,9 +917,12 @@ impl DockArea {
     /// The container, not the panel inside it: this is what keeps a zoomed
     /// group's tab bar on screen.
     fn zoomed_view(&self) -> Option<AnyView> {
-        match self.zoomed? {
-            Zoomed::Group(node) => Some(self.groups.get(&node)?.entity.clone().into()),
+        let Zoomed::Group(node) = self.zoomed?;
+        if self.hidden_dock.is_some_and(|placement| self.placement_of_node(node) == Some(placement))
+        {
+            return None;
         }
+        Some(self.groups.get(&node)?.entity.clone().into())
     }
 }
 
@@ -1084,8 +1108,9 @@ impl DockArea {
         // applying it needs `&mut self` to fill the caches.
         let mut plans = Vec::new();
         plan_tree(&self.center, false, self.locked, &mut plans);
-        for pane in self.docks.values() {
-            plan_tree(&pane.tree, !pane.dock.is_open(), self.locked, &mut plans);
+        for (&placement, pane) in &self.docks {
+            let collapsed = !pane.dock.is_open() || self.hidden_dock == Some(placement);
+            plan_tree(&pane.tree, collapsed, self.locked, &mut plans);
         }
 
         // Sets rather than vectors: these are membership tests, run once per
@@ -1571,6 +1596,9 @@ impl DockArea {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if self.hidden_dock == Some(placement) {
+            return None;
+        }
         let pane = self.docks.get(&placement)?;
         let dock = self.dock_context(placement, &pane.dock);
 

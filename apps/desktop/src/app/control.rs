@@ -65,6 +65,7 @@ impl ChatApp {
 
     /// 执行一件控制请求。任何一步失败都回一个带 `error` 的 JSON。
     fn handle_control_envelope(&mut self, mut envelope: ControlEnvelope, cx: &mut Context<Self>) {
+        let _trace = envelope.probe.begin();
         // 把动作取出来（占位换掉），`envelope` 本身还完整，最后统一由它回话
         let action = std::mem::replace(&mut envelope.action, ControlAction::Health);
         match action {
@@ -503,6 +504,7 @@ impl ChatApp {
         if self.control_waiters.is_empty() {
             return;
         }
+        let _trace = crate::parallel_trace::span("control_waiters", "");
         let sessions = &self.sessions;
         let waiters = &mut self.control_waiters;
         let mut done: Vec<(SyncSender<HttpResponse>, HttpResponse)> = Vec::new();

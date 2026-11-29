@@ -1,5 +1,5 @@
 //! 用量页：一页从上往下看完——四个总数（费用、Token、轮数、缓存命中）、趋势图、模型和会话排行、
-//! 星期 × 小时的热力、请求明细。时间范围和首页共用（`overview_range`）。
+//! 星期 × 小时的热力、请求明细。每次打开选中最近 7 天。
 //!
 //! 没有页签：点趋势图的一天、模型或会话的一行，是给整页加筛选（页顶列出来，点 × 去掉），
 //! 筛选存在 `RequestsView` 的 `day` / `model` / `session` 上，请求明细和费用跟着同一份筛选走。
@@ -14,12 +14,14 @@ use super::widgets::Surface;
 use crate::pricing::Cost;
 use crate::theme::rgb;
 use crate::theme::*;
-use crate::usage::{self, Board, Filter, WEEKDAYS};
+use crate::usage::{self, Board, Filter, UsageCount, WEEKDAYS};
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 /// 设置页里「用量」占的分类下标（不在导航里列，见 `render_settings`）
 pub(super) const USAGE_TAB: usize = 8;
@@ -31,7 +33,7 @@ const PAGE_ROWS: usize = 6;
 const MODEL_ROWS: usize = 8;
 
 /// 趋势图高度
-const CHART_H: Rems = rems(8.);
+const CHART_H: Rems = rems(9.);
 
 /// 页顶的一个筛选标签：(元素 ID, 图标, 文字, 去掉它)
 type FilterChip = (&'static str, IconAll, String, fn(&mut ChatApp));
@@ -44,11 +46,53 @@ pub(super) enum Metric {
     Turns,
 }
 
+impl Metric {
+    fn value(self, count: UsageCount) -> u64 {
+        match self {
+            Self::Tokens => count.tokens,
+            Self::Turns => count.turns as u64,
+        }
+    }
+
+    fn label(self, value: u64) -> String {
+        let unit = match self {
+            Self::Tokens => "token",
+            Self::Turns => "轮",
+        };
+        format!("{} {unit}", usage::compact(value))
+    }
+}
+
+struct TrendSegment {
+    model: SharedString,
+    value: u64,
+    color: Rgba,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum UsageRange {
+    All,
+    Month,
+    #[default]
+    Week,
+}
+
+impl UsageRange {
+    fn days(self) -> Option<u64> {
+        match self {
+            Self::All => None,
+            Self::Month => Some(30),
+            Self::Week => Some(7),
+        }
+    }
+}
+
 /// 用量页的状态（筛选在 `RequestsView` 上）。
 #[derive(Default)]
 pub(super) struct UsagePage {
     /// 进用量页之前停在设置的哪个分类（从用量页去「设置」时回到那里）
     pub(super) settings_tab: usize,
+    range: UsageRange,
     metric: Metric,
     /// 会话排行多列出来的页数
     more: usize,
@@ -57,6 +101,7 @@ pub(super) struct UsagePage {
 impl ChatApp {
     /// 打开用量页，不带筛选（侧栏、命令面板、首页摘要条）。
     pub(crate) fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_page.range = UsageRange::Week;
         self.set_usage_filter(None, None, None);
         if self.settings_form.tab != USAGE_TAB {
             self.usage_page.settings_tab = self.settings_form.tab;
@@ -101,23 +146,23 @@ impl ChatApp {
         Some(s.meta.as_ref().map_or_else(|| format!("live-{token}"), |m| m.id.clone()))
     }
 
-    fn range_days(&self) -> Option<u64> {
-        match self.overview_range {
-            1 => Some(30),
-            2 => Some(7),
-            _ => None,
-        }
+    pub(super) fn usage_range_days(&self) -> Option<u64> {
+        self.usage_page.range.days()
     }
 
     /// 整页：标题行（范围、关闭）固定，下面滚动。
     pub(super) fn render_usage_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let ranges = seg_control(
             "usage-range",
-            [(0, "全部"), (1, "30 天"), (2, "7 天")],
-            self.overview_range,
+            [(UsageRange::All, "全部"), (UsageRange::Month, "30 天"), (UsageRange::Week, "7 天")],
+            self.usage_page.range,
             |this, range, _, cx| {
-                this.overview_range = range;
-                this.usage_page.more = 0;
+                if this.usage_page.range == range {
+                    return;
+                }
+                this.usage_page.range = range;
+                this.requests_view.day = None;
+                this.usage_filter_changed();
                 this.sync_requests(cx);
                 cx.notify();
             },
@@ -204,7 +249,17 @@ impl ChatApp {
         let session_id = v.session.and_then(|t| self.usage_session_id(t));
         let filter =
             Filter { day: v.day, model: v.model.as_deref(), session: session_id.as_deref() };
-        let b = usage::board(&self.usage_stats(), now, offset, self.range_days(), filter);
+        let stats = self.usage_stats();
+        let b = usage::board(&stats, now, offset, self.usage_range_days(), filter);
+        // 跨天、切档或点筛选时，同一模型沿用同一颜色。
+        let colors: HashMap<&str, Rgba> = stats
+            .iter()
+            .filter_map(|t| t.model.as_deref())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, model)| (model, usage_model_color(i)))
+            .collect();
         let costs = self.request_costs();
 
         div()
@@ -212,13 +267,13 @@ impl ChatApp {
             .gap_6()
             .children(self.render_usage_filters(today, cx))
             .child(self.render_usage_totals(&b, costs.as_deref()))
-            .child(self.render_usage_trend(&b, today, cx))
+            .child(self.render_usage_trend(&b, today, &colors, cx))
             .child(
                 div()
                     .h_flex()
                     .items_start()
                     .gap_4()
-                    .child(self.render_model_rank(&b, costs.as_deref(), cx))
+                    .child(self.render_model_rank(&b, &colors, costs.as_deref(), cx))
                     .child(self.render_session_rank(&b, costs.as_deref(), cx)),
             )
             .child(render_usage_heat(&b))
@@ -311,9 +366,13 @@ impl ChatApp {
     }
 
     /// 四个总数：费用（网关）、Token、轮数、缓存命中（网关），下面一句补充（涨跌、省了多少）。
-    fn render_usage_totals(&self, b: &Board, costs: Option<&super::requests_view::Derived>) -> Div {
+    fn render_usage_totals(
+        &self,
+        b: &Board<'_>,
+        costs: Option<&super::requests_view::Derived>,
+    ) -> Div {
         let dash = || "—".to_string();
-        let prev_label = match self.range_days() {
+        let prev_label = match self.usage_range_days() {
             Some(7) => "上 7 天",
             _ => "上 30 天",
         };
@@ -405,8 +464,14 @@ impl ChatApp {
         ))
     }
 
-    /// 趋势：每天（跨度长时每周）一根柱子，按 token 或轮数；点一天只看那天，再点一次去掉。
-    fn render_usage_trend(&self, b: &Board, today: i64, cx: &mut Context<Self>) -> Div {
+    /// 模型用量叠成柱子，折线沿柱顶连接每天（跨度长时每周）的总量。
+    fn render_usage_trend(
+        &self,
+        b: &Board<'_>,
+        today: i64,
+        colors: &HashMap<&str, Rgba>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metric = self.usage_page.metric;
         let switch = seg_control(
             "usage-metric",
@@ -418,88 +483,81 @@ impl ChatApp {
             },
             cx,
         );
-        let value = |d: &usage::DayRow| match metric {
-            Metric::Tokens => d.tokens,
-            Metric::Turns => d.turns as u64,
-        };
         let title = if b.weekly { "每周" } else { "每天" };
-        if b.series.iter().all(|d| d.turns == 0) {
-            return panel(title, Some(switch.into_any_element()), empty("这段时间还没有对话"));
-        }
-        let max = b.series.iter().map(value).max().unwrap_or(0).max(1);
+        let peak = b.series.iter().map(|d| metric.value(d.total)).max().unwrap_or(0);
         let picked = self.requests_view.day;
-        // 柱子多（30 天、按周的全部）时缝窄一点
-        let gap = if b.series.len() > 40 { px(1.) } else { px(3.) };
-        let mut bars = div().h_flex().items_end().gap(gap).h(CHART_H).w_full();
+        let mut plot = Vec::with_capacity(b.series.len());
+        let mut columns = div().h_flex().size_full();
         for (i, d) in b.series.iter().enumerate() {
-            let n = value(d);
             let day = d.day;
             let when = if b.weekly {
                 format!("{} 起的一周", usage::date_label(day, today))
             } else {
                 usage::date_label(day, today)
             };
-            let tip: SharedString = if d.turns == 0 {
+            let tip: SharedString = if d.total.turns == 0 {
                 format!("{when} · 没有对话")
             } else {
-                format!("{when} · {} 轮 · {} token", d.turns, usage::compact(d.tokens))
+                format!(
+                    "{when} · {} · {}",
+                    Metric::Turns.label(d.total.turns as u64),
+                    Metric::Tokens.label(d.total.tokens)
+                )
             }
             .into();
-            let color = match picked {
-                Some(p) if p == day => CORAL,
-                Some(_) => Self::heat_color(1),
-                None => Self::heat_color(3),
-            };
-            let clickable = !b.weekly && day <= today;
-            let bar = div()
-                .w_full()
-                .rounded_sm()
-                .bg(rgb(if n == 0 { Self::heat_color(0) } else { color }))
-                // 没有对话的日子也留一道底线，看得出是 0 而不是没画
-                .h(if n == 0 { px(2.).into() } else { relative(n as f32 / max as f32) })
-                // 悬停整根柱子那一列（不只是柱子本身）就加深，看得出点的是哪天
-                .when(clickable && picked != Some(day), |d| {
-                    d.group_hover("usage-trend", |d| d.bg(rgb(Self::heat_color(4))))
-                });
+            let segments: Rc<[TrendSegment]> = d
+                .models
+                .iter()
+                .filter_map(|(&model, &count)| {
+                    let value = metric.value(count);
+                    (value > 0).then(|| TrendSegment {
+                        model: model.unwrap_or("未知模型").to_owned().into(),
+                        value,
+                        color: chart_color(colors, model),
+                    })
+                })
+                .collect();
+            plot.push(segments.clone());
             let column = div()
                 .id(("usage-trend", i))
-                .group("usage-trend")
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .v_flex()
-                .justify_end()
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(bar);
-            // 按周画的不能点（筛选按天）
-            bars = bars.child(if !clickable {
-                column
-            } else {
-                column.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    let v = &mut this.requests_view;
-                    v.day = (v.day != Some(day)).then_some(day);
-                    this.usage_filter_changed();
-                    cx.notify();
-                }))
-            });
+                .when(picked == Some(day), |d| d.bg(with_alpha(rgb(CORAL), 0.10)))
+                .tooltip(move |window, cx| {
+                    let (tip, segments) = (tip.clone(), segments.clone());
+                    Tooltip::element(move |_, _| trend_tooltip(tip.clone(), &segments, metric))
+                        .build(window, cx)
+                });
+            columns = columns.child(column.when(!b.weekly, |d| {
+                d.cursor_pointer().hover(|d| d.bg(with_alpha(rgb(CORAL), 0.08))).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let v = &mut this.requests_view;
+                        v.day = (v.day != Some(day)).then_some(day);
+                        this.usage_filter_changed();
+                        cx.notify();
+                    }),
+                )
+            }));
         }
-        // 横轴只标头、中、尾三个日子
-        let label = |d: Option<&usage::DayRow>| {
-            div()
-                .text_size(TEXT_META)
-                .text_color(rgb(INK_SOFT))
-                .font_features(tabular_nums())
-                .children(d.map(|d| short_date(d.day, today)))
-        };
-        let axis = div()
-            .h_flex()
-            .justify_between()
-            .child(label(b.series.first()))
-            .child(label(b.series.get(b.series.len() / 2)))
-            .child(label(b.series.last()));
-        let total = match metric {
-            Metric::Tokens => format!("峰值 {} token", usage::compact(max)),
-            Metric::Turns => format!("峰值 {max} 轮"),
-        };
+        let chart = div()
+            .relative()
+            .w_full()
+            .h(CHART_H)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        paint_trend(bounds, &plot, peak, window);
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(columns);
+        let peak_label = format!("峰值 {}", metric.label(peak));
         panel(
             title,
             Some(
@@ -507,18 +565,19 @@ impl ChatApp {
                     .h_flex()
                     .items_center()
                     .gap_3()
-                    .child(div().text_size(TEXT_SMALL).text_color(rgb(INK_SOFT)).child(total))
+                    .child(div().text_size(TEXT_SMALL).text_color(rgb(INK_SOFT)).child(peak_label))
                     .child(switch)
                     .into_any_element(),
             ),
-            div().v_flex().gap_1().child(bars).child(axis),
+            div().v_flex().gap_1().child(chart).child(trend_axis(&b.series, today)),
         )
     }
 
     /// 模型排行（按轮数）：轮数、token、占比、费用；点一行只看这个模型，再点一次去掉。
     fn render_model_rank(
         &self,
-        b: &Board,
+        b: &Board<'_>,
+        colors: &HashMap<&str, Rgba>,
         costs: Option<&super::requests_view::Derived>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -546,6 +605,7 @@ impl ChatApp {
                     m.name.clone(),
                     meta.join(" · "),
                     m.turns as f32 / max as f32,
+                    chart_color(colors, Some(&m.name)),
                     on,
                     true,
                     None,
@@ -569,7 +629,7 @@ impl ChatApp {
     /// 会话排行（按 token）：点一行只看这个会话，右边的箭头打开它。
     fn render_session_rank(
         &self,
-        b: &Board,
+        b: &Board<'_>,
         costs: Option<&super::requests_view::Derived>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -617,6 +677,7 @@ impl ChatApp {
                 title,
                 meta.join(" · "),
                 r.tokens as f32 / max as f32,
+                rgb(Self::heat_color(3)),
                 on,
                 token.is_some(),
                 open,
@@ -650,8 +711,102 @@ impl ChatApp {
     }
 }
 
+fn chart_color(colors: &HashMap<&str, Rgba>, model: Option<&str>) -> Rgba {
+    model.and_then(|name| colors.get(name).copied()).unwrap_or_else(|| rgb(INK_FAINT))
+}
+
+fn paint_trend(
+    bounds: Bounds<Pixels>,
+    columns: &[Rc<[TrendSegment]>],
+    peak: u64,
+    window: &mut Window,
+) {
+    if columns.is_empty() || bounds.size.width <= px(0.) {
+        return;
+    }
+    let rem = window.rem_size();
+    let inset = rems(0.3).to_pixels(rem);
+    let height = bounds.size.height - inset * 2.;
+    let baseline = bounds.bottom() - inset;
+    let column_w = bounds.size.width / columns.len() as f32;
+    let bar_w = (column_w * 0.6).min(rems(3.).to_pixels(rem));
+    for ratio in [0., 0.25, 0.5, 0.75, 1.] {
+        let origin = point(bounds.left(), baseline - height * ratio);
+        let grid = Bounds::new(origin, size(bounds.size.width, px(1.)));
+        window.paint_quad(fill(grid, rgb(if ratio == 0. { LINE_STRONG } else { LINE })));
+    }
+
+    let scale = peak.max(1) as f32;
+    let mut tops = Vec::with_capacity(columns.len());
+    for (i, segments) in columns.iter().enumerate() {
+        let x = bounds.left() + column_w * (i as f32 + 0.5);
+        let mut cumulative = 0;
+        let mut bottom = baseline;
+        for segment in segments.iter() {
+            cumulative += segment.value;
+            let top = baseline - height * (cumulative as f32 / scale);
+            let bar = Bounds::new(point(x - bar_w / 2., top), size(bar_w, bottom - top));
+            window.paint_quad(fill(bar, segment.color));
+            bottom = top;
+        }
+        tops.push(point(x, bottom));
+    }
+
+    // 用实际堆叠出来的柱顶画折线，空白日的点落在零线上。
+    if let Some((first, rest)) = tops.split_first() {
+        let mut line = PathBuilder::stroke(px(1.5));
+        line.move_to(*first);
+        for &p in rest {
+            line.line_to(p);
+        }
+        if let Ok(path) = line.build() {
+            window.paint_path(path, rgb(INK));
+        }
+    }
+    if tops.len() <= 30 {
+        for p in tops {
+            super::motion::paint_dot(p, inset * 0.55, rgb(INK), window);
+        }
+    }
+}
+
+fn trend_tooltip(title: SharedString, segments: &[TrendSegment], metric: Metric) -> Div {
+    div().v_flex().gap_1().py_1().font_features(tabular_nums()).child(title).children(
+        segments.iter().map(|segment| {
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(div().size_2().flex_shrink_0().rounded_sm().bg(segment.color))
+                .child(div().flex_1().child(segment.model.clone()))
+                .child(div().text_color(rgb(INK_SOFT)).child(metric.label(segment.value)))
+        }),
+    )
+}
+
+fn trend_axis(series: &[usage::DayRow<'_>], today: i64) -> Div {
+    let label = |row: &usage::DayRow<'_>| {
+        div()
+            .text_size(TEXT_META)
+            .text_color(rgb(if row.day == today { INK } else { INK_SOFT }))
+            .font_features(tabular_nums())
+            .whitespace_nowrap()
+            .child(short_date(row.day, today))
+    };
+    let axis = div().h_flex();
+    if series.len() <= 7 {
+        axis.children(series.iter().map(|row| {
+            label(row).flex_1().min_w_0().overflow_hidden().text_ellipsis().text_center()
+        }))
+    } else {
+        axis.justify_between().children(
+            [0, series.len() / 2, series.len() - 1].into_iter().map(|i| label(&series[i])),
+        )
+    }
+}
+
 /// 时段：一行一个星期几、一格一个小时，颜色按轮数分 4 档（同首页热力图的色阶）。
-fn render_usage_heat(b: &Board) -> Div {
+fn render_usage_heat(b: &Board<'_>) -> Div {
     let max = b.heat.iter().flatten().copied().max().unwrap_or(0);
     if max == 0 {
         return panel("时段", None, empty("这段时间还没有对话"));
@@ -745,6 +900,7 @@ fn bar_row(
     title: impl Into<SharedString>,
     meta: String,
     share: f32,
+    color: Rgba,
     on: bool,
     clickable: bool,
     trailing: Option<AnyElement>,
@@ -784,18 +940,17 @@ fn bar_row(
                 )
                 .children(trailing),
         )
-        .child(bar(share))
+        .child(bar(share, color))
 }
 
-/// 细条形：底色是热力图的空格色，填充是三档色。
-fn bar(share: f32) -> Div {
-    div().h(px(6.)).w_full().rounded_full().bg(rgb(ChatApp::heat_color(0))).child(
-        div()
-            .h_full()
-            .w(relative(share.clamp(0., 1.)))
-            .rounded_full()
-            .bg(rgb(ChatApp::heat_color(3))),
-    )
+/// 细条形：底色沿用热力图的空格色。
+fn bar(share: f32, color: Rgba) -> Div {
+    div()
+        .h(px(6.))
+        .w_full()
+        .rounded_full()
+        .bg(rgb(ChatApp::heat_color(0)))
+        .child(div().h_full().w(relative(share.clamp(0., 1.))).rounded_full().bg(color))
 }
 
 fn empty(text: &'static str) -> Div {

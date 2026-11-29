@@ -43,15 +43,37 @@ pub(crate) fn run_pending_prompt(
     }
 }
 
+pub(super) enum BackgroundResume {
+    Command(bgtasks::ResumeRequest),
+    Subagents(subagent::Resume),
+}
+
 /// 完成通知占一轮；不触发用户提交钩子，也不写入自动审批的用户授权历史。
 pub(super) fn run_background(
     inner: Arc<Inner>,
     session: String,
     flag: Arc<AtomicBool>,
-    req: bgtasks::ResumeRequest,
+    resume: BackgroundResume,
 ) {
-    // 领取后发布新快照。由工作线程发，允许宿主在完成通知的回调里同步领取。
-    bgtasks::notify_kernel(Some(inner.kernel_id));
+    let event = match resume {
+        BackgroundResume::Command(req) => {
+            // 在工作线程发领取后的快照，允许宿主在完成通知的回调里同步领取。
+            bgtasks::notify_kernel(Some(inner.kernel_id));
+            KernelEvent::BackgroundResumed {
+                id: req.id,
+                context: req.context,
+                command: req.command,
+                exit_code: req.exit_code,
+                duration_secs: req.duration_secs,
+            }
+        }
+        BackgroundResume::Subagents(req) => req.event(),
+    };
+    let (KernelEvent::BackgroundResumed { context, .. }
+    | KernelEvent::SubagentResumed { context, .. }) = &event
+    else {
+        unreachable!("后台续办事件");
+    };
     if let Err(error) = inner.wake_history(&session) {
         if !flag.load(Ordering::SeqCst) {
             inner.finish(&session, &flag);
@@ -64,19 +86,10 @@ pub(super) fn run_background(
         }
         return;
     }
-    if !inner.commit(&session, &flag, vec![ChatMessage::new("user", req.context.clone())]) {
+    if !inner.commit(&session, &flag, vec![ChatMessage::new("user", context.clone())]) {
         return;
     }
-    inner.emit(
-        Some(&session),
-        KernelEvent::BackgroundResumed {
-            id: req.id,
-            context: req.context,
-            command: req.command,
-            exit_code: req.exit_code,
-            duration_secs: req.duration_secs,
-        },
-    );
+    inner.emit(Some(&session), event);
     run_turn(inner, session, flag);
 }
 
@@ -589,11 +602,13 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
 
         // 同一步的多个调用执行完（连续的只读调用并行）；assistant 消息和全部结果一起写进历史，
         // 保证 tool_calls 后面总跟着对应的 tool 消息
-        let Some(outputs) = inner.run_tools(session, &cwd, &outcome.tool_calls, flag) else {
+        let Some(mut outputs) = inner.run_tools(session, &cwd, &outcome.tool_calls, flag) else {
             return Steps::Stopped;
         };
         // 用户在提问卡片上选了「自己说」/ 取消：结果写进历史后这一轮就结束
-        let waiting = outputs.iter().any(|o| o.wait_background);
+        let child_waits: Vec<_> =
+            outputs.iter_mut().filter_map(|o| o.subagent_wait.take()).collect();
+        let waiting = !child_waits.is_empty() || outputs.iter().any(|o| o.wait_background);
         let halt = outcome
             .tool_calls
             .iter()
@@ -643,6 +658,9 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         step.append(&mut image_message);
         if !inner.commit(session, flag, step) {
             return Steps::Stopped;
+        }
+        if !child_waits.is_empty() {
+            inner.wait_for_subagents(session, flag, child_waits);
         }
         // 工具结果还没被端点数过
         inner.measure(session, measured_tokens, unmeasured);

@@ -3,11 +3,24 @@
 接新任务前先读这一页；踩到新的坑就往对应小节加一行（是什么现象、为什么、怎么绕开）。
 按主题分节，写完超过一屏就往下归档。
 
+- **子会话休眠与续发**（2026-11-29）。子会话 ID 含 `/`，快照文件名须换成单个安全组件。先发布报告，再在工作线程卸载上下文。续发先占运行名额，恢复后才追加指令。桌面快照读取期间，把续发指令与后续事件按顺序回放；父会话回放生命周期事件时，不再对同一子会话重复执行续发或归档。 子会话没有自己的 `TurnEnded`，终态处理须刷出合并中的最后一块正文并关闭日志句柄。 回归覆盖同一父会话连续完成 13 个子任务、恢复第一份上下文、关闭后清理快照。隐藏窗口验证四份报告逐次交付、再续发一次、日志顺序及重启后侧栏展开、收起和重看，见 `.claudesktop/bench/subagent-reclaim-20261129-03/`。
 - 后台命令可能先于发起轮结束。完成快照和 `TurnEnded` 都要尝试领取续办，在内核按会话原子消费；后台结果单独标记轮次，否则统计会覆盖用户刚聊完的那一轮。
+- **Windows 清理远端跟踪引用**（2026-11-29）：沙箱内 Git 连不上本机代理时，授权后运行 `git remote prune origin --dry-run` 核对名单。PowerShell 文本管道的 CRLF 会让 `git update-ref --stdin` 报 `extra input`。核对提交仍可从其他引用找到后，直接用 `git remote prune origin`。
+- **清理被工作树占用的已合并分支**（2026-11-29）：工作树有未提交改动时，可在原提交执行 `git switch --detach <原提交>`。核对操作前后的状态与差异一致，再用 `git branch -d`。
+- **移除旧工作树前检查被忽略的文件**（2026-11-29）：普通 `git status` 看不到 `.cargo/config.toml` 和 `.claudesktop/` 等本地数据。用 `git status --short --ignored` 核对，再把需保留的内容归档并逐文件校验。
 
 ## 构建 / 测试
 
+- **侧栏无头交互需要先绘制命中区**（2026-11-29）。隐藏窗口发 `WM_MOUSEMOVE`、按下、拖动或松手后，用 `WM_GPUI_FORCE_UPDATE_WINDOW`（`0x405`）推进离屏绘制。展开后根据新位置点「收起」，避免点到新增行。左右卡片展开、收起、拖动落位和重启保序的截图在 `.claudesktop/bench/sidebar-cards-20261129/`。
 - **Codex 沙箱的临时 HTML 可能跨调用不可见**（2026-11-29）。`am render` 回退到带 `#!sandbox` 的 `Temp` 后，下一次命令找不到产物。用 `--no-open -o` 直接写入项目忽略的 `.claudesktop/answer-me-with-html/`，再用产物路径交付。
+- **并行压测的回环请求和进程树采样**（2026-11-29）。控制口有发现文件但 Node 连回环报 `EACCES` 时，检查沙箱网络权限。旧采样按父 PID 递归并缓存一秒，曾在 4 个主会话组误计 237 个进程。`-LiveTree` 每次用 Toolhelp 取进程快照，比较父子进程的创建时间排除过期父 PID，并同时采样主进程线程数。旧结果留档用于排查。
+- **混合并发基线**（2026-11-29）。`tools/parallel-bench.mjs` 实跑 1 / 4 / 12 主会话各三轮，每主会话 4 子代理，核对 51 个主会话及 204 份子会话日志。12 + 48 组的控制口 p95 三轮中位 149 ms，最多 49 个本地模型请求在途。单轮 1000 条冷历史组达到 439 ms。控制口往返是代理指标，输入到绘制另测。数据在 `.claudesktop/bench/parallel-baseline-20261129-03/`、`parallel-cold-20261129-01/` 和 `parallel-faults-20261129-01/`。
+- **并发诊断构建无需截图依赖**（2026-11-29）。Release 开截图特性以 6 个作业并行编译时，`gpui-component` 报 LLVM 内存不足。并发探针改用无新增依赖的 `parallel-trace`，固定 `D:/t3` 并用 `-j 1`；别在压测进行时同时编译。
+- **并发控制口长尾主要在 GPUI 排队**（2026-11-29）。同一 Release 开关交替测试 200 / 1000 条冷历史各三对，均为 12 主会话 + 48 子代理。6 个逐轮最慢探针的 85%–96% 花在排队，子会话创建和收尾用掉事件处理时间的 49%–64%。先验证事件消费让步与父子状态同步频率。原始汇总在 `.claudesktop/bench/parallel-trace-build-20261129/diagnosis.json`。串行构建通过，已采样的 Cargo、编译器和链接器合计最高约 2.13 GiB。
+- **内核事件消费按 4 ms 让步**（2026-11-29）。mpsc 持续 ready 时不会自己挂起，达到预算后唤醒当前任务并返回一次 Pending。完整处理当前事件后才让步，顺序不变。200 / 1000 条冷历史各三对，12 主 + 48 子，输入到离屏绘制 p95 三轮中位 101 → 37 / 146 → 44 ms。整批时间分别 +5.4% / +0.2%，内核事件入队到消费 p95 则 39 → 125 / 52 → 162 ms。原始对照在 `.claudesktop/bench/parallel-budget-build-20261129/comparison.json`，保留绘制触发与硬件呈现的边界。
+- **侧栏子会话归属一次建索引**（2026-11-29）。旧分组让每个父会话扫描整份列表，折叠预览还会再扫。新索引按父令牌和持久化 ID 合并，去重并保留打开顺序；指纹只算时间档位。12 主 + 48 子且有 1000 条冷历史时，侧栏同步每轮累计中位 262.5 → 54.2 ms，输入到离屏绘制 p95 中位 51.9 → 45.7 ms。对照固定 4 ms 事件预算，数据在 `.claudesktop/bench/parallel-sidebar-build-20261129/comparison.json`。
+- **后台子任务终态可能早于派发回执**（2026-11-29）。父卡片保留已到达的终态，历史给模型保留当时的派发回执，报告由后台续办单独送入。主轮让出时，后台子任务的审批与工具状态要留给子任务自己收尾。 控制接口的 `wait: true` 到主轮让出就可以返回。用隐藏窗口和四个可单独放行的模拟子会话验证，父会话先回复用户追问，再收到四次单报告续办。日志在 `.claudesktop/bench/parallel-1795929766433/`。
+- **子任务报告合并按完成时刻排序**（2026-11-29）。等主轮空闲再领取时，等待登记顺序可能和报告返回顺序相反。空闲会话收到停止后也无需等前台结束事件。隐藏窗口用 `subagent-stop-check.mjs` 验证先返回 3、1、4 号报告，停止中途插问后按该顺序续办，2 号仍可单独唤醒，空闲时重复停止仍返回 `idle`。结果见 `.claudesktop/bench/parallel-1795930332666/`。
 - **隔离源码快照可用 ZIP 保留中文路径**（2026-11-28）。本机 `tar.exe` 解 `git archive` 生成的 TAR 时，部分中文文档路径报 `Invalid empty pathname`。改用 `git archive --format=zip` 和 `Expand-Archive -LiteralPath` 已复核。
 - **本机 cargo 在 `D:\dev\cargo\bin`，不在 PATH 里**（2026-11-25）：`cargo`/`rustfmt` 直接敲会报「无法将 cargo 项识别为 cmdlet」。先 `$env:Path="D:\dev\cargo\bin;$env:Path"` 再构建；目标目录固定 `$env:CARGO_TARGET_DIR="D:/t3"`，否则 `ring` 在项目内 `target` 下报 D8050。
 - **lld 链接器要用 `rust-lld.exe`，不是 `gcc-ld\lld-link.exe`**（2026-11-25）：本机 `D:\dev\cargo\config.toml` 里配 `linker` 时，`lib/rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe` 是固定 link flavor 的构建，会忽略并拒绝 rustc 传来的 `-flavor link`（报 `could not open 'link'`）；同目录树的 `...\bin\rust-lld.exe` 是多路复用器，接受该参数。链接器配好后 debug PDB 从 660 MB 降到 120 MB。`[profile.dev]` 与 `[profile.dev.package."*"]` 都设 `debug = false` / `line-tables-only`；`D:/t3/debug` 清理旧增量后从 20.8 GB 降到约 3.8 GB。裁剪 tree-sitter feature 后 debug exe 117.5 → 107.6 MB，`syntax.rs` 的别名表对缺失语言自动跳过，不用改代码。
@@ -278,6 +291,7 @@
   普通 release、fmt、全工作区 release Clippy 和 672 项测试通过，13 项忽略。普通 exe 位于 `capacity-release-05/claudesktop.exe`，SHA256 `d4afa6938c57b68fbe1010ce3cd4db04356debad138c4ef2828ed3faceb8612a`。
 - **用量索引按行补扫**：`.claudesktop/bench/usage-stream-01/final-ab-01/summary.json` 用 12 个普通隐藏进程验证约 48 MiB 的首次扫描、再追加约 12 MiB 后重启。每对缓存偏移、轮次和用量统计一致。
   首次索引的私有内存峰值中位 206.54 → 158.30 MiB，索引 42.51 → 21.54ms。追加后重启为 169.74 → 159.16 MiB、12.34 → 6.33ms。进程读取量基本持平，追加仅补读新字节。首次扫描的启动首帧中位 291.40 → 325.17ms，未观察到首帧加快。
+- **用量横轴从 1969 年开始**（2026-11-29）。旧压测轮次的 `at_ms=0` 也会保存在用量缓存，日期分桶跳过这些轮次即可保留全部总计。最近七天含本地当天，网关日志从第七天零点起读，缓存键也用这个零点。
 - **历史重放与磁盘搜索**：`.claudesktop/bench/history-replay-01/ab-01/summary.json` 记录同一约 48 MiB 日志的三轮交替 A/B，12 个隐藏进程。重放峰值私有内存增量中位 123.63 → 58.08 MiB，搜索 100.54 → 0.26 MiB。日志读取到重放完成为 96.21 → 83.77ms，磁盘扫描为 79.26 → 26.68ms。
   搜索峰值在选中命中前读取，从命令面板输入并确认后核对实际跳转。两边 12 次有效对话内容指纹相同，包含回退、短回复、长思考与附件。`normal-02` 的普通版验过有效历史、展开提示词和原图进请求，新回复追加到原会话。fmt、全工作区 release Clippy（-D warnings）、普通 release 构建及 674 项测试通过，13 项忽略。
   用同一 Cargo 源码副本构建 A/B 时，复制源码后刷新修改时间，避免 Cargo 把候选 core 错判为 Fresh（`after-stale`）。`normal-01` 在系统临时数据目录收到请求但等不到日志追加。改用本轮输出下的数据目录后通过，未改系统权限。搜索扫到上限后仍读完当前日志，后续回退可能移除暂存命中。
@@ -488,7 +502,7 @@
   判断这一轮是否已经报过；谁先抢到谁发 `SubagentFinished` + `ChildSessionClosed`，后来者只改
   内存不补事件（重复发会让桌面归档 / 卡片状态错乱）。由此：①`task_close` 关空闲子会话只释放、
   不能把已报的 Completed 改写成 Cancelled；②主轮取消时 `task_wait` 每轮循环都要看取消标志，
-  否则会阻塞到 600 秒超时；③配额（同时 4 / 累计 12）必须在插入子会话的那把写锁里查，否则同一轮
+  否则会阻塞到 600 秒超时；③同时运行的名额必须在插入子会话的那把写锁里查，否则同一轮
   并行的 `task` 会一起挤过；④`ChildSessionClosed` 路由在父会话上，桌面要按 `child_session_id`
   找子会话，不能拿事件的路由会话当子会话；⑤`task_send` 的续发（写 `running` + 发 Prompted）也要和
   取消 / 关闭共用 `subagent_events` 锁，否则桌面会先收 Closed 再收 Prompted、永久卡 busy；
@@ -874,6 +888,8 @@
      `with_alpha(rgb(CORAL), 0.8)`）。浅色纸面上觉得抢眼就先调这两个，别动 shader 结构。
 
 ## 模块化 Pane 工作台（dock / 弹出窗 / 终端 / 浏览器）
+
+- **进设置后右侧工作区还在**（2026-11-29，已修复）：设置替换对话正文时，主窗还在独立绘制右侧 Dock。用 `set_hidden_dock` 临时隐藏并停用面板，保留布局文件里的展开状态、宽度和选中项。`CLAUDESKTOP_OPEN=settings` 可无头验收，退出用「返回对话」复核恢复情况。
 
 - **gpui-base 的测试目标跑不起来**（2026-11-28）：`cargo check -p gpui-base --all-targets` 报约
   1600 条既有错误（`simulate_next_frame` / `advance_clock` / `HitboxId::placeholder` 这些 API

@@ -13,13 +13,17 @@ use crate::settings::*;
 use crate::theme::rgb;
 use crate::theme::*;
 use claudesktop_builtin::{
-    PermissionRules, Protocol, ProviderConfig, ThinkingLevel, ThinkingSpec, default_rules_path,
+    DEFAULT_SUBAGENT_CONCURRENCY, MAX_SUBAGENT_CONCURRENCY, MIN_SUBAGENT_CONCURRENCY,
+    PermissionRules, Protocol, ProviderConfig, ThinkingLevel, ThinkingSpec,
+    clamp_subagent_concurrency, default_rules_path,
 };
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::base::PopoverState;
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, NumberInput, Textarea, TextareaState,
+};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::slider::Slider;
@@ -193,6 +197,7 @@ pub struct SettingsForm {
     /// 输入补全用的模型；空 = 跟会话的
     suggest_model: Entity<InputState>,
     subagent_model: Entity<InputState>,
+    subagent_concurrency: Entity<InputState>,
     /// 一轮结束后提炼候选记忆开着没有（保存才生效，会重启自研内核）
     memory_suggest: bool,
     /// 聊天用的模型；空 = 跟档案的默认模型
@@ -250,6 +255,19 @@ impl SettingsForm {
         let subagent_model = cx.new(|cx| {
             InputState::new(window, cx).placeholder("留空用会话的模型，如 deepseek-chat")
         });
+        let subagent_concurrency = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(DEFAULT_SUBAGENT_CONCURRENCY.to_string())
+                .min(MIN_SUBAGENT_CONCURRENCY as f64)
+                .max(MAX_SUBAGENT_CONCURRENCY as f64)
+                .validate(|text, _| text.is_empty() || text.parse::<usize>().is_ok())
+        });
+        cx.subscribe(&subagent_concurrency, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let chat_model = cx.new(|cx| {
             InputState::new(window, cx).placeholder("留空用上面默认模型，如 deepseek-chat")
         });
@@ -300,6 +318,7 @@ impl SettingsForm {
             next_suggestion: false,
             suggest_model,
             subagent_model,
+            subagent_concurrency,
             memory_suggest: false,
             chat_model,
             chat_web: true,
@@ -548,6 +567,7 @@ impl ChatApp {
             || draft.memory_suggest != saved.memory_suggest
             || draft.suggest_model != saved.suggest_model
             || draft.subagent_model != saved.subagent_model
+            || draft.subagent_concurrency != saved.subagent_concurrency
             || draft.chat != saved.chat
             || draft.usage_gateway != saved.usage_gateway
             || draft.gateway_bodies != saved.gateway_bodies

@@ -214,12 +214,17 @@ impl ChatApp {
         // 根据当前模型配置和启用的 agent 自动选择新会话的内核。
         let default = new.kernel();
         let default_changed = default != self.settings.kernel();
+        let concurrency_changed = new.subagent_concurrency != self.settings.subagent_concurrency;
         // 存不存原文对已经跑着的网关立刻生效，不用重启内核
         claudesktop_builtin::request_bodies::set_enabled(new.gateway_bodies);
         self.settings = new;
         self.settings_open = false;
         if restart_builtin {
             self.restart_kernel(&KernelChoice::Builtin, cx);
+        } else if concurrency_changed
+            && let Some(kernel) = self.slot("builtin").and_then(|slot| slot.kernel.as_ref())
+        {
+            kernel.set_subagent_concurrency(self.settings.subagent_concurrency);
         }
         // 用量网关总开关变了也会改 agent 的环境变量，所以不只看档案表
         for id in changed_acp {
@@ -435,6 +440,9 @@ impl ChatApp {
         s.memory_suggest = f.memory_suggest;
         s.suggest_model = value(&f.suggest_model, cx);
         s.subagent_model = value(&f.subagent_model, cx);
+        s.subagent_concurrency = clamp_subagent_concurrency(
+            value(&f.subagent_concurrency, cx).parse().unwrap_or(DEFAULT_SUBAGENT_CONCURRENCY),
+        );
         // 聊天空间：模型（空 = 跟档案）、默认联网、聊天说明文件
         s.chat.model = value(&f.chat_model, cx);
         s.chat.web = f.chat_web;

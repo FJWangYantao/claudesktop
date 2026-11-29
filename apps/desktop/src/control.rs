@@ -5,6 +5,7 @@
 //! 交给 GPUI 主线程执行（见 `app/control.rs`），本模块只用 `std` 的 TCP 和线程，
 //! 不依赖 gpui，也不在空闲时轮询（只有一个阻塞的 `accept`）。
 
+use crate::parallel_trace::{ControlProbe, Stamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,6 +46,7 @@ pub(crate) enum ControlAction {
 pub(crate) struct ControlEnvelope {
     pub(crate) action: ControlAction,
     pub(crate) reply: SyncSender<HttpResponse>,
+    pub(crate) probe: ControlProbe,
 }
 
 impl ControlEnvelope {
@@ -235,6 +237,7 @@ impl ControlServerHandle {
                         break;
                     }
                     let Ok(mut stream) = stream else { continue };
+                    let accepted = Stamp::now();
                     let tx = tx.clone();
                     let token = token.clone();
                     let shutdown = shutdown.clone();
@@ -253,7 +256,7 @@ impl ControlServerHandle {
                                 return;
                             }
                             let _guard = ConnectionGuard(connections);
-                            serve(stream, &token, &tx, &shutdown);
+                            serve(stream, &token, &tx, &shutdown, accepted);
                         });
                 }
             })?
@@ -550,10 +553,11 @@ fn serve(
     token: &str,
     tx: &futures::channel::mpsc::UnboundedSender<ControlEnvelope>,
     shutdown: &AtomicBool,
+    accepted: Stamp,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let (status, body) = match handle(stream.try_clone(), token, tx, shutdown) {
+    let (status, body) = match handle(stream.try_clone(), token, tx, shutdown, accepted) {
         Ok(response) => (response.status, response.body),
         Err((status, message)) => (status, json!({ "ok": false, "error": message })),
     };
@@ -565,6 +569,7 @@ fn handle(
     token: &str,
     tx: &futures::channel::mpsc::UnboundedSender<ControlEnvelope>,
     shutdown: &AtomicBool,
+    _accepted: Stamp,
 ) -> Result<HttpResponse, (u16, String)> {
     let stream = stream.map_err(|err| (400, format!("连接失败：{err}")))?;
     if shutdown.load(Ordering::Relaxed) {
@@ -590,7 +595,15 @@ fn handle(
     }
     let (action, timeout) = route(&request)?;
     let (reply, answer) = sync_channel(1);
-    if tx.unbounded_send(ControlEnvelope { action, reply }).is_err() {
+    #[cfg(feature = "parallel-trace")]
+    let probe = if matches!(action, ControlAction::Health) {
+        ControlProbe::new(_accepted, request.header("x-claudesktop-bench-id"))
+    } else {
+        ControlProbe::default()
+    };
+    #[cfg(not(feature = "parallel-trace"))]
+    let probe = ControlProbe::default();
+    if tx.unbounded_send(ControlEnvelope { action, reply, probe }).is_err() {
         return Err((503, "应用正在退出".into()));
     }
     match answer.recv_timeout(timeout) {

@@ -52,7 +52,7 @@
 | `POST /v1/sessions` | 新建：`{ cwd?, kind?: "code"\|"chat", kernel?: "builtin"\|"acp:<id>"\|"demo", mode?, activate? }`，回 `201`。`demo` 是内置演示回放，只给验收 / 联调用；`cwd` 必须是已存在的绝对路径 |
 | `GET /v1/sessions/{id}` | 状态 + 最新回复；`?messages=N` 带最近 N 条，`?load=1` 触发按需读历史 |
 | `POST /v1/sessions/{id}/messages` | `{ text, images?, wait?, timeout_ms?, queue?, activate? }` |
-| `POST /v1/sessions/{id}/stop` | 停止这一轮，并清掉排队消息和自动续跑（停下就是作废，不会自己再跑） |
+| `POST /v1/sessions/{id}/stop` | 停止当前轮并清掉待发的用户消息 |
 | `POST /v1/sessions/{id}/permission` | `{ request_id?, option_id?, kind?, cancel?, wait?, timeout_ms? }` |
 | `POST /v1/sessions/{id}/question` | `{ request_id?, choices?, form?, action?, wait?, timeout_ms? }` |
 
@@ -68,13 +68,14 @@
 - `wait: true` 挂起 HTTP 请求，直到这一轮结束、出错、停止，或停在待审批 / 待提问：
   回 `{ "ok": true, "timed_out": false, "session": ... }`。到 `timeout_ms`（默认 120 秒，
   夹在 `1000..=3600000` 毫秒）仍未结束则回 `{ "timed_out": true, "session": ... }`，
-  会话照常继续跑。
+  会话照常继续跑。自研内核让出主轮去后台等子任务时，HTTP 等待跟随主轮结束，后续报告会再唤醒会话。
 - 会话正在跑且 `queue: false` 回 `409`；`queue: true` 进排队（和输入框里忙时发的消息一样）。
 - 只要 `wait=true` 返回了 `waiting_permission` / `waiting_question`，就可以分别调
   `/permission`、`/question` 代答。审批选项按 `option_id`（`pending_permission.options[].option_id`）
   或 `kind`（`allow_once` / `allow_always` / `reject_once` / `reject_always`）挑；
   `cancel: true` 表示取消。提问的 `action` 取 `self_answer` / `model_decides` / `cancel`，
   或给 `choices`（每题一个选项下标，长度必须等于题数、下标不能越界）/ `form`（ACP 表单字段）。
+- 自研内核运行中收到 `/stop` 时，停止当前轮及它发起的子任务和等待，先前轮次的后台任务可以继续送回结果。主会话空闲时收到 `/stop`，会停止仍在运行的子任务并清除尚未领取的子任务续办。
 - 应用退出时挂着的 `wait=true` 回 `503`（不是超时）；同时在处理的连接上限 64，超出直接 `503`。
 
 ## PowerShell 闭环示例

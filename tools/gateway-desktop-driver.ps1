@@ -29,6 +29,7 @@ public static class GatewayBenchWindow {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern void GetSystemTimePreciseAsFileTime(out long value);
     [DllImport("psapi.dll")] public static extern bool GetProcessMemoryInfo(IntPtr process, ref Memory memory, uint size);
     public struct Rect { public int Left, Top, Right, Bottom; }
     public static IntPtr Find(int pid) {
@@ -55,6 +56,22 @@ public static class GatewayBenchWindow {
         SendMessageW(hwnd, 0x201, new IntPtr(1), position);
         System.Threading.Thread.Sleep(30);
         SendMessageW(hwnd, 0x202, IntPtr.Zero, position);
+    }
+    public static long[] PostTyping(IntPtr hwnd, int count, int intervalMs) {
+        if (count < 1 || count > 255) throw new ArgumentOutOfRangeException("count");
+        if (intervalMs < 1) throw new ArgumentOutOfRangeException("intervalMs");
+        var posted = new long[count];
+        for (int i = 0; i < count; i++) {
+            if (IsWindowVisible(hwnd) || GetForegroundWindow() == hwnd)
+                throw new InvalidOperationException("Expected a hidden background window");
+            long at;
+            GetSystemTimePreciseAsFileTime(out at);
+            if (!PostMessageW(hwnd, 0x102, new IntPtr(0xe101 + i), IntPtr.Zero))
+                throw new System.ComponentModel.Win32Exception();
+            posted[i] = (at - 116444736000000000L) / 10;
+            if (i + 1 < count) System.Threading.Thread.Sleep(intervalMs);
+        }
+        return posted;
     }
     public static long Send(IntPtr hwnd, string text, bool legacy) {
         FocusInput(hwnd);
@@ -118,14 +135,17 @@ try {
         if ($null -ne $command -and [int]$command.id -gt $lastId) {
             $lastId = [int]$command.id
             $sent = $null
+            $typing = $null
             switch ([string]$command.action) {
                 'status' {}
                 'send' { $sent = [GatewayBenchWindow]::Send($window, [string]$command.text, ($Layout -eq 'legacy')) }
+                'focus-input' { [GatewayBenchWindow]::FocusInput($window) }
+                'type-probes' { $typing = [GatewayBenchWindow]::PostTyping($window, [int]$command.count, [int]$command.interval_ms) }
                 'close' { [void][GatewayBenchWindow]::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
                 default { throw ('Unknown action: ' + [string]$command.action) }
             }
             $response = @{
-                id=$lastId; sent_at_ms=$sent; at_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                id=$lastId; sent_at_ms=$sent; input_posted_us=$typing; at_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                 hidden=$true; foreground=$false; pid=$ProcessId
             } | ConvertTo-Json -Compress
             [IO.File]::AppendAllText((Join-Path $Directory 'commands.jsonl'), $response + "`n", $encoding)

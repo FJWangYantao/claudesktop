@@ -5,8 +5,7 @@
 //! 选**按时间**（以及聊天空间）时不再拆任务区，项目和任务的会话一起进
 //! 今天 / 昨天 / 最近 7 天 / 更早，末尾仍是「已归档」。
 //! 会话列表可按状态筛选（[`SidebarFilter`]，第一组组名旁的筛选按钮），筛选时不分组。
-//! 会话多了不占地方：点组名折叠整组（记进设置），每组默认只列最近活动的几个
-//! （[`visible_members`]），当前 / 运行中 / 待查看的会话折叠了也照常露出来。
+//! 分组卡片可用间隙里的手柄排序。长卡片先列有限几行，当前和有动静的会话优先。
 //! 用不着又不想删的会话可以归档：收进列表末尾的「已归档」组（默认收起，元信息里记 `archived`）。
 //!
 //! 侧栏是独立的缓存 view（[`SidebarView`]）：流式输出时 `ChatApp` 会频繁重画，
@@ -18,11 +17,11 @@
 
 use super::chrome::CHROME_H;
 use super::menu::{MenuList, menu_item, menu_panel};
-use super::motion;
 use super::widgets::Surface;
-use super::{ChatApp, project_label};
-use crate::session::scroll_handle_edge;
-use crate::settings::{KernelChoice, SidebarGrouping, Space, same_project_path};
+use super::{ChatApp, now_ms, project_label};
+use super::{motion, sidebar_cards};
+use crate::session::{Session, scroll_handle_edge};
+use crate::settings::{KernelChoice, SidebarGrouping, Space, project_path_key, same_project_path};
 use crate::theme::rgb;
 use crate::theme::*;
 use claudesktop_core::SessionKind;
@@ -38,7 +37,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -53,6 +52,64 @@ pub(crate) struct SessionGroup {
     /// 项目组对应的目录；任务 / 日期 / 已归档组为 None
     pub dir: Option<PathBuf>,
     pub members: Vec<usize>,
+}
+
+impl SessionGroup {
+    fn order_key(&self) -> String {
+        self.dir
+            .as_deref()
+            .map_or_else(|| self.key.clone(), |p| format!("dir:{}", project_path_key(p)))
+    }
+}
+
+/// 索引父会话的子任务记录，兼容运行期令牌与重启后的持久化 ID。
+#[derive(Default)]
+struct ManagedChildren<'a> {
+    by_token: HashMap<u64, Vec<usize>>,
+    by_id: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> ManagedChildren<'a> {
+    fn new(sessions: &'a [Session]) -> Self {
+        let mut children = Self::default();
+        for (index, child) in sessions.iter().enumerate() {
+            let Some(parent_id) = child.managed_parent_id() else { continue };
+            if let Some(token) = child.parent_token {
+                children.by_token.entry(token).or_default().push(index);
+            }
+            children.by_id.entry(parent_id).or_default().push(index);
+        }
+        children
+    }
+
+    fn for_parent(&self, parent: &Session) -> (&[usize], &[usize]) {
+        let by_token = self.by_token.get(&parent.token).map_or(&[][..], Vec::as_slice);
+        let by_id = parent
+            .meta
+            .as_ref()
+            .and_then(|meta| self.by_id.get(meta.id.as_str()))
+            .map_or(&[][..], Vec::as_slice);
+        (by_token, by_id)
+    }
+
+    fn members(&self, parent: &Session) -> impl Iterator<Item = usize> + Clone + '_ {
+        let (mut by_token, mut by_id) = self.for_parent(parent);
+        // 两种关联命中同一个子会话时只放一次，按原来的会话下标交织。
+        std::iter::from_fn(move || {
+            let child = match (by_token.first(), by_id.first()) {
+                (Some(a), Some(b)) => *a.min(b),
+                (Some(a), None) | (None, Some(a)) => *a,
+                (None, None) => return None,
+            };
+            if by_token.first() == Some(&child) {
+                by_token = &by_token[1..];
+            }
+            if by_id.first() == Some(&child) {
+                by_id = &by_id[1..];
+            }
+            Some(child)
+        })
+    }
 }
 
 /// 「已归档」组的 [`SessionGroup::key`]
@@ -70,33 +127,40 @@ fn same_group_key(a: &str, b: &str) -> bool {
     }
 }
 
-/// 一组默认列出几个会话，其余收进「显示其余 N 个」
-const GROUP_PREVIEW: usize = 5;
+struct GroupRow {
+    session: usize,
+    /// 父行在同一张卡中的位置，预览子会话时一并留出。
+    parent: Option<usize>,
+    child_toggle: Option<bool>,
+    priority: u8,
+}
 
-/// 一组在侧栏里列出哪些会话、藏起来几个，列出的保持组内原来的顺序。
-/// 折叠时只列要紧的（`keep`：当前、运行中、待查看）；没点「显示全部」时列最近活动的
-/// [`GROUP_PREVIEW`] 个加上要紧的。只多出一两个时不值得收，全列。
-fn visible_members<K: Ord>(
-    members: &[usize],
-    folded: bool,
-    show_all: bool,
-    keep: impl Fn(usize) -> bool,
-    activity: impl Fn(usize) -> K,
-) -> (Vec<usize>, usize) {
-    if !folded && (show_all || members.len() <= GROUP_PREVIEW + 2) {
-        return (members.to_vec(), 0);
+fn preview_rows<K: Ord>(rows: &[GroupRow], priority: impl Fn(&GroupRow) -> K) -> Vec<bool> {
+    if rows.len() <= sidebar_cards::PREVIEW_ROWS {
+        return vec![true; rows.len()];
     }
-    let recent: HashSet<usize> = if folded {
-        HashSet::new()
-    } else {
-        let mut by_activity = members.to_vec();
-        by_activity.sort_by_key(|&i| Reverse(activity(i)));
-        by_activity.into_iter().take(GROUP_PREVIEW).collect()
-    };
-    let shown: Vec<usize> =
-        members.iter().copied().filter(|&i| recent.contains(&i) || keep(i)).collect();
-    let hidden = members.len() - shown.len();
-    (shown, hidden)
+    let mut candidates: Vec<usize> = (0..rows.len()).collect();
+    candidates.sort_by_cached_key(|&i| Reverse(priority(&rows[i])));
+    let mut shown = vec![false; rows.len()];
+    let mut left = sidebar_cards::PREVIEW_ROWS;
+    for i in candidates {
+        if shown[i] {
+            continue;
+        }
+        if let Some(parent) = rows[i].parent.filter(|&parent| !shown[parent]) {
+            if left < 2 {
+                continue;
+            }
+            shown[parent] = true;
+            left -= 1;
+        }
+        shown[i] = true;
+        left -= 1;
+        if left == 0 {
+            break;
+        }
+    }
+    shown
 }
 
 fn order_projects(
@@ -311,6 +375,7 @@ impl ChatApp {
     /// 比对侧栏的指纹，变了才通知它重画（每帧调一次，在画侧栏之前）。
     /// 指纹要盖住 `render_sidebar` / `render_session_row` 读到的全部状态。
     pub(super) fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        let _trace = crate::parallel_trace::span("sidebar_sync", "");
         // 正看着的会话不算待查看（切过来、关掉设置页时清掉）
         if !self.settings_open {
             let active = self.active;
@@ -331,7 +396,7 @@ impl ChatApp {
         for agent in &self.settings.acp.agents {
             (&agent.id, agent.display_name()).hash(&mut h);
         }
-        for group in self.session_groups() {
+        for group in self.top_level_session_groups() {
             (&group.key, &group.name).hash(&mut h);
             for i in group.members {
                 (i, self.sessions[i].token).hash(&mut h);
@@ -339,7 +404,14 @@ impl ChatApp {
         }
         let mut expanded: Vec<&String> = self.sidebar_expanded.iter().collect();
         expanded.sort();
-        (&self.settings.sidebar_folded, expanded).hash(&mut h);
+        (
+            &self.settings.sidebar_folded,
+            expanded,
+            &self.sidebar_expanded_children,
+            self.sidebar_archive_open,
+            self.sidebar_order_revision,
+        )
+            .hash(&mut h);
         (
             self.settings.sidebar_grouping(),
             self.sessions_by_activity,
@@ -368,8 +440,9 @@ impl ChatApp {
         for (_, k) in &self.kernels {
             (k.started, k.ready, k.error, &k.status).hash(&mut h);
         }
+        let now = now_ms();
         for s in &self.sessions {
-            let age = s.meta.as_ref().map(|m| age_label(m.updated_ms));
+            let age = s.meta.as_ref().map(|m| SessionAge::at(m.updated_ms, now));
             let archived = s.meta.as_ref().is_some_and(|m| m.archived);
             (
                 &s.title,
@@ -381,7 +454,7 @@ impl ChatApp {
                 s.task,
                 s.worktree.as_ref().map(|w| (&w.branch, &w.repo)),
                 // 托管子会话挂在父会话下、行更窄：归属变了要重画
-                s.is_agent_managed(),
+                s.managed_parent_id(),
                 s.parent_token,
             )
                 .hash(&mut h);
@@ -437,45 +510,56 @@ impl ChatApp {
         let filter = self.sidebar_filter;
         // 代码空间「按项目」：导航里有「添加项目」，项目组头有移除；其余分法没有
         let by_project = self.sidebar_by_project();
+        let children = ManagedChildren::new(&self.sessions);
+        let groups = self.top_level_session_groups();
         let groups = if filter == SidebarFilter::All {
-            self.session_groups()
+            groups
         } else {
-            let members: Vec<usize> = self
-                .session_groups()
+            let members: Vec<usize> = groups
                 .into_iter()
                 .flat_map(|g| g.members)
-                .filter(|&i| self.sidebar_keeps(filter, i))
+                .filter(|&i| {
+                    self.sidebar_keeps(filter, i)
+                        || children
+                            .members(&self.sessions[i])
+                            .any(|i| self.sidebar_keeps(filter, i))
+                })
                 .collect();
-            let name = format!("{} · {}", filter.label(), members.len()).into();
+            let matches = members
+                .iter()
+                .flat_map(|&i| std::iter::once(i).chain(children.members(&self.sessions[i])))
+                .filter(|&i| self.sidebar_keeps(filter, i))
+                .count();
+            let name = format!("{} · {matches}", filter.label()).into();
             vec![SessionGroup { key: String::new(), name, dir: None, members }]
         };
-        let keep = |i: usize| {
+        let row_priority = |i: usize| {
             let s = &self.sessions[i];
-            i == self.active || s.busy || s.unread || self.has_managed_child(i)
+            if i == self.active
+                || self.renaming == Some(s.token)
+                || self.confirm_delete == Some(s.token)
+            {
+                3
+            } else if s.busy || s.unread {
+                2
+            } else {
+                0
+            }
         };
-        for (g, SessionGroup { key, name, dir, members }) in groups.into_iter().enumerate() {
+        let reorderable = filter == SidebarFilter::All && groups.len() > 1;
+        let scope = self.sidebar_order_scope();
+        for (g, group) in groups.into_iter().enumerate() {
+            let group_key = group.order_key();
+            let layout_id = format!("sidebar:{scope}:{group_key}");
+            let SessionGroup { key, name, dir, members } = group;
             let group_name = name.clone();
             let group_dir = dir;
-            // 筛选时不折叠、不收（筛出来的本来就少）
             let foldable = filter == SidebarFilter::All;
-            // 已归档组默认收起、点开就全列，开合只记在内存里（`sidebar_expanded`）
             let archive = key == ARCHIVED_KEY;
-            // 任务区：对话历史的下半区。上面排着项目，这里前加一道分隔线
             let tasks = key == TASKS_KEY;
             let folded = foldable
-                && if archive {
-                    !self.sidebar_expanded.contains(&key)
-                } else {
-                    self.group_folded(&key)
-                };
-            let show_all = archive || self.sidebar_expanded.contains(&key);
+                && if archive { !self.sidebar_archive_open } else { self.group_folded(&key) };
             let total = members.len();
-            let more_key = key.clone();
-            let (members, hidden) = if foldable {
-                visible_members(&members, folded, show_all, keep, |i| self.session_activity(i))
-            } else {
-                (members, 0)
-            };
             // 组名：点了折叠 / 展开整组；折叠时后面带上会话数（单独一块，组名截短时也留着），
             // 箭头常显（展开时悬停才显出来）。任务区比项目名多一个小图标，一眼分得开
             let label = div()
@@ -530,9 +614,7 @@ impl ChatApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let key = key.clone();
                         if key == ARCHIVED_KEY {
-                            if !this.sidebar_expanded.remove(&key) {
-                                this.sidebar_expanded.insert(key);
-                            }
+                            this.sidebar_archive_open = !this.sidebar_archive_open;
                             cx.notify();
                             return;
                         }
@@ -558,15 +640,9 @@ impl ChatApp {
                 .h_flex()
                 .items_center()
                 .gap_1()
-                // 外边距 + 内边距（而不是整段内边距）：任务区的分隔线和会话行一样两头缩进，不顶到面板边上
                 .mx_2()
                 .px_2()
-                .pt(px(if g == 0 { 10. } else { 16. }))
-                .pb_1()
-                // 任务区前一道分隔线：上面是项目，下面是任务
-                .when(tasks && g > 0, |d| {
-                    d.mt(px(6.)).pt(px(12.)).border_t_1().border_color(rgb(LINE))
-                })
+                .h(rems(1.875))
                 .child(title);
             // 折叠了的第一组只留筛选按钮：排序 / 分组方式 / 打开目录用不上，
             // 悬停才显的按钮不显时也占宽度，留着会把组名和会话数挤成省略号
@@ -660,16 +736,17 @@ impl ChatApp {
             let confirming = group_dir.clone().filter(|dir| {
                 self.confirm_remove_project.as_deref().is_some_and(|p| same_project_path(p, dir))
             });
-            body = body.child(match confirming {
+            let title = match confirming {
                 Some(dir) => {
                     self.render_remove_project_row(g, &dir, &group_name, cx).into_any_element()
                 }
                 None => header.into_any_element(),
-            });
+            };
+            let mut card = sidebar_cards::card().v_flex().min_w_0().py_1().child(title);
             // 筛完一个不剩时的提示。「全部」下没有提示（折叠的组、空的当前项目组），
             // 别画空行：空串的行照样占着内边距和行高
             if members.is_empty() && !filter.empty_hint().is_empty() {
-                body = body.child(
+                card = card.child(
                     div()
                         .px_4()
                         .py_2()
@@ -678,42 +755,83 @@ impl ChatApp {
                         .child(filter.empty_hint()),
                 );
             }
+            let mut rows = Vec::new();
             for i in members {
-                body = body.child(self.render_session_row(i, window, cx));
+                let parent = &self.sessions[i];
+                let expanded = self.sidebar_expanded_children.contains(&parent.token);
+                let mut nested = children.members(parent).peekable();
+                let has_children = nested.peek().is_some();
+                let priority = row_priority(i);
+                let family_priority = if folded || !expanded && foldable {
+                    nested.clone().map(row_priority).fold(priority, u8::max)
+                } else {
+                    priority
+                };
+                if folded && family_priority < 2 {
+                    continue;
+                }
+                let child_toggle = (foldable && has_children).then_some(expanded);
+                let parent_row = rows.len();
+                rows.push(GroupRow {
+                    session: i,
+                    parent: None,
+                    child_toggle,
+                    priority: family_priority.max(u8::from(expanded)),
+                });
+                if expanded || !foldable {
+                    for child in nested.filter(|&i| self.sidebar_keeps(filter, i)) {
+                        rows.push(GroupRow {
+                            session: child,
+                            parent: Some(parent_row),
+                            child_toggle: None,
+                            priority: row_priority(child).max(1),
+                        });
+                    }
+                }
             }
-            // 「显示其余 N 个」/「收起」：只在内存里记，重启回到只列最近几个
-            let more = if hidden > 0 && !folded {
-                Some(format!("显示其余 {hidden} 个"))
-            } else if foldable && !archive && !folded && show_all && total > GROUP_PREVIEW + 2 {
-                Some("收起".to_string())
-            } else {
-                None
-            };
-            if let Some(text) = more {
-                let key = more_key.clone();
-                body = body.child(
-                    div()
-                        .id(("group-more", g))
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .mx_2()
-                        .px_2()
-                        .py(px(5.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(SELECTED)))
-                        // 和会话行的状态标记同宽，文字对齐会话标题
-                        .child(div().size(px(14.)).flex_shrink_0())
-                        .child(div().text_size(TEXT_SMALL).text_color(rgb(INK_SOFT)).child(text))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.sidebar_expanded.remove(&key) {
-                                this.sidebar_expanded.insert(key.clone());
-                            }
-                            cx.notify();
-                        })),
+            let preview_id =
+                if foldable { layout_id.clone() } else { format!("{layout_id}:{filter:?}") };
+            card = card.child(self.render_group_rows(&rows, preview_id, folded, window, cx));
+            let drag = sidebar_cards::CardDrag { scope, key: group_key.into(), name: group_name };
+            let segment = v_flex().mx_2();
+            let segment = if reorderable {
+                let key = drag.key.clone();
+                let card = sidebar_cards::drop_target(
+                    card,
+                    &drag,
+                    cx.listener(move |this, source: &sidebar_cards::CardDrag, _, cx| {
+                        this.move_sidebar_group(&source.key, &key, cx);
+                    }),
                 );
-            }
+                let key = drag.key.clone();
+                segment
+                    .child(sidebar_cards::grip(
+                        drag,
+                        cx.listener(move |this, direction: &isize, _, cx| {
+                            let groups = this.top_level_session_groups();
+                            let Some(index) =
+                                groups.iter().position(|g| g.order_key() == key.as_ref())
+                            else {
+                                return;
+                            };
+                            if let Some(group) =
+                                index.checked_add_signed(*direction).and_then(|i| groups.get(i))
+                            {
+                                this.move_sidebar_group(&key, &group.order_key(), cx);
+                                cx.stop_propagation();
+                            }
+                        }),
+                    ))
+                    .child(card)
+            } else {
+                segment.child(card)
+            };
+            body = body.child(motion::ReorderSlide::new(
+                layout_id,
+                self.sidebar_order_revision,
+                self.sidebar_scroll.clone(),
+                segment,
+            ));
         }
 
         let nav_item = |id: &'static str, icon: IconAll, label: &'static str, active: bool| {
@@ -849,6 +967,84 @@ impl ChatApp {
 
         // 侧栏占满窗口左缘：全高、无外边距、不浮起
         div().w(self.sidebar_width()).flex_shrink_0().h_full().child(panel)
+    }
+
+    fn render_group_rows(
+        &self,
+        rows: &[GroupRow],
+        id: String,
+        folded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let preview = preview_rows(rows, |row| (row.priority, self.session_activity(row.session)));
+        let hidden = preview.iter().filter(|&&shown| !shown).count();
+        let overflow = !folded && hidden > 0;
+        let expanded = overflow && self.sidebar_expanded.contains(&id);
+        let progress =
+            if overflow { motion::reveal_progress(id.clone(), expanded, window, cx) } else { 0. };
+        let mut list = v_flex();
+        let mut first = 0;
+        // 按可见状态切开连续行，展开前后的组内顺序一致。
+        for run in preview.chunk_by(|a, b| a == b) {
+            let end = first + run.len();
+            if run[0] || progress > 0. {
+                let mut block = v_flex();
+                for row in &rows[first..end] {
+                    block = block.child(self.render_session_row(
+                        row.session,
+                        row.child_toggle,
+                        window,
+                        cx,
+                    ));
+                }
+                list = if run[0] {
+                    list.child(block)
+                } else {
+                    let token = self.sessions[rows[first].session].token;
+                    list.child(motion::Reveal::new(("group-overflow", token), progress, block))
+                };
+            }
+            first = end;
+        }
+        list.when(overflow, |d| {
+            d.child(sidebar_cards::more_button(hidden, expanded).mx_1().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if !this.sidebar_expanded.remove(&id) {
+                        this.sidebar_expanded.insert(id.clone());
+                    }
+                    cx.notify();
+                },
+            )))
+        })
+    }
+
+    fn sidebar_order_scope(&self) -> &'static str {
+        if self.space() == Space::Chat {
+            "chat"
+        } else if self.sidebar_by_project() {
+            "code-project"
+        } else {
+            "code-time"
+        }
+    }
+
+    fn move_sidebar_group(&mut self, source: &str, target: &str, cx: &mut Context<Self>) {
+        let scope = self.sidebar_order_scope();
+        let mut keys: Vec<_> =
+            self.top_level_session_groups().iter().map(SessionGroup::order_key).collect();
+        if !sidebar_cards::move_card(&mut keys, source, target) {
+            return;
+        }
+        self.save_ui_pref(
+            move |settings| {
+                let order = settings.sidebar_group_order.entry(scope.into()).or_default();
+                *order = sidebar_cards::merge_order(order, &keys);
+            },
+            cx,
+        );
+        self.sidebar_order_revision = self.sidebar_order_revision.wrapping_add(1);
+        cx.notify();
     }
 
     /// 侧栏头部的空间切换：聊天 | 代码。
@@ -1150,6 +1346,35 @@ impl ChatApp {
     /// 设成「按时间」或聊天空间（没有工作目录）时一律按日期分组，任务和项目混在一起。
     /// 项目组内默认按最近活动倒序排列，可切换为打开顺序。
     pub(super) fn session_groups(&self) -> Vec<SessionGroup> {
+        self.session_groups_with_children(true)
+    }
+
+    pub(super) fn sidebar_session_groups(&self) -> Vec<SessionGroup> {
+        self.session_groups_with_children(false)
+    }
+
+    fn session_groups_with_children(&self, include_collapsed: bool) -> Vec<SessionGroup> {
+        let children = ManagedChildren::new(&self.sessions);
+        let mut groups = self.top_level_session_groups();
+        if children.by_id.is_empty() {
+            return groups;
+        }
+        for group in &mut groups {
+            let members = std::mem::take(&mut group.members);
+            let mut nested = Vec::with_capacity(members.len());
+            for i in members {
+                nested.push(i);
+                let parent = &self.sessions[i];
+                if include_collapsed || self.sidebar_expanded_children.contains(&parent.token) {
+                    nested.extend(children.members(parent));
+                }
+            }
+            group.members = nested;
+        }
+        groups
+    }
+
+    fn top_level_session_groups(&self) -> Vec<SessionGroup> {
         let space = self.space().kind();
         let archived = |i: usize| self.sessions[i].meta.as_ref().is_some_and(|m| m.archived);
         let is_task = |i: usize| self.sessions[i].task;
@@ -1170,35 +1395,14 @@ impl ChatApp {
             |i| self.sessions[i].kind == space && !managed(i),
             by_project,
         );
-        self.nest_managed_children(&mut groups);
-        groups
-    }
-
-    /// 把托管子会话挂在父会话行下面（父会话后面依次插入它的子会话，按打开顺序）。
-    fn nest_managed_children(&self, groups: &mut [SessionGroup]) {
-        for group in groups {
-            let members = std::mem::take(&mut group.members);
-            let mut nested = Vec::with_capacity(members.len());
-            for i in members {
-                nested.push(i);
-                nested.extend(
-                    (0..self.sessions.len()).filter(|&child| self.managed_child_of(child, i)),
-                );
-            }
-            group.members = nested;
+        if let Some(order) = self.settings.sidebar_group_order.get(self.sidebar_order_scope()) {
+            let ranks: HashMap<_, _> =
+                order.iter().enumerate().map(|(i, key)| (key.as_str(), i)).collect();
+            groups.sort_by_cached_key(|g| {
+                ranks.get(g.order_key().as_str()).copied().unwrap_or(usize::MAX)
+            });
         }
-    }
-
-    /// `child` 是不是挂在 `parent` 下面、还没归档的托管子会话
-    /// （重启前后两种关联都要认，见 [`Session::is_managed_child_of`]）。
-    fn managed_child_of(&self, child: usize, parent: usize) -> bool {
-        self.sessions[child].is_managed_child_of(&self.sessions[parent])
-    }
-
-    /// 父会话被收进「显示其余 N 个」时，它下面的子会话会跟着消失：
-    /// 有没归档的托管子会话的父行永远列出来。
-    fn has_managed_child(&self, parent: usize) -> bool {
-        (0..self.sessions.len()).any(|child| self.managed_child_of(child, parent))
+        groups
     }
 
     /// 侧栏此刻是不是「按项目」组织（聊天空间没有工作目录，永远是按时间）。
@@ -1293,6 +1497,7 @@ impl ChatApp {
     fn render_session_row(
         &self,
         i: usize,
+        children_expanded: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1402,7 +1607,7 @@ impl ChatApp {
         } else {
             div().into_any_element()
         };
-        let age = s.meta.as_ref().map(|m| age_label(m.updated_ms));
+        let age = s.meta.as_ref().map(|m| SessionAge::at(m.updated_ms, now_ms()).label());
         let token = s.token;
         let actions = motion::hover_opacity(
             ("row-actions", token as usize),
@@ -1420,6 +1625,38 @@ impl ChatApp {
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .child(Icon::new(icon).size_3p5().text_color(rgb(INK_SOFT)))
         };
+        let (leading, trailing) = match children_expanded {
+            Some(expanded) => {
+                let (icon, label) = if expanded {
+                    (IconAll::ChevronDown, "收起子会话")
+                } else {
+                    (IconAll::ChevronRight, "展开子会话")
+                };
+                let toggle = icon_button("session-children", icon, "子会话")
+                    .role(Role::Button)
+                    .aria_expanded(expanded)
+                    .aria_label(label)
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !this.sidebar_expanded_children.remove(&token) {
+                            this.sidebar_expanded_children.insert(token);
+                        }
+                        cx.notify();
+                    }));
+                (toggle.into_any_element(), (s.busy || s.unread || bg_running).then_some(marker))
+            }
+            None => (marker, None),
+        };
+        let marker_slot = |content| {
+            div()
+                .size(px(14.))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .child(content)
+        };
         // 还没落盘的会话（没发过消息）没东西可留，只给删除
         let archived = s.meta.as_ref().map(|m| m.archived);
         row.cursor_pointer()
@@ -1435,15 +1672,7 @@ impl ChatApp {
                     this.activate_session(i, cx);
                 }
             }))
-            .child(
-                div()
-                    .size(px(14.))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .child(marker),
-            )
+            .child(marker_slot(leading))
             .child(
                 div()
                     .flex_1()
@@ -1456,6 +1685,7 @@ impl ChatApp {
                     .when(active, |d| d.font_weight(WEIGHT_OPTION))
                     .child(s.title.clone()),
             )
+            .when_some(trailing, |row, marker| row.child(marker_slot(marker)))
             // 跑在自己 worktree 里的会话：行尾一个小分支图标（悬停显示分支名）
             .when_some(s.worktree.as_ref().map(|w| w.branch.clone()), |row, branch| {
                 let tip = format!("git worktree：{branch}");
@@ -1843,15 +2073,32 @@ fn assemble_groups(
     projects
 }
 
-/// 「刚刚 / 5 分钟 / 3 小时 / 2 天」
-fn age_label(updated_ms: u64) -> SharedString {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let mins = now.saturating_sub(updated_ms) / 60_000;
-    match mins {
-        0 => "刚刚".into(),
-        m if m < 60 => format!("{m} 分钟").into(),
-        m if m < 60 * 24 => format!("{} 小时", m / 60).into(),
-        m => format!("{} 天", m / (60 * 24)).into(),
+/// 指纹只比较年龄档位，可见行才格式化文字。
+#[derive(Hash)]
+enum SessionAge {
+    JustNow,
+    Minutes(u64),
+    Hours(u64),
+    Days(u64),
+}
+
+impl SessionAge {
+    fn at(updated_ms: u64, now_ms: u64) -> Self {
+        match now_ms.saturating_sub(updated_ms) / 60_000 {
+            0 => Self::JustNow,
+            m if m < 60 => Self::Minutes(m),
+            m if m < 60 * 24 => Self::Hours(m / 60),
+            m => Self::Days(m / (60 * 24)),
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::JustNow => "刚刚".into(),
+            Self::Minutes(m) => format!("{m} 分钟").into(),
+            Self::Hours(h) => format!("{h} 小时").into(),
+            Self::Days(d) => format!("{d} 天").into(),
+        }
     }
 }
 
@@ -1859,23 +2106,77 @@ fn age_label(updated_ms: u64) -> SharedString {
 mod tests {
     use super::*;
 
-    // 会话 i 的最近活动时间就是 i（越大越新）
-    fn shown(n: usize, folded: bool, show_all: bool, keep: &[usize]) -> (Vec<usize>, usize) {
-        let members: Vec<usize> = (0..n).collect();
-        visible_members(&members, folded, show_all, |i| keep.contains(&i), |i| i as u64)
+    #[core::prelude::v1::test]
+    fn managed_children_merge_live_and_restored_links_in_open_order() {
+        let session = |token, id: &str, parent_token, parent_id: Option<&str>, archived| {
+            let origin = parent_id.map(|parent_id| {
+                serde_json::json!({ "parent_id": parent_id, "call_id": id, "managed": true })
+            });
+            let meta = serde_json::from_value(serde_json::json!({
+                "id": id, "title": id, "cwd": ".", "agent": "builtin",
+                "created_ms": 0, "updated_ms": 0, "archived": archived, "origin": origin,
+            }))
+            .unwrap();
+            let mut session = Session::placeholder(token, meta, &Default::default());
+            session.parent_token = parent_token;
+            session
+        };
+        let sessions = [
+            session(10, "parent", None, None, false),
+            session(20, "other", None, None, false),
+            session(11, "restored", None, Some("parent"), false),
+            session(12, "live", Some(10), Some(""), false),
+            session(13, "both", Some(10), Some("parent"), false),
+            session(14, "archived", Some(10), Some("parent"), true),
+            session(15, "stale", Some(99), Some("parent"), false),
+            session(21, "unrelated", Some(20), Some("other"), false),
+        ];
+        let index = ManagedChildren::new(&sessions);
+        let members: Vec<_> = index.members(&sessions[0]).collect();
+        assert_eq!(members, [2, 3, 4, 5, 6]);
+        let (live, restored) = index.for_parent(&sessions[1]);
+        assert_eq!(live, [7]);
+        assert_eq!(restored, [7]);
+    }
+
+    fn shown<K: Ord>(
+        members: impl IntoIterator<Item = usize>,
+        priority: impl Fn(usize) -> K,
+    ) -> Vec<usize> {
+        let rows: Vec<_> = members
+            .into_iter()
+            .map(|session| GroupRow { session, parent: None, child_toggle: None, priority: 0 })
+            .collect();
+        let preview = preview_rows(&rows, |row| priority(row.session));
+        rows.iter().zip(preview).filter_map(|(row, shown)| shown.then_some(row.session)).collect()
     }
 
     #[core::prelude::v1::test]
-    fn groups_list_recent_sessions_and_keep_the_important_ones() {
-        // 只多出一两个：全列
-        assert_eq!(shown(7, false, false, &[]), ((0..7).collect(), 0));
-        // 多了：最近的 5 个按原顺序，加上要紧的
-        assert_eq!(shown(10, false, false, &[]), (vec![5, 6, 7, 8, 9], 5));
-        assert_eq!(shown(10, false, false, &[1]), (vec![1, 5, 6, 7, 8, 9], 4));
-        assert_eq!(shown(10, false, true, &[]), ((0..10).collect(), 0));
-        // 折叠：只剩要紧的，「显示全部」也不管用
-        assert_eq!(shown(3, true, false, &[]), (vec![], 3));
-        assert_eq!(shown(10, true, true, &[2, 8]), (vec![2, 8], 8));
+    fn preview_prioritizes_important_rows_within_the_height_limit() {
+        assert_eq!(shown(0..3, |i| i), [0, 1, 2]);
+        assert_eq!(shown(0..10, |i| (i == 1, i)), [1, 6, 7, 8, 9]);
+        assert_eq!(shown(0..10, |i| (i < 7, i)), [2, 3, 4, 5, 6]);
+    }
+
+    #[core::prelude::v1::test]
+    fn preview_reserves_a_parent_row_for_the_current_child() {
+        let rows: Vec<_> = (0..10)
+            .map(|session| GroupRow {
+                session,
+                parent: (session == 1).then_some(0),
+                child_toggle: None,
+                priority: 0,
+            })
+            .collect();
+        let shown = preview_rows(&rows, |r| (r.session == 1, r.session));
+        assert_eq!(shown, [true, true, false, false, false, false, false, true, true, true]);
+    }
+
+    #[core::prelude::v1::test]
+    fn group_order_preserves_temporarily_absent_groups() {
+        let order = ["a", "missing", "b"].map(String::from);
+        let visible = ["b", "a", "new"].map(String::from);
+        assert_eq!(sidebar_cards::merge_order(&order, &visible), ["b", "missing", "a", "new"]);
     }
 
     #[core::prelude::v1::test]
@@ -1884,16 +2185,12 @@ mod tests {
             [(150, 1), (140, 2), (130, 3), (120, 4), (110, 5), (100, 6), (160, 7), (160, 8)];
         let mut groups = [(PathBuf::from("current"), (0..activity.len()).collect())];
         order_projects(&mut groups, true, true, |i| activity[i]);
-        let (shown, hidden) =
-            visible_members(&groups[0].1, false, false, |_| false, |i| activity[i]);
         // 下标靠后的两个空会话同毫秒创建，后开的先显示。
-        assert_eq!((shown, hidden), (vec![7, 6, 0, 1, 2], 3));
+        assert_eq!(shown(groups[0].1.iter().copied(), |i| activity[i]), [7, 6, 0, 1, 2]);
 
         activity[5].0 = 170;
         order_projects(&mut groups, true, true, |i| activity[i]);
-        let (shown, hidden) =
-            visible_members(&groups[0].1, false, false, |_| false, |i| activity[i]);
-        assert_eq!((shown, hidden), (vec![5, 7, 6, 0, 1], 3));
+        assert_eq!(shown(groups[0].1.iter().copied(), |i| activity[i]), [5, 7, 6, 0, 1]);
     }
 
     #[core::prelude::v1::test]

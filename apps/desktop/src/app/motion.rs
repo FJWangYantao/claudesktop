@@ -422,6 +422,112 @@ impl Element for Reveal {
     }
 }
 
+/// 侧栏换位时先把卡片画在上一帧的位置，再滑到新位置。
+/// 布局始终使用新顺序，同一偏移也作用于卡片内的命中区与状态点。
+pub(super) struct ReorderSlide {
+    id: ElementId,
+    revision: usize,
+    scroll: ScrollHandle,
+    child: AnyElement,
+}
+
+#[derive(Clone, Copy)]
+struct ReorderPosition {
+    revision: usize,
+    top: Pixels,
+    travel: Pixels,
+}
+
+impl ReorderSlide {
+    pub(super) fn new(
+        id: impl Into<ElementId>,
+        revision: usize,
+        scroll: ScrollHandle,
+        child: impl IntoElement,
+    ) -> Self {
+        Self { id: id.into(), revision, scroll, child: child.into_any_element() }
+    }
+}
+
+impl IntoElement for ReorderSlide {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ReorderSlide {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let child = self.child.request_layout(window, cx);
+        (window.request_layout(Style::default(), [child], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let top = bounds.top() - self.scroll.offset().y;
+        let travel = window.with_element_state(
+            id.expect("换位卡片有 id"),
+            |old: Option<ReorderPosition>, _| {
+                let mut travel = old.map_or(px(0.), |old| old.travel);
+                if let Some(old) = old
+                    && old.revision != self.revision
+                {
+                    travel += top - old.top;
+                }
+                (travel, ReorderPosition { revision: self.revision, top, travel })
+            },
+        );
+        let value = spring(
+            (self.id.clone(), "position"),
+            travel,
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+        window.with_element_offset(point(px(0.), value - travel), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 impl ChatApp {
     /// 按设置页的「动画」写进 gpui 的减少动态效果开关：跟随系统 / 总是播放 / 关闭。
     /// 「跟随系统」时重读系统设置（Windows 改了不通知，窗口重新激活时也调一次）。

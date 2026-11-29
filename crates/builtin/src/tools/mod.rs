@@ -202,7 +202,7 @@ pub enum Action {
         prompt: String,
         /// 角色名；None = 通用
         agent: Option<String>,
-        /// 同步等报告（默认）还是异步后台跑
+        /// 发起后是否释放主会话等待报告
         wait: bool,
     },
     /// 向已有的托管子会话续发一轮指令
@@ -214,7 +214,7 @@ pub enum Action {
     /// 等托管子会话跑完本轮
     TaskWait {
         children: Vec<String>,
-        timeout_secs: u64,
+        timeout_secs: Option<u64>,
     },
     /// 关闭托管子会话
     TaskClose {
@@ -243,6 +243,7 @@ pub struct ToolOutput {
     pub stop_turn: bool,
     /// 这批工具结果提交后，释放会话等待后台通知。
     pub wait_background: bool,
+    pub(crate) subagent_wait: Option<crate::subagent::WaitRequest>,
 }
 
 impl ToolOutput {
@@ -250,6 +251,7 @@ impl ToolOutput {
         Self {
             ok: true,
             wait_background: false,
+            subagent_wait: None,
             content: content.into(),
             summary: summary.into(),
             images: Vec::new(),
@@ -261,6 +263,7 @@ impl ToolOutput {
         Self {
             ok: false,
             wait_background: false,
+            subagent_wait: None,
             content: content.into(),
             summary: summary.into(),
             images: Vec::new(),

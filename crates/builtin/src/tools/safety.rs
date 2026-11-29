@@ -228,10 +228,6 @@ impl Action {
             }
             crate::subagent::TASK_WAIT => {
                 let a: crate::subagent::TaskWaitArgs = de(name, args)?;
-                let secs = a
-                    .timeout_secs
-                    .unwrap_or(crate::subagent::WAIT_DEFAULT_SECS)
-                    .clamp(1, crate::subagent::WAIT_MAX_SECS);
                 Self::TaskWait {
                     children: a
                         .child_ids
@@ -239,7 +235,9 @@ impl Action {
                         .map(|id| id.trim().to_string())
                         .filter(|id| !id.is_empty())
                         .collect(),
-                    timeout_secs: secs,
+                    timeout_secs: a
+                        .timeout_secs
+                        .map(|secs| secs.min(crate::subagent::WAIT_MAX_SECS)),
                 }
             }
             crate::subagent::TASK_CLOSE => {

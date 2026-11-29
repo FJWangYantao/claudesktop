@@ -245,13 +245,19 @@ impl Session {
         let Some(kernel) = kernel else {
             return;
         };
+        let runs = &self.subagents;
         for item in self.transcript.iter_mut() {
             if let ChatItem::Permission { id, resolved, tool, .. } = item
                 && resolved.is_none()
                 && (include_children
-                    || !tool
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("acp-subagent-") && id.contains('/')))
+                    || !tool.as_deref().and_then(|id| id.split_once('/')).is_some_and(
+                        |(task, _)| {
+                            task.starts_with("acp-subagent-")
+                                || runs
+                                    .get(task)
+                                    .is_some_and(|run| run.background && run.outcome.is_none())
+                        },
+                    ))
             {
                 let _ = kernel.resolve_permission(*id, None);
                 *resolved = Some("已取消".into());
@@ -345,8 +351,34 @@ impl Session {
                 }
             }
         } else {
-            self.cancel_pending_permissions(kernel);
-            self.interrupt_running_tools();
+            self.cancel_permissions(kernel, false);
+            let runs = &mut self.subagents;
+            let foreground =
+                |id: &str| !runs.get(id).is_some_and(|run| run.background && run.outcome.is_none());
+            for item in self.transcript.iter_mut() {
+                if let ChatItem::Tool(card) = item
+                    && card.phase == ToolPhase::Running
+                    && card.id.as_deref().is_none_or(&foreground)
+                {
+                    card.phase = ToolPhase::Failed;
+                    if card.result.is_empty() {
+                        card.result = "已中断".into();
+                    }
+                }
+            }
+            for run in runs.values_mut().filter(|run| !run.background || run.outcome.is_some()) {
+                run.finish_thinking();
+                for item in &mut run.items {
+                    if let ChatItem::Tool(card) = item
+                        && card.phase == ToolPhase::Running
+                    {
+                        card.phase = ToolPhase::Failed;
+                        if card.result.is_empty() {
+                            card.result = "已中断".into();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -432,6 +464,7 @@ impl Session {
             exit_code,
             duration_secs,
             resumed,
+            subagent_count: None,
         }));
     }
 
@@ -573,7 +606,9 @@ impl Session {
                 }
             }
             KernelEvent::SubagentChunk { task, text, thought } => {
-                self.turn_streamed.push(&text);
+                if !self.subagents.get(&task).is_some_and(|run| run.background) {
+                    self.turn_streamed.push(&text);
+                }
                 let run = self.subagent(&task);
                 run.streamed.push(&text);
                 run.push_text(&text, thought);
@@ -659,18 +694,31 @@ impl Session {
             }
             // 托管子会话的生命周期事件（新日志）：父会话这边和 `Subagent*` 是同一套卡片
             KernelEvent::ChildSessionCreated {
-                child_session_id, call_id, agent, prompt, ..
+                child_session_id, call_id, agent, prompt, async_run, ..
             } => {
                 let run = self.subagent(&call_id);
                 run.agent = agent.into();
                 run.prompt = prompt.into();
                 run.child_id = child_session_id.into();
+                run.background = async_run;
                 run.bump_content();
                 if self.next_subagent_view.as_deref() == Some(&call_id) {
                     self.viewing_task = self.next_subagent_view.take();
                 }
             }
-            KernelEvent::ChildSessionPrompted { .. } => {}
+            KernelEvent::ChildSessionPrompted { child_session_id, .. } => {
+                if let Some((_, call)) = child_session_id.rsplit_once('/') {
+                    if let Some(run) = self.subagents.get_mut(call) {
+                        run.outcome = None;
+                        run.report_index = None;
+                        run.bump_content();
+                    }
+                    if let Some(card) = self.tool_card(call) {
+                        card.phase = ToolPhase::Running;
+                        card.result = SharedString::default();
+                    }
+                }
+            }
             KernelEvent::ChildSessionClosed {
                 child_session_id: _,
                 call_id,
@@ -748,7 +796,11 @@ impl Session {
             KernelEvent::ToolCallUpdated { id, title, status, raw_output, output } => {
                 let mut changed_diffs = false;
                 let mut just_finished = false;
-                if let Some(card) = self.tool_card(&id) {
+                let late_background_receipt = status.as_deref() == Some("in_progress")
+                    && self.subagents.get(&id).is_some_and(|run| run.background && run.outcome.is_some());
+                if let Some(card) = self.tool_card(&id)
+                    && !late_background_receipt
+                {
                     if let Some(title) = title {
                         let (name, arg) = tool_label(&card.kind, &title);
                         card.name = name;
@@ -921,6 +973,17 @@ impl Session {
             KernelEvent::BackgroundResumed { id, command, exit_code, duration_secs, .. } => {
                 self.background_receipt(id, command, exit_code, duration_secs, true)
             }
+            KernelEvent::SubagentResumed { count, .. } => {
+                self.finish_thinking();
+                self.transcript.push(ChatItem::BackgroundResume(crate::model::BackgroundReceipt {
+                    id: SharedString::default(),
+                    command: SharedString::default(),
+                    exit_code: None,
+                    duration_secs: 0,
+                    resumed: true,
+                    subagent_count: Some(count),
+                }));
+            }
             KernelEvent::BackgroundExited { id, command, exit_code, duration_secs } => {
                 self.background_receipt(id, command, exit_code, duration_secs, false)
             }
@@ -944,9 +1007,11 @@ impl Session {
             | KernelEvent::FsWrite { .. }
             | KernelEvent::FileChanged { .. }
             // 工具加载只影响内核发给模型的工具定义（内核从日志的 `Record::ToolLoadout` 拿回来）
+            | KernelEvent::SubagentWaitReady
             | KernelEvent::ToolsLoaded { .. }
             | KernelEvent::McpStatus { .. }
-            | KernelEvent::BackgroundTasks { .. }            | KernelEvent::MemoryChanged { .. }
+            | KernelEvent::BackgroundTasks { .. }
+            | KernelEvent::MemoryChanged { .. }
             | KernelEvent::MemorySuggested { .. } => {}
             KernelEvent::AuthRequired { methods, message, .. } => {
                 self.auth = Some(AuthRequestView { methods, message: message.into(), busy: false });
@@ -1019,12 +1084,14 @@ impl Session {
                     self.cache_hit =
                         crate::usage::cache_hit_percent(cache_read_tokens, input_tokens);
                 }
-                // 到这里的输出已经被端点数过，估算的那部分清掉（之后新收到的再重新估）
-                self.turn_streamed.clear();
-                self.turn_usage.reported = true;
-                self.turn_usage.input += input_tokens;
-                self.turn_usage.output += output_tokens;
-                self.turn_usage.reasoning += reasoning_tokens;
+                // 后台子任务跨越用户轮次，消耗只记在自己的卡片和会话上。
+                if !task.as_ref().and_then(|id| self.subagents.get(id)).is_some_and(|run| run.background) {
+                    self.turn_streamed.clear();
+                    self.turn_usage.reported = true;
+                    self.turn_usage.input += input_tokens;
+                    self.turn_usage.output += output_tokens;
+                    self.turn_usage.reasoning += reasoning_tokens;
+                }
                 if context_tokens > 0 {
                     self.context_tokens = context_tokens;
                 }

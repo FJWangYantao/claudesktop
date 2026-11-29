@@ -18,6 +18,7 @@ mod fonts;
 mod http;
 mod model;
 mod model_catalog;
+mod parallel_trace;
 mod pricing;
 mod requests;
 mod session;
@@ -68,6 +69,12 @@ fn log_panics() {
 
 fn main() {
     session::wheel_trace::init();
+    #[cfg(feature = "parallel-trace")]
+    if let Some(path) = std::env::var_os("CLAUDESKTOP_PARALLEL_TRACE") {
+        let input_probes = std::env::var_os("CLAUDESKTOP_PARALLEL_INPUT").is_some()
+            && std::env::var("CLAUDESKTOP_HEADLESS").as_deref() == Ok("1");
+        parallel_trace::init(path.into(), input_probes);
+    }
     #[cfg(not(feature = "headless-screenshot"))]
     if std::env::var_os("CLAUDESKTOP_SCREENSHOT").is_some()
         || std::env::var_os("CLAUDESKTOP_HIBERNATE_BENCH").is_some()
@@ -217,6 +224,7 @@ fn main() {
                             loop {
                                 cx.background_executor().timer(Duration::from_millis(250)).await;
                                 if cx.update(|window, cx| {
+                                    let _trace = parallel_trace::span("headless_draw", "");
                                     window.refresh();
                                     window.draw(cx).clear(cx);
                                 }).is_err() {
@@ -578,5 +586,7 @@ fn main() {
                 cx.activate(true);
             }
         });
+    #[cfg(feature = "parallel-trace")]
+    parallel_trace::flush();
     session::wheel_trace::flush();
 }

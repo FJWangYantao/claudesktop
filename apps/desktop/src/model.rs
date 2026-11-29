@@ -572,12 +572,17 @@ pub struct BackgroundReceipt {
     pub duration_secs: u64,
     /// true = 自动续办（这一轮由它唤起，算轮次边界）；false = 普通任务结束
     pub resumed: bool,
+    /// 有值时是子任务报告续办，沿用同一条轮次分隔线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_count: Option<usize>,
 }
 
 impl BackgroundReceipt {
     /// 命令行为空（旧日志）时的兜底标题。
     pub fn label(&self) -> SharedString {
-        if self.command.trim().is_empty() {
+        if let Some(count) = self.subagent_count {
+            format!("{count} 个子任务结果").into()
+        } else if self.command.trim().is_empty() {
             format!("后台任务 {}", self.id).into()
         } else {
             self.command.clone()
@@ -1105,7 +1110,8 @@ impl ChatItem {
             Self::Note(t) => (7u8, t.len()).hash(&mut h),
             // 回执行：命令 / 退出码 / 是不是续办决定这一行长什么样
             Self::BackgroundResume(r) => {
-                (12u8, r.command.len(), r.exit_code, r.resumed, r.id.len()).hash(&mut h)
+                (12u8, r.command.len(), r.exit_code, r.resumed, r.id.len(), r.subagent_count)
+                    .hash(&mut h)
             }
             Self::Failed { message, kind } => (9u8, message.len(), kind).hash(&mut h),
             Self::Compaction { state, open, .. } => {

@@ -8,8 +8,9 @@
 //! 6. **Skills 卡**：已启用插件与当前内核提供的 Skills / 斜杠指令，点开预览或填入输入框。
 
 use super::{ClaudesktopPane, PaneKind};
-use crate::app::ChatApp;
+use crate::app::hub::HubEvent;
 use crate::app::menu::diff_stat;
+use crate::app::{ChatApp, motion, sidebar_cards};
 use crate::theme::rgb;
 use crate::theme::*;
 use gpui_base::dock::{Panel, PanelEvent, PanelState};
@@ -17,16 +18,21 @@ use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::ops::Range;
+use std::rc::Rc;
+
+const OVERVIEW_SCOPE: &str = "overview";
 
 pub(crate) struct OverviewPane {
     app: WeakEntity<ChatApp>,
     focus_handle: FocusHandle,
+    scroll: ScrollHandle,
 }
 
 impl OverviewPane {
     pub(crate) fn new(app: WeakEntity<ChatApp>, cx: &mut Context<Self>) -> Self {
         super::follow_hub(app.clone(), cx);
-        Self { app, focus_handle: cx.focus_handle() }
+        Self { app, focus_handle: cx.focus_handle(), scroll: ScrollHandle::new() }
     }
 }
 
@@ -73,21 +79,13 @@ impl Render for OverviewPane {
         let Some(app) = self.app.upgrade() else {
             return div().size_full().into_any_element();
         };
-        app.update(cx, |app, cx| app.render_overview_tab(window, cx))
+        app.update(cx, |app, cx| app.render_overview_tab(&self.scroll, window, cx))
     }
 }
 
 /// 一张独立圆角矩形卡片的外壳：纸卡底 + 1px 细边 + 贴地阴影，浮在工作区画布上。
-fn card_box() -> Div {
-    div()
-        .v_flex()
-        .rounded_xl()
-        .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(CARD))
-        .shadow(raised_shadow())
-        .p_3()
-        .gap_2()
+fn card_box() -> Stateful<Div> {
+    sidebar_cards::card().v_flex().shadow(raised_shadow()).p_3().gap_2()
 }
 
 /// 卡片内可点行：悬停高亮 + 右侧 chevron。
@@ -107,10 +105,68 @@ fn card_action_row(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 
 impl ChatApp {
+    fn notify_overview_layout(&self, cx: &mut Context<Self>) {
+        self.hub.update(cx, |_, cx| cx.emit(HubEvent::OverviewLayoutChanged));
+    }
+
+    fn move_overview_card(
+        &mut self,
+        visible: &[&str],
+        source: &str,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut keys: Vec<_> = visible.iter().map(|key| key.to_string()).collect();
+        if !sidebar_cards::move_card(&mut keys, source, target) {
+            return;
+        }
+        self.save_ui_pref(
+            |settings| {
+                let order = settings.sidebar_group_order.entry(OVERVIEW_SCOPE.into()).or_default();
+                *order = sidebar_cards::merge_order(order, &keys);
+            },
+            cx,
+        );
+        self.overview_order_revision = self.overview_order_revision.wrapping_add(1);
+        self.notify_overview_layout(cx);
+    }
+
+    fn overview_rows(
+        &self,
+        key: &'static str,
+        count: usize,
+        rows: impl Fn(Range<usize>, &Context<Self>) -> Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let preview = count.min(sidebar_cards::PREVIEW_ROWS);
+        let list = v_flex().child(rows(0..preview, cx));
+        if preview == count {
+            return list;
+        }
+        let expanded = self.overview_expanded.contains(key);
+        let id = ElementId::from((ElementId::from("overview-overflow"), key));
+        let progress = motion::reveal_progress(id.clone(), expanded, window, cx);
+        list.when(progress > 0., |list| {
+            list.child(motion::Reveal::new(id, progress, rows(preview..count, cx)))
+        })
+        .child(
+            sidebar_cards::more_button(count - preview, expanded).mx(px(-8.)).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if !this.overview_expanded.remove(key) {
+                        this.overview_expanded.insert(key);
+                    }
+                    this.notify_overview_layout(cx);
+                }),
+            ),
+        )
+    }
+
     /// 概览 Pane 正文：按条件纵向堆叠多张独立圆角矩形卡片。
     pub(crate) fn render_overview_tab(
         &mut self,
-        _window: &mut Window,
+        scroll: &ScrollHandle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let s = self.session();
@@ -289,7 +345,13 @@ impl ChatApp {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_pane(PaneKind::Plan, window, cx);
                 }));
-            card_box().child(head).child(Self::render_plan_rows(&plan_rows))
+            card_box().child(head).child(self.overview_rows(
+                "plan",
+                plan_rows.len(),
+                |range, _| Self::render_plan_rows(&plan_rows[range]),
+                window,
+                cx,
+            ))
         });
 
         // ---------- 卡 3：Outputs / 本轮已改文件卡（改过文件才长出来，点哪行跳哪个 Diff） ----------
@@ -322,49 +384,59 @@ impl ChatApp {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_pane(PaneKind::Diff, window, cx);
                 }));
-            let mut list = div().v_flex().gap_0p5();
-            for (ix, file) in turn_changes.iter().enumerate() {
-                let path = claudesktop_core::review::display_path(&file.path, Some(&cwd));
-                let location = file.location;
-                let row = card_action_row(("overview-output-file", ix))
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(if file.created {
-                                    IconAll::FilePlus
-                                } else {
-                                    IconAll::FileText
-                                })
-                                .size_3p5()
-                                .text_color(rgb(INK_SOFT)),
-                            )
+            let list = self.overview_rows(
+                "outputs",
+                turn_changes.len(),
+                |range, cx| {
+                    let mut list = div().v_flex().gap_0p5();
+                    for ix in range {
+                        let file = &turn_changes[ix];
+                        let path = claudesktop_core::review::display_path(&file.path, Some(&cwd));
+                        let location = file.location;
+                        let row = card_action_row(("overview-output-file", ix))
                             .child(
                                 div()
+                                    .h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO)
-                                    .text_size(TEXT_META)
-                                    .text_color(rgb(INK))
-                                    .child(path),
-                            ),
-                    )
-                    .child(diff_stat(file.added, file.removed))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let s = this.session();
-                        if (s.token, s.diff_epoch) == origin {
-                            this.open_right_diff(location, window, cx);
-                        }
-                    }));
-                list = list.child(row);
-            }
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(if file.created {
+                                            IconAll::FilePlus
+                                        } else {
+                                            IconAll::FileText
+                                        })
+                                        .size_3p5()
+                                        .text_color(rgb(INK_SOFT)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .font_family(MONO)
+                                            .text_size(TEXT_META)
+                                            .text_color(rgb(INK))
+                                            .child(path),
+                                    ),
+                            )
+                            .child(diff_stat(file.added, file.removed))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let s = this.session();
+                                if (s.token, s.diff_epoch) == origin {
+                                    this.open_right_diff(location, window, cx);
+                                }
+                            }));
+                        list = list.child(row);
+                    }
+                    list
+                },
+                window,
+                cx,
+            );
             card_box().child(head).child(list)
         });
 
@@ -413,56 +485,70 @@ impl ChatApp {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_pane(PaneKind::Subagent, window, cx);
                 }));
-            let mut list = div().v_flex().gap_0p5();
-            for (ix, (id, agent, prompt, tokens)) in subagents.into_iter().enumerate() {
-                let row = card_action_row(("overview-subagent-row", ix))
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
+            let list = self.overview_rows(
+                "subagent",
+                subagents.len(),
+                |range, cx| {
+                    let mut list = div().v_flex().gap_0p5();
+                    for ix in range {
+                        let (id, agent, prompt, tokens) = subagents[ix].clone();
+                        let row = card_action_row(("overview-subagent-row", ix))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(TEXT_META)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(INK))
-                                    .child(if agent.is_empty() {
-                                        "子代理".into()
-                                    } else {
-                                        agent
-                                    }),
-                            )
-                            .child(
-                                div()
+                                    .h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(TEXT_META)
-                                    .text_color(rgb(INK_SOFT))
-                                    .child(prompt),
-                            ),
-                    )
-                    .when_some(tokens, |d, label| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(TEXT_META)
-                                .text_color(rgb(INK_SOFT))
-                                .font_features(tabular_nums())
-                                .child(label),
-                        )
-                    })
-                    .child(Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_task(id.clone(), cx);
-                    }));
-                list = list.child(row);
-            }
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(TEXT_META)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(INK))
+                                            .child(if agent.is_empty() {
+                                                "子代理".into()
+                                            } else {
+                                                agent
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(TEXT_META)
+                                            .text_color(rgb(INK_SOFT))
+                                            .child(prompt),
+                                    ),
+                            )
+                            .when_some(tokens, |d, label| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(TEXT_META)
+                                        .text_color(rgb(INK_SOFT))
+                                        .font_features(tabular_nums())
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                Icon::new(IconAll::ChevronRight)
+                                    .size_3()
+                                    .text_color(rgb(INK_FAINT)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_task(id.clone(), cx);
+                            }));
+                        list = list.child(row);
+                    }
+                    list
+                },
+                window,
+                cx,
+            );
             card_box().child(head).child(list)
         });
 
@@ -517,68 +603,93 @@ impl ChatApp {
         let mcp_card = if mcp_servers.is_empty() {
             card_box().child(mcp_head)
         } else {
-            let mut list = div().v_flex().gap_0p5();
-            for (ix, srv) in mcp_servers.into_iter().enumerate() {
-                let disabled = matches!(srv.state, claudesktop_core::McpState::Disabled);
-                let failed = matches!(srv.state, claudesktop_core::McpState::Failed(_));
-                let dot = match &srv.state {
-                    claudesktop_core::McpState::Ready => GREEN,
-                    claudesktop_core::McpState::Failed(_) => RED,
-                    claudesktop_core::McpState::Reconnecting(_)
-                    | claudesktop_core::McpState::NeedsAuth { .. } => CORAL,
-                    claudesktop_core::McpState::Idle
-                    | claudesktop_core::McpState::Connecting
-                    | claudesktop_core::McpState::Disabled => INK_FAINT,
-                };
-                let state_text: SharedString = match &srv.state {
-                    claudesktop_core::McpState::Ready => format!("{} 工具", srv.tools).into(),
-                    claudesktop_core::McpState::Idle => "按需".into(),
-                    claudesktop_core::McpState::Connecting if !mcp_running => "未连接".into(),
-                    claudesktop_core::McpState::Connecting => "连接中".into(),
-                    claudesktop_core::McpState::Reconnecting(_) => "重连中".into(),
-                    claudesktop_core::McpState::NeedsAuth { .. } => "需登录".into(),
-                    claudesktop_core::McpState::Failed(_) => "未连上".into(),
-                    claudesktop_core::McpState::Disabled => "已停用".into(),
-                };
-                let row = card_action_row(("overview-mcp-row", ix))
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(dot)))
+            let list = self.overview_rows(
+                "mcp",
+                mcp_servers.len(),
+                |range, cx| {
+                    let mut list = div().v_flex().gap_0p5();
+                    for ix in range {
+                        let srv = &mcp_servers[ix];
+                        let disabled = matches!(srv.state, claudesktop_core::McpState::Disabled);
+                        let failed = matches!(srv.state, claudesktop_core::McpState::Failed(_));
+                        let dot = match &srv.state {
+                            claudesktop_core::McpState::Ready => GREEN,
+                            claudesktop_core::McpState::Failed(_) => RED,
+                            claudesktop_core::McpState::Reconnecting(_)
+                            | claudesktop_core::McpState::NeedsAuth { .. } => CORAL,
+                            claudesktop_core::McpState::Idle
+                            | claudesktop_core::McpState::Connecting
+                            | claudesktop_core::McpState::Disabled => INK_FAINT,
+                        };
+                        let state_text: SharedString = match &srv.state {
+                            claudesktop_core::McpState::Ready => {
+                                format!("{} 工具", srv.tools).into()
+                            }
+                            claudesktop_core::McpState::Idle => "按需".into(),
+                            claudesktop_core::McpState::Connecting if !mcp_running => {
+                                "未连接".into()
+                            }
+                            claudesktop_core::McpState::Connecting => "连接中".into(),
+                            claudesktop_core::McpState::Reconnecting(_) => "重连中".into(),
+                            claudesktop_core::McpState::NeedsAuth { .. } => "需登录".into(),
+                            claudesktop_core::McpState::Failed(_) => "未连上".into(),
+                            claudesktop_core::McpState::Disabled => "已停用".into(),
+                        };
+                        let row = card_action_row(("overview-mcp-row", ix))
                             .child(
                                 div()
+                                    .h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO)
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(dot)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .font_family(MONO)
+                                            .text_size(TEXT_META)
+                                            .text_color(rgb(if disabled { INK_FAINT } else { INK }))
+                                            .child(srv.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
                                     .text_size(TEXT_META)
-                                    .text_color(rgb(if disabled { INK_FAINT } else { INK }))
-                                    .child(srv.name),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(TEXT_META)
-                            .text_color(rgb(if failed { RED } else { INK_SOFT }))
-                            .font_features(tabular_nums())
-                            .child(state_text),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_settings_at(crate::app::settings_view::MCP_TAB, window, cx);
-                    }));
-                list = list.child(row);
-            }
+                                    .text_color(rgb(if failed { RED } else { INK_SOFT }))
+                                    .font_features(tabular_nums())
+                                    .child(state_text),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_at(
+                                    crate::app::settings_view::MCP_TAB,
+                                    window,
+                                    cx,
+                                );
+                            }));
+                        list = list.child(row);
+                    }
+                    list
+                },
+                window,
+                cx,
+            );
             card_box().child(mcp_head).child(list)
         };
 
         // ---------- 卡 6：Skills 卡 ----------
+        #[derive(Clone)]
         enum SkillEntry {
             Plugin { name: String, plugin: String, path: std::path::PathBuf },
             Agent { name: String },
@@ -630,101 +741,117 @@ impl ChatApp {
         let skills_card = if skills.is_empty() {
             card_box().child(skills_head)
         } else {
-            let mut list = div().v_flex().gap_0p5();
-            for (ix, entry) in skills.into_iter().enumerate() {
-                let row = match entry {
-                    SkillEntry::Plugin { name, plugin, path } => {
-                        card_action_row(("overview-skill-row", ix))
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap_1p5()
+            let list = self.overview_rows(
+                "skills",
+                skills.len(),
+                |range, cx| {
+                    let mut list = div().v_flex().gap_0p5();
+                    for ix in range {
+                        let entry = skills[ix].clone();
+                        let row = match entry {
+                            SkillEntry::Plugin { name, plugin, path } => {
+                                card_action_row(("overview-skill-row", ix))
                                     .child(
-                                        Icon::new(IconAll::Sparkles)
-                                            .size_3p5()
-                                            .text_color(rgb(INK_SOFT)),
+                                        div()
+                                            .h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Icon::new(IconAll::Sparkles)
+                                                    .size_3p5()
+                                                    .text_color(rgb(INK_SOFT)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .font_family(MONO)
+                                                    .text_size(TEXT_META)
+                                                    .text_color(rgb(INK))
+                                                    .child(name),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .max_w(rems(6.))
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .font_family(MONO)
                                             .text_size(TEXT_META)
-                                            .text_color(rgb(INK))
-                                            .child(name),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .max_w(rems(6.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_size(TEXT_META)
-                                    .text_color(rgb(INK_FAINT))
-                                    .child(plugin),
-                            )
-                            .child(
-                                Icon::new(IconAll::ChevronRight)
-                                    .size_3()
-                                    .text_color(rgb(INK_FAINT)),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_right_file(path.clone(), window, cx);
-                            }))
+                                            .text_color(rgb(INK_FAINT))
+                                            .child(plugin),
+                                    )
+                                    .child(
+                                        Icon::new(IconAll::ChevronRight)
+                                            .size_3()
+                                            .text_color(rgb(INK_FAINT)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_right_file(path.clone(), window, cx);
+                                    }))
+                            }
+                            SkillEntry::Agent { name } => {
+                                card_action_row(("overview-skill-row", ix))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                Icon::new(IconAll::Sparkles)
+                                                    .size_3p5()
+                                                    .text_color(rgb(INK_SOFT)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .font_family(MONO)
+                                                    .text_size(TEXT_META)
+                                                    .text_color(rgb(INK))
+                                                    .child(format!("/{name}")),
+                                            ),
+                                    )
+                                    .child(
+                                        Icon::new(IconAll::ChevronRight)
+                                            .size_3()
+                                            .text_color(rgb(INK_FAINT)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.settings_open = false;
+                                        let text = format!("/{name} ");
+                                        let col = text.chars().count() as u32;
+                                        this.input.update(cx, |state, cx| {
+                                            state.set_value(text, window, cx);
+                                            state.set_cursor_position(
+                                                gpui_kit::component::input::Position::new(0, col),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        this.focus_input(window, cx);
+                                        cx.notify();
+                                    }))
+                            }
+                        };
+                        list = list.child(row);
                     }
-                    SkillEntry::Agent { name } => card_action_row(("overview-skill-row", ix))
-                        .child(
-                            div()
-                                .h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    Icon::new(IconAll::Sparkles)
-                                        .size_3p5()
-                                        .text_color(rgb(INK_SOFT)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .font_family(MONO)
-                                        .text_size(TEXT_META)
-                                        .text_color(rgb(INK))
-                                        .child(format!("/{name}")),
-                                ),
-                        )
-                        .child(Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.settings_open = false;
-                            let text = format!("/{name} ");
-                            let col = text.chars().count() as u32;
-                            this.input.update(cx, |state, cx| {
-                                state.set_value(text, window, cx);
-                                state.set_cursor_position(
-                                    gpui_kit::component::input::Position::new(0, col),
-                                    window,
-                                    cx,
-                                );
-                            });
-                            this.focus_input(window, cx);
-                            cx.notify();
-                        })),
-                };
-                list = list.child(row);
-            }
+                    list
+                },
+                window,
+                cx,
+            );
             card_box().child(skills_head).child(list)
         };
 
@@ -764,20 +891,68 @@ impl ChatApp {
                 this.open_side_chat(window, cx);
             })));
 
+        let mut cards: Vec<_> = [
+            ("summary", "会话概览", Some(summary_card)),
+            ("plan", "计划", plan_card),
+            ("outputs", "Outputs", outputs_card),
+            ("subagent", "子代理", subagent_card),
+            ("mcp", "MCP", Some(mcp_card)),
+            ("skills", "Skills", Some(skills_card)),
+        ]
+        .into_iter()
+        .filter_map(|(key, name, card)| card.map(|card| (key, name, card)))
+        .collect();
+        if let Some(order) = self.settings.sidebar_group_order.get(OVERVIEW_SCOPE) {
+            cards.sort_by_key(|(key, _, _)| {
+                order.iter().position(|saved| saved == key).unwrap_or(usize::MAX)
+            });
+        }
+        let visible: Rc<[&str]> = cards.iter().map(|(key, _, _)| *key).collect();
+        let mut stack = v_flex().pb_3();
+        for (index, (key, name, card)) in cards.into_iter().enumerate() {
+            let drag = sidebar_cards::CardDrag {
+                scope: OVERVIEW_SCOPE,
+                key: key.into(),
+                name: name.into(),
+            };
+            let order = visible.clone();
+            let card = sidebar_cards::drop_target(
+                card,
+                &drag,
+                cx.listener(move |this, source: &sidebar_cards::CardDrag, _, cx| {
+                    this.move_overview_card(&order, &source.key, key, cx);
+                }),
+            );
+            let order = visible.clone();
+            let grip = sidebar_cards::grip(
+                drag,
+                cx.listener(move |this, direction: &isize, _, cx| {
+                    if let Some(target) =
+                        index.checked_add_signed(*direction).and_then(|i| order.get(i))
+                    {
+                        this.move_overview_card(&order, key, target, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            );
+            stack = stack.child(motion::ReorderSlide::new(
+                (ElementId::from("overview-card"), key),
+                self.overview_order_revision,
+                scroll.clone(),
+                v_flex().child(grip).child(card),
+            ));
+        }
+
         div()
             .id("overview-scroll")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(scroll)
             .when(self.session().has_user_message(), |d| d.bg(rgb(PAPER)))
             .p_3()
+            .pt_0()
             .v_flex()
-            .gap_3()
-            .child(summary_card)
-            .when_some(plan_card, |d, card| d.child(card))
-            .when_some(outputs_card, |d, card| d.child(card))
-            .when_some(subagent_card, |d, card| d.child(card))
-            .child(mcp_card)
-            .child(skills_card)
+            .child(stack)
             .child(quick_row)
             .into_any_element()
     }
