@@ -319,6 +319,31 @@ impl SessionStore {
         &self.dir
     }
 
+    /// 对话窗口上次打开的会话 ID。旧数据目录没有这份记录。
+    pub fn last_opened_id(&self, kind: SessionKind) -> Option<String> {
+        let id = fs::read_to_string(self.last_opened_path(kind)).ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_owned())
+    }
+
+    /// 按空间独立更新，避免两个窗口分别切换代码与聊天时覆盖彼此的记录。
+    pub fn save_last_opened_id(&self, kind: SessionKind, id: &str) -> io::Result<()> {
+        let path = self.last_opened_path(kind);
+        let tmp = path.with_extension(new_id(now_ms()));
+        let result = fs::write(&tmp, id).and_then(|()| fs::rename(&tmp, &path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn last_opened_path(&self, kind: SessionKind) -> PathBuf {
+        self.dir.join(match kind {
+            SessionKind::Code => "last-opened-code",
+            SessionKind::Chat => "last-opened-chat",
+        })
+    }
+
     /// 所有会话的元信息，最近更新的在前；损坏的文件跳过。
     pub fn list(&self) -> Vec<SessionMeta> {
         let mut metas: Vec<SessionMeta> = fs::read_dir(&self.dir)
@@ -637,6 +662,20 @@ mod tests {
 
     fn chunk(text: &str) -> Record {
         Record::Event { event: KernelEvent::AgentMessageChunk { text: text.into() } }
+    }
+
+    #[test]
+    fn last_opened_ids_survive_reopening_and_are_independent_by_kind() {
+        let store = temp_store("last-opened");
+        assert_eq!(store.last_opened_id(SessionKind::Code), None);
+        store.save_last_opened_id(SessionKind::Code, "first-code").unwrap();
+        store.save_last_opened_id(SessionKind::Chat, "last-chat").unwrap();
+        store.save_last_opened_id(SessionKind::Code, "last-code").unwrap();
+
+        let reopened = SessionStore::open(store.dir()).unwrap();
+        assert_eq!(reopened.last_opened_id(SessionKind::Code).as_deref(), Some("last-code"));
+        assert_eq!(reopened.last_opened_id(SessionKind::Chat).as_deref(), Some("last-chat"));
+        assert!(reopened.list().is_empty());
     }
 
     #[test]

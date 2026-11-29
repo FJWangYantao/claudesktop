@@ -7,6 +7,7 @@
 
 ## 构建 / 测试
 
+- **Codex 沙箱的临时 HTML 可能跨调用不可见**（2026-11-29）。`am render` 回退到带 `#!sandbox` 的 `Temp` 后，下一次命令找不到产物。用 `--no-open -o` 直接写入项目忽略的 `.claudesktop/answer-me-with-html/`，再用产物路径交付。
 - **隔离源码快照可用 ZIP 保留中文路径**（2026-11-28）。本机 `tar.exe` 解 `git archive` 生成的 TAR 时，部分中文文档路径报 `Invalid empty pathname`。改用 `git archive --format=zip` 和 `Expand-Archive -LiteralPath` 已复核。
 - **本机 cargo 在 `D:\dev\cargo\bin`，不在 PATH 里**（2026-11-25）：`cargo`/`rustfmt` 直接敲会报「无法将 cargo 项识别为 cmdlet」。先 `$env:Path="D:\dev\cargo\bin;$env:Path"` 再构建；目标目录固定 `$env:CARGO_TARGET_DIR="D:/t3"`，否则 `ring` 在项目内 `target` 下报 D8050。
 - **lld 链接器要用 `rust-lld.exe`，不是 `gcc-ld\lld-link.exe`**（2026-11-25）：本机 `D:\dev\cargo\config.toml` 里配 `linker` 时，`lib/rustlib\x86_64-pc-windows-msvc\bin\gcc-ld\lld-link.exe` 是固定 link flavor 的构建，会忽略并拒绝 rustc 传来的 `-flavor link`（报 `could not open 'link'`）；同目录树的 `...\bin\rust-lld.exe` 是多路复用器，接受该参数。链接器配好后 debug PDB 从 660 MB 降到 120 MB。`[profile.dev]` 与 `[profile.dev.package."*"]` 都设 `debug = false` / `line-tables-only`；`D:/t3/debug` 清理旧增量后从 20.8 GB 降到约 3.8 GB。裁剪 tree-sitter feature 后 debug exe 117.5 → 107.6 MB，`syntax.rs` 的别名表对缺失语言自动跳过，不用改代码。
@@ -20,6 +21,7 @@
   新 exe 编好后旧的备份要等应用退出才能删。顺带：`CLAUDESKTOP_BG_PREVIEW=dock|dock-open|menu`
   （`headless-screenshot` 构建）会塞几条假后台任务，配 `CLAUDESKTOP_DATA_DIR` 隔离数据目录
   就能拍停靠条 / 顶栏弹层，实拍在 `.claudesktop/bench/bg-tasks-01/`。
+  若 Release 已链接，但更新 `D:/t3/release/claudesktop.exe` 时才报 os error 5，可核对 `release/deps/claudesktop.exe` 的新时间戳，直接将本轮产物传给打包脚本，再用包内同一份 exe 做无头验收（2026-11-29 已验证）。
 - **`Get-Content -Raw | Set-Content` 往返会永久损坏 UTF-8 源码**（2026-11-25）：PowerShell 5.1 的 `Get-Content` 默认按 ANSI / GBK（CP936）解码，中文变乱码；GBK 解不开的字节被替换成 `?` 并吞掉后一个字节（`— ` 变 `鈥?`），再写回 UTF-8 就丢了原文。本轮对 `vendor/gpui-base/src/text/node.rs` 做 `-replace` 时中招，编译报 `unknown start of token: \u{e15f}`。改源码一律用 Edit / Write 工具；非要用脚本就先 `[IO.File]::ReadAllText($p,[Text.UTF8Encoding]::new($false,$true))`。抢救办法：按 CP936 把乱码还原回字节，再把每处 `?` 用 `git show HEAD:file` 的上下文补齐（脚本留在 `D:/t3/repair_node.py` 可参考）。
 - **PowerShell 的 `>` 重定向会写坏 UTF-8 源码**（2026-11-25）：`git show HEAD:file > out.rs` 之后的文件是 UTF-16 且带 BOM，粘回仓库会让整个文件变成二进制 diff。要还原被自己改过的文件用 `git restore --source=HEAD --worktree -- <path>`；读带中文的文件用 `[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8)`，`Get-Content` 默认按 GBK 解码会出乱码。
 - **`**加粗链接**` 星号外露在 2026-11-14 的 vendor/markdown 补丁里已经修好**（2026-11-25 复核）：用探针把 12 组 `**http://…**` 写法在有 / 无补丁下对比，输出完全一致；真正还漏网的是 `close_dangling_markup` 按单个反引号数奇偶配对行内代码（双反引号里夹单反引号时把代码里的 `**` 当成粗体标记），改用同长反引号串配对后修好。
@@ -27,6 +29,7 @@
 - **`CLAUDESKTOP_STRESS` 报完统计不会自己退出**（2026-11-24）：busy 模式 5 秒后 `stress_report()` 打完就留在前台（只有 `CLAUDESKTOP_STRESS_SESSIONS` 那条会定时退出）。脚本里跑要设 `CLAUDESKTOP_STRESS_OUT=<文件>`（默认写 stderr），`Start-Process -PassThru` 起进程、等够时间再 `Stop-Process`，否则管道一直挂着看不到结果。同一台机器上还开着正式实例时数字会被抢 CPU，最好先关。
 - **Windows SDK 的 Lib / Include 曾被掏空，`setup.exe modify --add` 不修**（2026-11-24，已修复）：现象是编译卡在 `LNK1181 无法打开输入文件 kernel32.lib`，`C:\Program Files (x86)\Windows Kits\10\` 只剩 `bin` / `Redist` / `DesignTime`。此时 `vswhere -requires Microsoft.VisualStudio.Component.Windows11SDK.26100` 仍返回安装路径，`modify --add` 6 秒退出 0（组件登记着，MSI 的 `Lib`/`Include` 文件没了）。正确做法是跑 `setup.exe repair --installPath ...\2022\BuildTools --quiet --norestart`：它会先自更新 installer，再在后台进程里重装缺的 MSI；父进程立刻返回，要以 `Get-Process setup` 是否退出为准。修复后 `Windows Kits\10\Lib\10.0.26100.0\um\x64\kernel32.lib` 回来，`cargo check` 通过。
 - **Windows 沙箱里的 exe 可带低完整性标签，离开沙箱双击也不一定恢复**（2026-11-24）：滚轮候选从 Explorer 启动后，进程令牌仍为 `S-1-16-4096`。用该进程的令牌只请求目录的 `FILE_ADD_FILE`，用户目录、桌面、文档和默认会话目录均返回 Windows 错误 5，低完整性的工作区可写。排查导出弹窗和历史不落盘，先核对实际运行的 exe、令牌完整性和目标目录；版本号相同不代表是同一构建。给用户验收时，从发布 ZIP 用资源管理器重新解压到普通用户目录，不复用沙箱解压的 exe，也不改目录权限。
+  2026-11-29 再次复现：`dist` 里的 exe 继承低完整性，隔离到同样低完整性的工作区做无头验收会漏掉。交付直跑路径前核对 exe 的完整性标签，并从普通目录启动同一 SHA256 的产物，确认其进程令牌能对真实会话目录请求 `FILE_ADD_FILE`（无需写入用户数据）。
 - **磁盘余量不足时截图构建可能报 `LNK1318: LIMIT (12)`**：本轮临时 PDB 已 503 MiB，删除后普通链接仍失败；
   曾只为截图 exe 加 `cargo rustc … -- -C link-arg=/DEBUG:NONE` 临时通过。清理旧临时 target 释放约 16 GiB 后，
   标准 `cargo build -p claudesktop --features headless-screenshot` 重新通过；最终验收用标准构建，不能用早期绕过结果代替。
@@ -83,7 +86,10 @@
 - **隐藏窗口的 Ctrl 快捷键不能靠 `PostMessage(WM_KEYDOWN)` 伪造**（2026-11-15 正式包验收）：目标线程
   `current_modifiers` 读 `GetKeyState`，只投修饰键消息不会置位，Ctrl+N / Ctrl+Tab 返回 1 且未执行。
   不要为验收用全局 `keybd_event` 干扰用户；直接向隐藏窗口发侧栏新建 / 会话行的鼠标消息。
-  重启后应用落在空白新会话，续接验收要先点最新历史行，否则只是另建了一个会话。
+  老版重启后会落在空白新会话；续接验收先核对活跃会话的持久化 ID。
+- **旧版启动只装入最近 100 份会话**（2026-11-29，已修复）。原版从 105 份日志只建出 100 个侧栏占位，磁盘文件仍齐全。
+  新版装入全部元信息，按空间保存最后打开的会话 ID，启动只后台加载当前会话正文；没有 ID 或原会话已删除时选最近的未归档主会话。
+  验收覆盖 105 份旧日志、旧会话重启自动打开、空白页退出后回到原会话、真实窗口续聊。
 - **含中文的 `.ps1` 必须带 UTF-8 BOM**（2026-11-14 实锤）：PowerShell 5.1 对无 BOM 文件按
   ANSI（GBK）解码，中文注释 / 字符串里的 UTF-8 字节会跟后面的 ASCII 配对吞字符，
   报一堆莫须有的语法错（「,」后面缺少表达式、字符串缺少终止符）。Edit/Write 工具重写整个
@@ -1052,6 +1058,8 @@
 
 ## 本地控制接口
 
+- **控制接口切会话后要重取下标**（2026-11-29）。`activate_session` 可能回收前一个空白会话；新建和发送带 `activate: true` 时改用调整后的 `self.active`，避免崩溃或发错会话。
+  如果沙箱内的回环调用返回 `EACCES`，确认授权后在沙箱外用隔离数据目录跑本机模拟端点。
 - **等待者不能在「还在跑」时把 reply 取走**：`notify_control_waiters` 早期实现每次扫描都先 `reply.take()` 再判断，
   跑着的等待者回复通道被吞掉，`wait=true` 到超时 / 完成都无处回话，HTTP 端只看到 504。
   正确做法：先判条件，只有真要收尾时才取 reply。

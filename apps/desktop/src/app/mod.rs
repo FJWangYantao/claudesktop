@@ -84,8 +84,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 启动时最多恢复的历史会话数（最近更新的优先）。
-const MAX_RESTORED: usize = 100;
 const AGENT_IDLE_RECLAIM: Duration = Duration::from_secs(10 * 60);
 /// 冷会话回收：温会话（`last_touch` 最新的几个）保住不动，其余按预算收。
 /// 温会话个数和显示缓存预算是初始提案（见「轻量化」计划 C 节），按实测调。
@@ -369,6 +367,8 @@ pub struct ChatApp {
     /// 每个空间上次看的是哪个会话（[0] 代码 / [1] 聊天；按 `Session::token` 记，
     /// 删会话不会错位）。切空间时回到它，见 `ChatApp::switch_space`
     last_active: [Option<u64>; 2],
+    /// 最近写过的会话 ID（顺序同 `last_active`）。空白页没有 ID，沿用上一个已保存会话。
+    last_opened: [Option<String>; 2],
     /// 已启动内核的后台任务快照（停靠条 / 顶栏胶囊 / 侧栏微标共用的界面状态）
     pub(crate) bg: bgtasks_view::BgTasksUi,
     /// 停靠条里那个只重画自己的转圈
@@ -425,6 +425,25 @@ impl Drop for ChatApp {
             let _ = child.wait();
         }
     }
+}
+
+fn startup_candidate(meta: &SessionMeta, kind: SessionKind) -> bool {
+    meta.kind == kind
+        && !meta.archived
+        && !meta.origin.as_ref().is_some_and(|origin| origin.managed)
+}
+
+/// `metas` 按最近活动倒序；升级旧版或找不到保存的 ID 时，选当前空间最近的会话。
+fn startup_session(metas: &[SessionMeta], kind: SessionKind, saved: Option<&str>) -> Option<usize> {
+    let mut candidates = metas.iter().enumerate().filter(|(_, meta)| startup_candidate(meta, kind));
+    let first = candidates.next()?;
+    if let Some(saved) = saved
+        && saved != first.1.id
+        && let Some((idx, _)) = candidates.find(|(_, meta)| meta.id == saved)
+    {
+        return Some(idx);
+    }
+    Some(first.0)
 }
 
 /// 从聊天复制到 Code 会话时只抄这些记录：对话本身。
@@ -821,6 +840,7 @@ impl ChatApp {
             suggestion: suggest::SuggestionState::default(),
             next_suggestion: suggest::NextSuggestion::default(),
             last_active: [None, None],
+            last_opened: [None, None],
             magpie_child: None,
             control_server: None,
             control_waiters: Vec::new(),
@@ -829,6 +849,8 @@ impl ChatApp {
         };
         // 内容区缓存的失效规则：`ChatApp` 有任何变化都让它重画（只动输入区的走 `refresh_composer`）
         cx.observe_self(|this: &mut ChatApp, cx| {
+            // 更新结束后才认活跃会话，分屏渲染临时换绑的会话不会写成启动位置。
+            this.save_active_selection();
             this.content_view.update(cx, |_, cx| cx.notify());
             // 多开的对话 Pane 各有一份 `.cached()` 内容区：没人通知它们就会冻在旧帧上
             for pane in &this.chat_panes {
@@ -848,13 +870,7 @@ impl ChatApp {
             }
         })
         .detach();
-        // 第一个会话用当前空间的内核：连接就绪（Connected）后统一补发 session/new；
-        // 其他内核等有会话用到时再启动
         let space = app.settings.space;
-        let sk = space.kind();
-        let (kind, dir) = app.space_defaults(space);
-        app.open_session_of(kind, dir, sk);
-        app.remember_space(space);
         // 启动时的问题不自动消失：用户可能还没看窗口
         if let Some(err) = settings_error {
             app.toast(Notification::error(err).autohide(false), cx);
@@ -873,14 +889,21 @@ impl ChatApp {
                 if std::env::var("CLAUDESKTOP_BENCH_STARTUP").is_ok() {
                     eprintln!("[perf] store_list: {} sessions", metas.len());
                 }
-                // 首屏只恢复侧栏需要的元信息；日志在激活会话时后台读取。
-                for meta in metas.iter().take(MAX_RESTORED) {
+                // 所有历史只建侧栏占位；正文和 worktree 等打开该会话时再处理。
+                for meta in &metas {
                     app.sessions.push(Session::placeholder(
                         app.next_token,
                         meta.clone(),
                         &app.settings,
                     ));
                     app.next_token += 1;
+                }
+                for kind in [SessionKind::Code, SessionKind::Chat] {
+                    let slot = Self::space_slot(Space::of(kind));
+                    let saved = store.last_opened_id(kind);
+                    app.last_active[slot] = startup_session(&metas, kind, saved.as_deref())
+                        .map(|idx| app.sessions[idx].token);
+                    app.last_opened[slot] = saved;
                 }
                 // 托管子会话的运行期父链接不在元信息里：按 `origin.parent_id` 回填，
                 // 侧栏嵌套、面包屑、删父会话级联都靠它
@@ -902,17 +925,21 @@ impl ChatApp {
             }
         }
         app.apply_appearance(window, cx);
-        app.refresh_git_branch(0, cx);
+        if let Some(idx) =
+            app.last_active[Self::space_slot(space)].and_then(|token| app.index_of_token(token))
+        {
+            app.active = idx;
+            app.activate_session(idx, cx);
+        } else {
+            let (kind, dir) = app.space_defaults(space);
+            app.active = app.open_session_of(kind, dir, space.kind());
+            app.remember_space(space);
+            app.refresh_git_branch(app.active, cx);
+        }
         app.apply_motion_pref(cx);
         app.init_notifications(window, cx);
         // 工作区：先按上次的布局恢复（读不到就默认布局），再挂拖拽/写盘
         app.init_workspace(window, cx);
-        // 启动时的会话里，worktree 目录没了的（用户删了 / 换了电脑）：现在就把分支接回来
-        for idx in 0..app.sessions.len() {
-            if ChatApp::worktree_is_missing(&app.sessions[idx]) {
-                app.repair_worktree(idx, cx);
-            }
-        }
         // magpie 网关引导：探活 → 自动建档案 / 拉模型；在用而没跑就顺手起 serve
         if std::env::var_os("CLAUDESKTOP_HIBERNATE_BENCH").is_none() {
             app.magpie_bootstrap(cx);
@@ -1446,6 +1473,22 @@ impl ChatApp {
     fn remember_space(&mut self, space: Space) {
         let token = self.sessions[self.active].token;
         self.last_active[Self::space_slot(space)] = Some(token);
+    }
+
+    fn save_active_selection(&mut self) {
+        let Some(session) = self.sessions.get(self.active).filter(|s| !s.ephemeral) else { return };
+        let Some(meta) = session.meta.as_ref().filter(|meta| startup_candidate(meta, session.kind))
+        else {
+            return;
+        };
+        let Some(store) = &self.store else { return };
+        let last_opened = &mut self.last_opened[Self::space_slot(Space::of(session.kind))];
+        if last_opened.as_deref() != Some(&meta.id) {
+            if let Err(err) = store.save_last_opened_id(session.kind, &meta.id) {
+                eprintln!("保存上次打开的会话失败：{err}");
+            }
+            *last_opened = Some(meta.id.clone());
+        }
     }
 
     /// 切空间（侧栏顶部「聊天 | 代码」）：回到那个空间上次看的会话，
@@ -3209,15 +3252,20 @@ impl ChatApp {
             }
             _ => return,
         };
-        // CLAUDESKTOP_AUTODEMO_SESSION 指定发往第几个会话（默认 0；历史会话从 1 起）
-        let idx = std::env::var("CLAUDESKTOP_AUTODEMO_SESSION")
+        // CLAUDESKTOP_AUTODEMO_SESSION 指定历史会话（从 1 起）；默认发到空白新会话。
+        let target = std::env::var("CLAUDESKTOP_AUTODEMO_SESSION")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .filter(|i| *i < self.sessions.len())
-            .unwrap_or(0);
-        self.active = idx;
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| self.sessions.iter().enumerate().filter(|(_, s)| s.meta.is_some()).nth(i))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = target {
+            self.activate_session(idx, cx);
+        } else if self.session().meta.is_some() {
+            self.open_in_space(self.space(), cx);
+        }
         // 新会话和历史会话都走 submit_to：它负责懒启动内核，历史会话先续接再发
-        self.submit_to(idx, UserPrompt::text(text), cx);
+        self.submit_to(self.active, UserPrompt::text(text), cx);
         cx.notify();
     }
 
@@ -5184,5 +5232,44 @@ mod copy_tests {
             files: 0,
             prompt: "x".into(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    fn meta(id: &str, kind: SessionKind) -> SessionMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": id, "cwd": ".", "agent": "",
+            "created_ms": 1, "updated_ms": 1, "kind": kind,
+        }))
+        .unwrap()
+    }
+
+    #[core::prelude::v1::test]
+    fn startup_prefers_saved_session_then_latest_eligible_in_the_same_space() {
+        let mut archived = meta("archived", SessionKind::Code);
+        archived.archived = true;
+        let mut child = meta("child", SessionKind::Code);
+        child.origin = Some(SessionOrigin {
+            parent_id: "recent".into(),
+            role: String::new(),
+            call_id: "call".into(),
+            managed: true,
+        });
+        let metas = [
+            archived,
+            child,
+            meta("chat", SessionKind::Chat),
+            meta("recent", SessionKind::Code),
+            meta("saved", SessionKind::Code),
+        ];
+        assert_eq!(startup_session(&metas, SessionKind::Code, Some("saved")), Some(4));
+        for saved in [None, Some("deleted"), Some("archived"), Some("child"), Some("chat")] {
+            assert_eq!(startup_session(&metas, SessionKind::Code, saved), Some(3));
+        }
+        assert_eq!(startup_session(&metas, SessionKind::Chat, None), Some(2));
+        assert_eq!(startup_session(&metas[..2], SessionKind::Code, None), None);
     }
 }
