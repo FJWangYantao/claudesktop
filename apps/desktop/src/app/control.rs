@@ -208,9 +208,13 @@ impl ChatApp {
                 s.permission_mode = i;
             }
         }
-        if req.activate {
+        let idx = if req.activate {
             self.activate_session(idx, cx);
-        }
+            // 激活可能回收上一个空白会话；活跃下标已经随之调整。
+            self.active
+        } else {
+            idx
+        };
         self.sync_sidebar(cx);
         Ok(idx)
     }
@@ -235,9 +239,12 @@ impl ChatApp {
             return;
         }
         let wait_timeout = req.wait_timeout();
-        if req.activate {
+        let idx = if req.activate {
             self.activate_session(idx, cx);
-        }
+            self.active
+        } else {
+            idx
+        };
         let prompt = UserPrompt {
             text: req.text,
             images: req
