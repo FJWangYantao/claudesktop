@@ -1,7 +1,10 @@
 //! 左右侧栏卡片共用的抓手、落点反馈和展开按钮。
 
-use crate::theme::{CARD, CORAL, INK, INK_SOFT, LINE, SELECTED, SIDEBAR_W, TEXT_META, TEXT_SMALL};
-use crate::theme::{raised_shadow, rgb};
+use crate::theme::{
+    ACCENT_SOFT, CARD, CORAL, INK, INK_SOFT, LINE, LINE_STRONG, SELECTED, SIDEBAR_W, TEXT_META,
+    TEXT_SMALL,
+};
+use crate::theme::{float_shadow, focus_ring_on, rgb};
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
@@ -9,6 +12,11 @@ use gpui_kit::*;
 use std::collections::HashSet;
 
 pub(super) const PREVIEW_ROWS: usize = 5;
+
+/// 整张卡片的悬停作用域：抓手只在卡片被悬停时浮现。
+const CARD_GROUP: &str = "sidebar-card";
+/// 抓手自身的悬停作用域：命中后胶囊条加宽加深。
+const GRIP_GROUP: &str = "card-grip";
 
 #[derive(Clone)]
 pub(super) struct CardDrag {
@@ -19,57 +27,98 @@ pub(super) struct CardDrag {
 
 impl Render for CardDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        card()
+        // 拖起来的浮层不复用 card()：它带 group("sidebar-card")，跟卡片悬停不是一回事
+        div()
             .h_flex()
+            .items_center()
             .gap_2()
             .max_w(SIDEBAR_W)
-            .px_2()
-            .py_1()
-            .shadow(raised_shadow())
-            .child(Icon::new(IconAll::GripHorizontal).size_3().text_color(rgb(INK_SOFT)))
+            .px_2p5()
+            .py_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE_STRONG))
+            .bg(rgb(CARD))
+            .shadow(float_shadow())
+            .child(div().flex_shrink_0().w(px(3.)).h(rems(0.75)).rounded_full().bg(rgb(CORAL)))
             .child(
-                div().truncate().text_size(TEXT_META).text_color(rgb(INK)).child(self.name.clone()),
+                div()
+                    .truncate()
+                    .min_w_0()
+                    .text_size(TEXT_META)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(INK))
+                    .child(self.name.clone()),
             )
     }
 }
 
 pub(super) fn card() -> Stateful<Div> {
-    div().id("card").rounded_xl().border_1().border_color(rgb(LINE)).bg(rgb(CARD))
+    div()
+        .id("card")
+        .relative()
+        .group(CARD_GROUP)
+        .rounded_xl()
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(CARD))
 }
 
 pub(super) fn grip(
     drag: CardDrag,
     on_step: impl Fn(&isize, &mut Window, &mut App) + 'static,
 ) -> Div {
-    div().h_flex().justify_center().items_center().h(rems(1.125)).child(
-        div()
-            .id("card-grip")
-            .role(Role::Button)
-            .aria_label(format!("调整「{}」的顺序", drag.name))
-            .focusable()
-            .tab_index(0)
-            .h_flex()
-            .justify_center()
-            .items_center()
-            .w(rems(2.5))
-            .h_full()
-            .rounded_md()
-            .cursor(CursorStyle::OpenHand)
-            .text_color(rgb(INK_SOFT))
-            .hover(|d| d.bg(rgb(SELECTED)).text_color(rgb(INK)))
-            .focus_visible(|d| d.bg(rgb(SELECTED)).text_color(rgb(INK)))
-            .child(Icon::new(IconAll::GripHorizontal).size_3())
-            .tooltip(|window, cx| Tooltip::new("拖动排序，也可用方向键上下移动").build(window, cx))
-            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                let direction = match event.keystroke.key.as_str() {
-                    "up" => -1,
-                    "down" => 1,
-                    _ => return,
-                };
-                on_step(&direction, window, cx);
-            }),
-    )
+    // 外层只负责铺满卡片顶带并居中，不加 id / occlude，免得全宽挡住卡片点击
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(rems(0.6875))
+        .flex()
+        .justify_center()
+        .items_center()
+        .child(
+            div()
+                .id("card-grip")
+                .group(GRIP_GROUP)
+                .role(Role::Button)
+                .aria_label(format!("调整「{}」的顺序", drag.name))
+                .focusable()
+                .tab_index(0)
+                .flex()
+                .justify_center()
+                .items_center()
+                .w(rems(3.25))
+                .h_full()
+                .rounded_full()
+                .cursor(CursorStyle::OpenHand)
+                .opacity(0.)
+                .focus_visible(|d| {
+                    d.opacity(1.).bg(rgb(ACCENT_SOFT)).shadow(focus_ring_on(CORAL, CARD))
+                })
+                .group_hover(CARD_GROUP, |d| d.opacity(1.))
+                .child(
+                    div()
+                        .w(rems(1.75))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgb(INK_SOFT))
+                        .group_hover(GRIP_GROUP, |d| d.w(rems(2.25)).bg(rgb(INK))),
+                )
+                .tooltip(|window, cx| {
+                    Tooltip::new("拖动排序，也可用方向键上下移动").build(window, cx)
+                })
+                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    let direction = match event.keystroke.key.as_str() {
+                        "up" => -1,
+                        "down" => 1,
+                        _ => return,
+                    };
+                    on_step(&direction, window, cx);
+                }),
+        )
 }
 
 pub(super) fn drop_target(

@@ -502,7 +502,7 @@ impl ChatApp {
     pub(super) fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         // 这一遍重新记闪烁圆点的位置（各行的占位格在 prepaint 时记）
         self.sidebar_spinners.borrow_mut().now.clear();
-        let mut body = v_flex().gap_0().pb_2();
+        let mut body = v_flex().gap_2().pt_1().pb_2();
 
         // 会话：按工作目录分组，当前项目在前，其余按最近活动排序（或按日期分组）；
         // 筛选时按同样的顺序排成一组。第一组的组名行右侧带筛选 / 排序切换
@@ -642,7 +642,7 @@ impl ChatApp {
                 .gap_1()
                 .mx_2()
                 .px_2()
-                .h(rems(1.875))
+                .h(rems(1.75))
                 .child(title);
             // 折叠了的第一组只留筛选按钮：排序 / 分组方式 / 打开目录用不上，
             // 悬停才显的按钮不显时也占宽度，留着会把组名和会话数挤成省略号
@@ -742,17 +742,14 @@ impl ChatApp {
                 }
                 None => header.into_any_element(),
             };
-            let mut card = sidebar_cards::card().v_flex().min_w_0().py_1().child(title);
+            let mut card = sidebar_cards::card().v_flex().min_w_0().pt_2().child(title);
             // 筛完一个不剩时的提示。「全部」下没有提示（折叠的组、空的当前项目组），
             // 别画空行：空串的行照样占着内边距和行高
-            if members.is_empty() && !filter.empty_hint().is_empty() {
+            let empty_hint =
+                members.is_empty().then(|| filter.empty_hint()).filter(|h| !h.is_empty());
+            if let Some(hint) = empty_hint {
                 card = card.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .text_size(TEXT_SMALL)
-                        .text_color(rgb(INK_SOFT))
-                        .child(filter.empty_hint()),
+                    div().px_4().py_2().text_size(TEXT_SMALL).text_color(rgb(INK_SOFT)).child(hint),
                 );
             }
             let mut rows = Vec::new();
@@ -793,44 +790,41 @@ impl ChatApp {
                 if foldable { layout_id.clone() } else { format!("{layout_id}:{filter:?}") };
             card = card.child(self.render_group_rows(&rows, preview_id, folded, window, cx));
             let drag = sidebar_cards::CardDrag { scope, key: group_key.into(), name: group_name };
-            let segment = v_flex().mx_2();
-            let segment = if reorderable {
-                let key = drag.key.clone();
-                let card = sidebar_cards::drop_target(
+            let card = if reorderable {
+                let step_key = drag.key.clone();
+                let drop_key = drag.key.clone();
+                sidebar_cards::drop_target(
                     card,
                     &drag,
                     cx.listener(move |this, source: &sidebar_cards::CardDrag, _, cx| {
-                        this.move_sidebar_group(&source.key, &key, cx);
+                        this.move_sidebar_group(&source.key, &drop_key, cx);
                     }),
-                );
-                let key = drag.key.clone();
-                segment
-                    .child(sidebar_cards::grip(
-                        drag,
-                        cx.listener(move |this, direction: &isize, _, cx| {
-                            let groups = this.top_level_session_groups();
-                            let Some(index) =
-                                groups.iter().position(|g| g.order_key() == key.as_ref())
-                            else {
-                                return;
-                            };
-                            if let Some(group) =
-                                index.checked_add_signed(*direction).and_then(|i| groups.get(i))
-                            {
-                                this.move_sidebar_group(&key, &group.order_key(), cx);
-                                cx.stop_propagation();
-                            }
-                        }),
-                    ))
-                    .child(card)
+                )
+                .child(sidebar_cards::grip(
+                    drag,
+                    cx.listener(move |this, direction: &isize, _, cx| {
+                        let groups = this.top_level_session_groups();
+                        let Some(index) =
+                            groups.iter().position(|g| g.order_key() == step_key.as_ref())
+                        else {
+                            return;
+                        };
+                        if let Some(group) =
+                            index.checked_add_signed(*direction).and_then(|i| groups.get(i))
+                        {
+                            this.move_sidebar_group(&step_key, &group.order_key(), cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                ))
             } else {
-                segment.child(card)
+                card
             };
             body = body.child(motion::ReorderSlide::new(
                 layout_id,
                 self.sidebar_order_revision,
                 self.sidebar_scroll.clone(),
-                segment,
+                v_flex().mx_2().child(card),
             ));
         }
 

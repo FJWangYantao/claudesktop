@@ -88,6 +88,12 @@ fn card_box() -> Stateful<Div> {
     sidebar_cards::card().v_flex().shadow(raised_shadow()).p_3().gap_2()
 }
 
+fn sidebar_icon(id: &str) -> Icon {
+    crate::assets::sidebar_icon_path(id)
+        .map(|path| Icon::empty().path(path))
+        .unwrap_or_else(|| Icon::new(IconAll::Square))
+}
+
 /// 卡片内可点行：悬停高亮 + 右侧 chevron。
 fn card_action_row(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
@@ -172,6 +178,13 @@ impl ChatApp {
         let s = self.session();
         let origin = (s.token, s.diff_epoch);
         let cwd = s.cwd.clone();
+        let head_icon = if s.worktree.is_some() || s.git_branch.is_some() || s.git_detached {
+            "branch"
+        } else if s.task {
+            "task"
+        } else {
+            "workspace"
+        };
         let branch: SharedString = if let Some(wt) = s.worktree.as_ref() {
             wt.branch.clone().into()
         } else if let Some(b) = s.git_branch.as_ref() {
@@ -199,7 +212,7 @@ impl ChatApp {
             .pb_1()
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(Icon::new(IconAll::GitBranch).size_3p5().text_color(rgb(INK_SOFT)))
+            .child(sidebar_icon(head_icon).size_4().flex_shrink_0().text_color(rgb(INK_SOFT)))
             .child(
                 div()
                     .flex_1()
@@ -227,7 +240,12 @@ impl ChatApp {
                     .min_w_0()
                     .items_center()
                     .gap_2()
-                    .child(Icon::new(IconAll::FileDiff).size_3p5().text_color(rgb(INK_SOFT)))
+                    .child(
+                        sidebar_icon("outputs")
+                            .size_3p5()
+                            .flex_shrink_0()
+                            .text_color(rgb(INK_SOFT)),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -326,7 +344,9 @@ impl ChatApp {
                         .text_size(TEXT_SMALL)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(INK))
-                        .child(Icon::new(IconAll::ListTodo).size_3p5().text_color(rgb(INK_SOFT)))
+                        .child(
+                            sidebar_icon("plan").size_4().flex_shrink_0().text_color(rgb(INK_SOFT)),
+                        )
                         .child("计划"),
                 )
                 .child(
@@ -365,7 +385,12 @@ impl ChatApp {
                         .text_size(TEXT_SMALL)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(INK))
-                        .child(Icon::new(IconAll::FileDiff).size_3p5().text_color(rgb(INK_SOFT)))
+                        .child(
+                            sidebar_icon("outputs")
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(rgb(INK_SOFT)),
+                        )
                         .child("Outputs"),
                 )
                 .child(
@@ -466,7 +491,12 @@ impl ChatApp {
                         .text_size(TEXT_SMALL)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(INK))
-                        .child(Icon::new(IconAll::GitBranch).size_3p5().text_color(rgb(INK_SOFT)))
+                        .child(
+                            sidebar_icon("subagent")
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(rgb(INK_SOFT)),
+                        )
                         .child("子代理"),
                 )
                 .child(
@@ -583,7 +613,7 @@ impl ChatApp {
                     .text_size(TEXT_SMALL)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(INK))
-                    .child(Icon::new(IconAll::Plug).size_3p5().text_color(rgb(INK_SOFT)))
+                    .child(sidebar_icon("mcp").size_4().flex_shrink_0().text_color(rgb(INK_SOFT)))
                     .child("MCP"),
             )
             .child(
@@ -721,7 +751,9 @@ impl ChatApp {
                     .text_size(TEXT_SMALL)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(INK))
-                    .child(Icon::new(IconAll::Sparkles).size_3p5().text_color(rgb(INK_SOFT)))
+                    .child(
+                        sidebar_icon("skills").size_4().flex_shrink_0().text_color(rgb(INK_SOFT)),
+                    )
                     .child("Skills"),
             )
             .child(
@@ -759,8 +791,9 @@ impl ChatApp {
                                             .items_center()
                                             .gap_1p5()
                                             .child(
-                                                Icon::new(IconAll::Sparkles)
-                                                    .size_3p5()
+                                                sidebar_icon("skill-item")
+                                                    .size_3()
+                                                    .flex_shrink_0()
                                                     .text_color(rgb(INK_SOFT)),
                                             )
                                             .child(
@@ -806,8 +839,9 @@ impl ChatApp {
                                             .items_center()
                                             .gap_1p5()
                                             .child(
-                                                Icon::new(IconAll::Sparkles)
+                                                sidebar_icon("skill-cmd")
                                                     .size_3p5()
+                                                    .flex_shrink_0()
                                                     .text_color(rgb(INK_SOFT)),
                                             )
                                             .child(
@@ -908,38 +942,44 @@ impl ChatApp {
             });
         }
         let visible: Rc<[&str]> = cards.iter().map(|(key, _, _)| *key).collect();
-        let mut stack = v_flex().pb_3();
+        let mut stack = v_flex().gap_2p5().pb_3();
         for (index, (key, name, card)) in cards.into_iter().enumerate() {
-            let drag = sidebar_cards::CardDrag {
-                scope: OVERVIEW_SCOPE,
-                key: key.into(),
-                name: name.into(),
+            // 只有一张卡时排不出顺序，抓手和落点反馈都不挂
+            let card = if visible.len() > 1 {
+                let drag = sidebar_cards::CardDrag {
+                    scope: OVERVIEW_SCOPE,
+                    key: key.into(),
+                    name: name.into(),
+                };
+                let order = visible.clone();
+                let step_order = visible.clone();
+                let drop_key = drag.key.clone();
+                sidebar_cards::drop_target(
+                    card,
+                    &drag,
+                    cx.listener(move |this, source: &sidebar_cards::CardDrag, _, cx| {
+                        this.move_overview_card(&order, &source.key, &drop_key, cx);
+                    }),
+                )
+                .child(sidebar_cards::grip(
+                    drag,
+                    cx.listener(move |this, direction: &isize, _, cx| {
+                        if let Some(target) =
+                            index.checked_add_signed(*direction).and_then(|i| step_order.get(i))
+                        {
+                            this.move_overview_card(&step_order, key, target, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                ))
+            } else {
+                card
             };
-            let order = visible.clone();
-            let card = sidebar_cards::drop_target(
-                card,
-                &drag,
-                cx.listener(move |this, source: &sidebar_cards::CardDrag, _, cx| {
-                    this.move_overview_card(&order, &source.key, key, cx);
-                }),
-            );
-            let order = visible.clone();
-            let grip = sidebar_cards::grip(
-                drag,
-                cx.listener(move |this, direction: &isize, _, cx| {
-                    if let Some(target) =
-                        index.checked_add_signed(*direction).and_then(|i| order.get(i))
-                    {
-                        this.move_overview_card(&order, key, target, cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            );
             stack = stack.child(motion::ReorderSlide::new(
                 (ElementId::from("overview-card"), key),
                 self.overview_order_revision,
                 scroll.clone(),
-                v_flex().child(grip).child(card),
+                card,
             ));
         }
 
@@ -950,7 +990,6 @@ impl ChatApp {
             .track_scroll(scroll)
             .when(self.session().has_user_message(), |d| d.bg(rgb(PAPER)))
             .p_3()
-            .pt_0()
             .v_flex()
             .child(stack)
             .child(quick_row)
