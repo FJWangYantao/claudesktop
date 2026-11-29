@@ -726,8 +726,8 @@ impl ChatApp {
 
     /// 主工作区：首页背景一张铺在整个 DockArea 下方，概览卡片之间透出同一片字阵。
     pub(crate) fn render_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        // 设置页暂时让出右侧空间，退出时直接恢复原来的面板、宽度和选中项。
-        let hidden_dock = self.settings_navigation_only().then_some(DockPlacement::Right);
+        // 设置和用量页都暂时让出右侧空间，退出时恢复原来的面板、宽度和选中项。
+        let hidden_dock = self.settings_open.then_some(DockPlacement::Right);
         if self.dock.read(cx).hidden_dock() != hidden_dock {
             self.dock.update(cx, |dock, cx| dock.set_hidden_dock(hidden_dock, window, cx));
         }

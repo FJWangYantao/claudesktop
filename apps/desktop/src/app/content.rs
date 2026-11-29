@@ -619,7 +619,12 @@ impl ChatApp {
                     _ => row,
                 }
             }
-            None if ix == s.rows.len() => row.pb_12().children(self.render_turn_status(window, cx)),
+            None if ix == s.rows.len() => {
+                let pending = self.render_pending_steers(window, cx);
+                row.pb_12()
+                    .children(pending.map(|bubbles| bubbles.pb(super::chat::STEP_GAP)))
+                    .children(self.render_turn_status(window, cx))
+            }
             _ => row,
         };
         div().w_full().child(content).into_any_element()

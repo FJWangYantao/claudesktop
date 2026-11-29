@@ -14,12 +14,13 @@ struct PreparedTool {
 
 impl Inner {
     /// 执行一次工具调用（含权限判定），并把进度报给 UI。
-    pub(super) fn run_tool(
+    fn run_tool(
         &self,
         session: &str,
         cwd: &Path,
         call: &ToolCall,
         flag: &Arc<AtomicBool>,
+        routed: bool,
     ) -> ToolOutput {
         // 聊天会话：不在名单里的工具一律回错误结果（模型照着续接前的文字瞎编、
         // 或者别家模型幻觉都会走到这里），不进 authorize
@@ -27,7 +28,7 @@ impl Inner {
             // 记下这一步用到了它：下一轮的工具预算排序把它排最前
             self.touch_tool(session, &call.function.name);
         }
-        if let Some(output) = self.chat_tool_denial(session, &call.function.name) {
+        if let Some(output) = self.tool_denial(session, &call.function.name, routed) {
             return output;
         }
         let stopped = || flag.load(Ordering::SeqCst);
@@ -63,7 +64,7 @@ impl Inner {
                     "子任务里没有这个工具",
                 );
             }
-            return self.search_tools(session, &call.function.arguments);
+            return self.search_tools(session, &call.function.arguments, routed);
         }
         // 记忆不出网、不用授权：直接写 memory.json（见 memory 模块）。但它是写文件，
         // Plan 模式（只读）不给（工具列表里也没有，这里挡住模型硬调的）
@@ -99,7 +100,13 @@ impl Inner {
         self.finish_tool(session, cwd, call, prepared, flag)
     }
 
-    fn chat_tool_denial(&self, session: &str, name: &str) -> Option<ToolOutput> {
+    fn tool_denial(&self, session: &str, name: &str, routed: bool) -> Option<ToolOutput> {
+        if routed && !orchestrator::allows(name) {
+            return Some(ToolOutput::fail(
+                "Use the tools in this conversation to do the work directly.",
+                "本轮在当前会话内执行",
+            ));
+        }
         let web = self.chat_web_of(session)?;
         (!tools::chat_allows(web, name)).then(|| {
             ToolOutput::fail(
@@ -113,12 +120,12 @@ impl Inner {
     ///
     /// 返回里必须说清楚「这一步已经发完了，下一轮才能调」：模型拿到工具结果时这一步的
     /// 请求已经发出去了，它在同一步里再调刚搜到的工具只会报「不在名单里」。
-    pub(super) fn search_tools(&self, session: &str, arguments: &str) -> ToolOutput {
+    fn search_tools(&self, session: &str, arguments: &str, routed: bool) -> ToolOutput {
         let query = match tools::parse_tool_search(arguments) {
             Ok(query) => query,
             Err(message) => return ToolOutput::fail(message, "参数无效"),
         };
-        let candidates = self.tool_candidates(session);
+        let candidates = self.tool_candidates(session, routed);
         let found = tools::search(&query, &candidates);
         if found.is_empty() {
             return ToolOutput::ok(
@@ -170,7 +177,7 @@ impl Inner {
     /// `tool_search` 的候选语料：这个会话「能拿但还没声明」的工具（名字, 说明）。
     ///
     /// 语料就是工具定义本身（和 `run_steps` 里那份一致），不另维护一份描述；已加载的不再给。
-    pub(super) fn tool_candidates(&self, session: &str) -> Vec<(String, String)> {
+    fn tool_candidates(&self, session: &str, routed: bool) -> Vec<(String, String)> {
         let (disabled, plugin_scope) = {
             let sessions = self.sessions.lock().unwrap();
             sessions
@@ -189,16 +196,18 @@ impl Inner {
             })
             .collect();
         candidates.extend(self.mcp.descriptions(writable, &disabled));
-        let task = subagent::spec(&self.agents(plugin_scope.as_deref()));
-        candidates.push((
-            subagent::TASK.to_string(),
-            task["function"]["description"].as_str().unwrap_or_default().to_string(),
-        ));
-        for spec in subagent::child_specs() {
+        if !routed {
+            let task = subagent::spec(&self.agents(plugin_scope.as_deref()));
             candidates.push((
-                subagent::spec_name(&spec).to_string(),
-                spec["function"]["description"].as_str().unwrap_or_default().to_string(),
+                subagent::TASK.to_string(),
+                task["function"]["description"].as_str().unwrap_or_default().to_string(),
             ));
+            for spec in subagent::child_specs() {
+                candidates.push((
+                    subagent::spec_name(&spec).to_string(),
+                    spec["function"]["description"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
         }
         let loaded = self.loaded_tools(session);
         candidates
@@ -424,6 +433,7 @@ impl Inner {
         cwd: &Path,
         calls: &[ToolCall],
         flag: &Arc<AtomicBool>,
+        routed: bool,
     ) -> Option<Vec<ToolOutput>> {
         let mut outputs = Vec::with_capacity(calls.len());
         let mut rest = calls;
@@ -437,7 +447,7 @@ impl Inner {
                 .count()
                 .min(PARALLEL_TOOLS);
             if n < 2 {
-                let output = self.run_tool(session, cwd, &rest[0], flag);
+                let output = self.run_tool(session, cwd, &rest[0], flag, routed);
                 let halt = output.stop_turn;
                 outputs.push(output);
                 rest = &rest[1..];
@@ -453,7 +463,7 @@ impl Inner {
                 let mut task_ids = std::collections::HashSet::new();
                 let started: Vec<_> = group
                     .iter()
-                    .map(|call| match self.chat_tool_denial(session, &call.function.name) {
+                    .map(|call| match self.tool_denial(session, &call.function.name, routed) {
                         Some(output) => Err(output),
                         None => {
                             let duplicate =
@@ -895,6 +905,7 @@ impl Inner {
                     measured: None,
                     tools_tokens: 0,
                     turn: Some(flag.clone()),
+                    waiting_goal: None,
                     accepts_subagent_input: true,
                     turns: parent.turns,
                     agent: Some(agent.clone()),

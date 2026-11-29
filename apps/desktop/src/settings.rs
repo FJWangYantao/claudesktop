@@ -15,8 +15,8 @@
 
 use crate::model::ViewMode;
 use claudesktop_builtin::{
-    AutoModeConfig, BuiltinConfig, ModelInfo, Protocol, ProviderConfig, RequestParams,
-    ThinkingLevel,
+    AutoModeConfig, BuiltinConfig, ModelInfo, ModelRoute, OrchestratorConfig, Protocol,
+    ProviderConfig, RequestParams, ThinkingLevel,
 };
 use claudesktop_core::AcpKernelConfig;
 use gpui_kit::SharedString;
@@ -501,6 +501,7 @@ pub struct Settings {
     pub max_steps: usize,
     /// 「自动」模式：开不开、分类器用哪个模型、信任边界（默认关）
     pub auto_mode: AutoModeSettings,
+    pub orchestrator: OrchestratorSettings,
     /// 自研内核的请求经用量网关转发、每个请求记一行日志（数据目录 `gateway/`）；默认开。
     /// 关掉就直连端点。「设置 · 内核」有开关，`CLAUDESKTOP_GATEWAY` 覆盖它
     pub usage_gateway: bool,
@@ -683,10 +684,36 @@ impl Default for Settings {
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             memory_suggest: false,
             auto_mode: AutoModeSettings::default(),
+            orchestrator: OrchestratorSettings::default(),
             space: Space::default(),
             no_vision_models: Vec::new(),
             chat: ChatSettings::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchestratorModel {
+    pub profile: usize,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrchestratorSettings {
+    pub enabled: bool,
+    pub planner: Option<OrchestratorModel>,
+    pub executor: Option<OrchestratorModel>,
+}
+
+impl OrchestratorModel {
+    fn resolve<'a>(
+        &'a self,
+        builtin: &'a BuiltinSettings,
+    ) -> Option<(&'a ProviderProfile, &'a str)> {
+        let profile = builtin.profiles.get(self.profile)?;
+        let model = self.model.trim();
+        (!profile.base_url.trim().is_empty() && !model.is_empty()).then_some((profile, model))
     }
 }
 
@@ -1377,6 +1404,7 @@ impl Settings {
         config.subagent_model =
             Some(self.subagent_model.trim().to_string()).filter(|m| !m.is_empty());
         config.subagent_concurrency = self.subagent_concurrency;
+        config.orchestrator = self.orchestrator_config()?;
         // 「自动」模式没配好时不出现（设置页保存时会拦住，这里再兜一次）
         config.auto_mode = self.auto_mode.to_config(p);
         // 聊天空间：模型（空 = 跟档案）、默认联网、聊天说明文件
@@ -1385,6 +1413,35 @@ impl Settings {
         config.chat_instructions = self.chat.instructions_path();
         config.hibernation_dir = claudesktop_builtin::default_hibernation_dir();
         Ok(config)
+    }
+
+    pub fn orchestrator_config(&self) -> anyhow::Result<Option<OrchestratorConfig>> {
+        if !self.orchestrator.enabled {
+            return Ok(None);
+        }
+        let route = |choice: &Option<OrchestratorModel>, role| {
+            let (profile, model) = choice
+                .as_ref()
+                .and_then(|choice| choice.resolve(&self.builtin))
+                .ok_or_else(|| anyhow::anyhow!("请为编排选定可用的{role}"))?;
+            let mut provider = profile.provider_config();
+            provider.model = model.to_owned();
+            provider.gateway = self.gateway();
+            Ok::<_, anyhow::Error>(ModelRoute {
+                provider,
+                context_window: profile.context_window(model),
+                max_output: profile.output_limit(model),
+            })
+        };
+        Ok(Some(OrchestratorConfig {
+            planner: route(&self.orchestrator.planner, "主模型")?,
+            executor: route(&self.orchestrator.executor, "执行模型")?,
+        }))
+    }
+
+    pub fn orchestrator_executor(&self) -> Option<(&ProviderProfile, &str)> {
+        self.orchestrator.enabled.then_some(())?;
+        self.orchestrator.executor.as_ref()?.resolve(&self.builtin)
     }
 
     /// `web_search` 的 DeepSeek 后端用哪把 key：找一份 DeepSeek 官方端点的档案
@@ -1614,6 +1671,42 @@ mod tests {
         assert_eq!(config.provider.protocol, Protocol::Anthropic);
         assert_eq!(loaded.builtin.profiles[0].model, "shared");
         assert_eq!(loaded.builtin.menu_flat(), vec![(0, "shared".into()), (1, "shared".into())]);
+    }
+
+    #[core::prelude::v1::test]
+    fn orchestrator_saves_roles_independently_of_the_default_model() {
+        let mut settings = Settings { usage_gateway: false, ..Settings::default() };
+        settings.builtin.profiles = vec![
+            ProviderProfile {
+                base_url: "https://first.example/v1".into(),
+                model: "default".into(),
+                ..Default::default()
+            },
+            ProviderProfile {
+                protocol: Protocol::Anthropic,
+                base_url: "https://second.example".into(),
+                context_windows: BTreeMap::from([("shared".into(), 80_000)]),
+                max_output_tokens: BTreeMap::from([("shared".into(), 2_048)]),
+                ..Default::default()
+            },
+        ];
+        settings.orchestrator = OrchestratorSettings {
+            enabled: true,
+            planner: Some(OrchestratorModel { profile: 0, model: "shared".into() }),
+            executor: Some(OrchestratorModel { profile: 1, model: "shared".into() }),
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        let config = loaded.builtin_config(PathBuf::from(".")).unwrap();
+        let route = config.orchestrator.unwrap();
+        assert_eq!(config.provider.model, "default");
+        assert_eq!(route.planner.provider.model, "shared");
+        assert_eq!(route.planner.provider.base_url, "https://first.example/v1");
+        assert_eq!(route.executor.provider.model, "shared");
+        assert_eq!(route.executor.provider.base_url, "https://second.example");
+        assert_eq!(route.executor.provider.protocol, Protocol::Anthropic);
+        assert_eq!(route.executor.context_window, Some(80_000));
+        assert_eq!(route.executor.max_output, Some(2_048));
     }
 
     #[core::prelude::v1::test]

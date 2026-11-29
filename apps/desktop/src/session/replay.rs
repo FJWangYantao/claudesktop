@@ -2,6 +2,13 @@
 
 use super::*;
 
+fn interrupt_tool(card: &mut ToolCard) {
+    card.phase = ToolPhase::Failed;
+    if card.result.is_empty() {
+        card.result = "已中断".into();
+    }
+}
+
 impl Session {
     /// 从持久化记录重放出一个历史会话：事件走与实时完全相同的映射。
     pub fn from_records(
@@ -103,20 +110,59 @@ impl Session {
                         |i| matches!(i, ChatItem::Question { id: qid, answer: None, .. } if *qid == id),
                     );
                     if let Some(at) = at
-                        && let ChatItem::Question { picks, answer: slot, questions, .. } =
-                            &mut s.transcript[at]
+                        && let ChatItem::Question {
+                            picks,
+                            multi_picks,
+                            custom_answers,
+                            custom_selected,
+                            cursor,
+                            answer: slot,
+                            questions,
+                            ..
+                        } = &mut s.transcript[at]
                     {
-                        *picks = match &answer {
-                            // 第 i 项是第 i 题选的选项下标：按那题的选项数校验
-                            claudesktop_core::QuestionAnswer::Choices { choices } => questions
-                                .iter()
-                                .enumerate()
-                                .map(|(i, q)| {
-                                    choices.get(i).copied().filter(|n| *n < q.options.len())
-                                })
-                                .collect(),
-                            _ => vec![None; questions.len()],
-                        };
+                        *picks = vec![None; questions.len()];
+                        *multi_picks = vec![Vec::new(); questions.len()];
+                        *custom_answers = vec![String::new(); questions.len()];
+                        *custom_selected = vec![false; questions.len()];
+                        match &answer {
+                            // 每题按自己的选项数校验选中的下标
+                            claudesktop_core::QuestionAnswer::Answers { answers } => {
+                                for (i, response) in
+                                    answers.iter().enumerate().take(questions.len())
+                                {
+                                    let options = questions[i].options.len();
+                                    if questions[i].multi_select {
+                                        multi_picks[i] = response
+                                            .selected
+                                            .iter()
+                                            .copied()
+                                            .filter(|n| *n < options)
+                                            .collect();
+                                    } else {
+                                        picks[i] = response
+                                            .selected
+                                            .first()
+                                            .copied()
+                                            .filter(|n| *n < options);
+                                    }
+                                    custom_answers[i] = response.custom.clone().unwrap_or_default();
+                                    custom_selected[i] = !custom_answers[i].trim().is_empty();
+                                }
+                            }
+                            claudesktop_core::QuestionAnswer::Choices { choices } => {
+                                *picks = questions
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, q)| {
+                                        choices.get(i).copied().filter(|n| *n < q.options.len())
+                                    })
+                                    .collect();
+                            }
+                            _ => {}
+                        }
+                        // 答完的卡片只显示结果，题号回到第一题
+                        *cursor = 0;
                         *slot = Some(answer);
                     }
                 }
@@ -319,19 +365,27 @@ impl Session {
 
     /// 这一轮停了 / 断了，还在转圈的工具行收成「已中断」（内核不会再报它们的结果）。
     pub fn interrupt_running_tools(&mut self) {
-        let runs = self.subagents.values_mut().flat_map(|r| r.items.iter_mut());
-        for item in self.transcript.iter_mut().chain(runs) {
+        for item in self.transcript.iter_mut() {
             if let ChatItem::Tool(card) = item
                 && card.phase == ToolPhase::Running
             {
-                card.phase = ToolPhase::Failed;
-                if card.result.is_empty() {
-                    card.result = "已中断".into();
+                if card.task
+                    && let Some(run) = card.id.as_deref().and_then(|id| self.subagents.get_mut(id))
+                {
+                    run.mark_finished(self.replaying);
                 }
+                interrupt_tool(card);
             }
         }
         for run in self.subagents.values_mut() {
             run.finish_thinking();
+            for item in &mut run.items {
+                if let ChatItem::Tool(card) = item
+                    && card.phase == ToolPhase::Running
+                {
+                    interrupt_tool(card);
+                }
+            }
         }
     }
 
@@ -344,26 +398,27 @@ impl Session {
                     && !card.task
                     && card.phase == ToolPhase::Running
                 {
-                    card.phase = ToolPhase::Failed;
-                    if card.result.is_empty() {
-                        card.result = "已中断".into();
-                    }
+                    interrupt_tool(card);
                 }
             }
         } else {
             self.cancel_permissions(kernel, false);
             let runs = &mut self.subagents;
-            let foreground =
-                |id: &str| !runs.get(id).is_some_and(|run| run.background && run.outcome.is_none());
             for item in self.transcript.iter_mut() {
                 if let ChatItem::Tool(card) = item
                     && card.phase == ToolPhase::Running
-                    && card.id.as_deref().is_none_or(&foreground)
+                    && !card
+                        .id
+                        .as_deref()
+                        .and_then(|id| runs.get(id))
+                        .is_some_and(|run| run.background && run.outcome.is_none())
                 {
-                    card.phase = ToolPhase::Failed;
-                    if card.result.is_empty() {
-                        card.result = "已中断".into();
+                    if card.task
+                        && let Some(run) = card.id.as_deref().and_then(|id| runs.get_mut(id))
+                    {
+                        run.mark_finished(self.replaying);
                     }
+                    interrupt_tool(card);
                 }
             }
             for run in runs.values_mut().filter(|run| !run.background || run.outcome.is_some()) {
@@ -372,10 +427,7 @@ impl Session {
                     if let ChatItem::Tool(card) = item
                         && card.phase == ToolPhase::Running
                     {
-                        card.phase = ToolPhase::Failed;
-                        if card.result.is_empty() {
-                            card.result = "已中断".into();
-                        }
+                        interrupt_tool(card);
                     }
                 }
             }
@@ -393,6 +445,7 @@ impl Session {
     /// 有对话的会话变成「历史会话」，下次发消息时在新内核上续接。
     pub fn detach_kernel(&mut self, kernel: Option<&Arc<dyn Kernel>>) {
         self.flush_stream();
+        self.pending_steers.clear();
         self.live_think = None;
         self.live_linger = None;
         self.live_parallel_batch.clear();
@@ -400,10 +453,10 @@ impl Session {
         // 排着的压缩是给旧内核会话的：撤掉，免得新会话接上时和第一轮撞在一起
         self.drop_queued_compaction("内核已切换");
         self.cancel_token += 1;
+        self.interrupt_running_tools();
         if self.busy {
             self.busy = false;
             self.finish_thinking();
-            self.interrupt_running_tools();
             self.note("内核已切换，这一轮已中断");
         }
         self.stopping = false;
@@ -435,6 +488,7 @@ impl Session {
     /// 内核致命错误：这个会话不再可用。
     pub fn on_fatal(&mut self, message: &str, kernel: Option<&Arc<dyn Kernel>>) {
         self.flush_stream();
+        self.pending_steers.clear();
         self.live_think = None;
         self.live_linger = None;
         self.busy = false;
@@ -444,6 +498,7 @@ impl Session {
         self.autoprompt = None;
         self.resuming = false;
         self.cancel_pending_permissions(kernel);
+        self.interrupt_running_tools();
         self.note(format!("内核错误：{message}"));
         self.drop_queued_compaction("内核出错");
     }
@@ -621,15 +676,26 @@ impl Session {
             }
             KernelEvent::SubagentActivityChanged { task, activity } => {
                 use claudesktop_core::SubagentActivity;
+                let was_running = self.tool_card(&task).is_some_and(|c| c.phase == ToolPhase::Running);
+                let replaying = self.replaying;
                 let run = self.subagent(&task);
                 run.activity = Some(activity);
                 run.outcome = None;
                 run.report_index = None;
+                let phase = match activity {
+                    SubagentActivity::Running | SubagentActivity::RequiresAction => {
+                        run.finished_at = None;
+                        ToolPhase::Running
+                    }
+                    SubagentActivity::Idle | SubagentActivity::Unknown => {
+                        if was_running {
+                            run.mark_finished(replaying);
+                        }
+                        ToolPhase::Done
+                    }
+                };
                 if let Some(card) = self.tool_card(&task) {
-                    card.phase = match activity {
-                        SubagentActivity::Running | SubagentActivity::RequiresAction => ToolPhase::Running,
-                        SubagentActivity::Idle | SubagentActivity::Unknown => ToolPhase::Done,
-                    };
+                    card.phase = phase;
                     card.result = SharedString::default();
                 }
             }
@@ -657,6 +723,7 @@ impl Session {
                     };
                 }
                 if let Some(run) = self.subagents.get_mut(&task) {
+                    run.mark_finished(self.replaying);
                     run.streamed.clear();
                     if input_tokens > 0 || output_tokens > 0 || reasoning_tokens > 0 {
                         run.usage = TurnUsage {
@@ -711,6 +778,7 @@ impl Session {
                     if let Some(run) = self.subagents.get_mut(call) {
                         run.outcome = None;
                         run.report_index = None;
+                        run.finished_at = None;
                         run.bump_content();
                     }
                     if let Some(card) = self.tool_card(call) {
@@ -747,6 +815,7 @@ impl Session {
                     };
                 }
                 if let Some(run) = self.subagents.get_mut(&call_id) {
+                    run.mark_finished(self.replaying);
                     run.streamed.clear();
                     if input_tokens > 0 || output_tokens > 0 || reasoning_tokens > 0 {
                         run.usage = TurnUsage {
@@ -796,6 +865,7 @@ impl Session {
             KernelEvent::ToolCallUpdated { id, title, status, raw_output, output } => {
                 let mut changed_diffs = false;
                 let mut just_finished = false;
+                let mut changed_task_phase = None;
                 let late_background_receipt = status.as_deref() == Some("in_progress")
                     && self.subagents.get(&id).is_some_and(|run| run.background && run.outcome.is_some());
                 if let Some(card) = self.tool_card(&id)
@@ -808,6 +878,9 @@ impl Session {
                     }
                     if let Some(status) = status {
                         let phase = tool_phase(&status);
+                        if card.task && phase != card.phase {
+                            changed_task_phase = Some(phase);
+                        }
                         just_finished =
                             card.phase == ToolPhase::Running && phase != ToolPhase::Running;
                         changed_diffs = !card.diffs.is_empty()
@@ -821,6 +894,15 @@ impl Session {
                         card.output = output.into();
                     }
                     self.bump_subagent_content(&id);
+                }
+                if let Some(phase) = changed_task_phase
+                    && let Some(run) = self.subagents.get_mut(&id)
+                {
+                    if phase == ToolPhase::Running {
+                        run.finished_at = None;
+                    } else if just_finished {
+                        run.mark_finished(self.replaying);
+                    }
                 }
                 if changed_diffs {
                     self.diff_revision += 1;
@@ -923,6 +1005,9 @@ impl Session {
                     multi_picks: vec![Vec::new(); questions.len()],
                     text_answers: vec![None; questions.len()],
                     answered: vec![false; questions.len()],
+                    custom_answers: vec![String::new(); questions.len()],
+                    custom_selected: vec![false; questions.len()],
+                    cursor: 0,
                     questions,
                     answer: None,
                 });
@@ -942,6 +1027,7 @@ impl Session {
                 self.settle_compaction(CompactState::Failed(message.into()));
             }
             KernelEvent::PromptFailed { message } => {
+                self.pending_steers.clear();
                 self.settle_compaction(CompactState::Failed("已中断".into()));
                 self.finish_thinking();
                 self.busy = false;
@@ -952,6 +1038,7 @@ impl Session {
                 self.fail(message);
             }
             KernelEvent::TurnEnded { stop_reason } => {
+                self.pending_steers.clear();
                 self.settle_compaction(CompactState::Failed(
                     if stop_reason == "cancelled" { "已取消" } else { "已中断" }.into(),
                 ));
@@ -964,7 +1051,9 @@ impl Session {
                 self.next_subagent_view = None;
                 // `waiting_for_task`：后台任务还在跑，输入区停靠条和任务回执已经说明了，
                 // 不再往对话里塞一行静态备注（旧日志里那条备注仍然按记录重放）
-                if !matches!(stop_reason.as_str(), "end_turn" | "waiting_for_task") && !stopped {
+                if !matches!(stop_reason.as_str(), "end_turn" | "waiting_for_task" | "goal_blocked")
+                    && !stopped
+                {
                     self.note(format!("本轮结束：{stop_reason}"));
                 }
             }
@@ -989,6 +1078,10 @@ impl Session {
             }
             // 运行中插话：内核已把它追加进上下文，界面上落成一行真实用户消息
             KernelEvent::SteerInjected { text } => {
+                self.finish_thinking();
+                if let Some(pos) = self.pending_steers.iter().position(|steer| steer.text.as_ref() == text) {
+                    self.pending_steers.remove(pos);
+                }
                 self.transcript.push(ChatItem::User {
                     text: text.into(),
                     images: Vec::new(),

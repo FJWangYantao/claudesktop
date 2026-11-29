@@ -370,6 +370,11 @@ impl super::Inner {
             let stopped_round = |origin: &Arc<_>| {
                 closing || flag.as_ref().is_none_or(|current| Arc::ptr_eq(origin, current))
             };
+            if (closing || flag.is_none())
+                && let Some((origin, _)) = parent.waiting_goal.take()
+            {
+                origin.store(true, Ordering::SeqCst);
+            }
             let waits_before = parent.subagent_waits.len();
             parent.subagent_waits.retain(|wait| !stopped_round(&wait.origin));
             let removed_waits = parent.subagent_waits.len() != waits_before;

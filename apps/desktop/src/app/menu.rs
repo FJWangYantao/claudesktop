@@ -27,7 +27,7 @@ const CHIP_MIN_W: Rems = rems(3.5);
 /// 实现 [`Selectable`] 以便作为 `Popover::trigger` 使用。
 #[derive(IntoElement)]
 pub(super) struct MenuChip {
-    icon: Option<IconAll>,
+    icon: Option<Icon>,
     label: SharedString,
     id: Option<ElementId>,
     /// 沙色实底（筛选条这类放在纸底上、要一眼看出能点的 chip）
@@ -44,6 +44,10 @@ pub(super) struct MenuChip {
 
 impl MenuChip {
     pub(super) fn new(icon: IconAll, label: impl Into<SharedString>) -> Self {
+        Self::with_icon(Icon::new(icon), label)
+    }
+
+    pub(super) fn with_icon(icon: Icon, label: impl Into<SharedString>) -> Self {
         Self {
             icon: Some(icon),
             label: label.into(),
@@ -137,7 +141,7 @@ impl RenderOnce for MenuChip {
                 d.py_0p5().bg(rgb(CARD)).border_1().border_color(rgb(LINE)).rounded_full()
             });
         if let Some(icon) = self.icon {
-            chip = chip.child(Icon::new(icon).size_3p5().flex_shrink_0().text_color(rgb(INK_SOFT)));
+            chip = chip.child(icon.size_3p5().flex_shrink_0().text_color(rgb(INK_SOFT)));
         }
         chip = chip.child(
             // chip 一律次要字号

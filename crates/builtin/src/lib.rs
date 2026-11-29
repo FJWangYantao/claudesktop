@@ -35,6 +35,7 @@ pub mod mcp;
 mod mcp_http;
 mod mcp_oauth;
 mod openai;
+mod orchestrator;
 mod permissions;
 mod prompt;
 mod runner;
@@ -58,6 +59,7 @@ pub mod websearch;
 
 pub use anthropic::AnthropicProvider;
 pub use openai::OpenAiProvider;
+pub use orchestrator::{ModelRoute, OrchestratorConfig};
 pub use permissions::{DENY_PREFIX, PermissionRules, default_rules_path};
 pub use responses::ResponsesProvider;
 
@@ -226,6 +228,8 @@ pub struct BuiltinConfig {
     pub chat_model: Option<String>,
     /// 子任务（`task`）用的模型（同一端点）；None = 跟主会话。角色自己写了模型的以角色为准
     pub subagent_model: Option<String>,
+    /// 主模型负责计划和验收，执行模型在同一会话调用工具。
+    pub orchestrator: Option<OrchestratorConfig>,
     /// 每个父会话同时运行的子任务上限（新建与续跑共用）。
     pub subagent_concurrency: usize,
     /// 新建的聊天会话默认开不开联网（输入框里随时能改）
@@ -256,6 +260,7 @@ impl BuiltinConfig {
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            orchestrator: None,
             subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
             chat_instructions: None,
@@ -412,6 +417,8 @@ struct SessionState {
     tools_tokens: u64,
     /// 进行中的一轮的取消标志。子会话也有自己的标志，可单独取消。
     turn: Option<Arc<AtomicBool>>,
+    /// 目标等后台命令时保留剩余预算，由发起同一批命令的标志领取。
+    waiting_goal: Option<(Arc<AtomicBool>, runner::Goal)>,
     /// 子会话在决定收尾时关掉插话入口，避免刚接受的指令被丢在队列里。
     accepts_subagent_input: bool,
     /// 第几轮（每发一条消息、每次手动压缩加一；子会话沿用主会话的）：用量网关的日志按它把请求归到轮
@@ -484,6 +491,7 @@ struct Inner {
     provider: Arc<dyn ChatProvider>,
     /// 构造 provider 用的配置（提炼候选记忆这类旁路请求另起一个 provider 时用）
     provider_config: ProviderConfig,
+    orchestrator: Option<orchestrator::Orchestrator>,
     /// 新会话的默认模型（最近一次 `set_model` 选的，初始为配置里的）
     default_model: Mutex<String>,
     sink: EventSink,
@@ -848,13 +856,13 @@ impl Inner {
 
     /// 这个模型看不了图片吗（能力表说只吃文字，或端点回过 400、界面记进了名单）。
     /// 是的话请求里的图片换成占位文字（见设计说明 7.3）。
-    fn model_blind_to_images(&self, model: &str) -> bool {
+    fn model_blind_to_images(&self, protocol: Protocol, model: &str) -> bool {
         if self.no_vision_models.lock().unwrap().iter().any(|m| m.eq_ignore_ascii_case(model)) {
             return true;
         }
         // 能力表（`image_prep::vision_support`，和思考档位一个写法）：认得出才算数
         claudesktop_core::image_prep::vision_support(
-            match self.provider_config.protocol {
+            match protocol {
                 Protocol::OpenAiCompat => "openai",
                 Protocol::Anthropic => "anthropic",
                 Protocol::Responses => "responses",
@@ -1089,7 +1097,7 @@ impl Inner {
     }
 
     /// 本步要发给模型的消息、当前模式、工作目录与模型；会话已不存在返回 None。
-    fn snapshot(&self, session: &str) -> Option<Snapshot> {
+    fn snapshot(&self, session: &str, routed: bool) -> Option<Snapshot> {
         let mut sessions = self.sessions.lock().unwrap();
         // 子会话跟着主会话当前的模式（用户中途可能换了）
         if let Some((parent, _)) = subagent::split_id(session)
@@ -1099,7 +1107,7 @@ impl Inner {
             state.mode = mode;
         }
         let state = sessions.get(session)?;
-        let mut messages = state.system_messages();
+        let mut messages = state.system_messages(!routed);
         messages.extend(state.history.iter().cloned());
         Some(Snapshot {
             messages,
@@ -1353,6 +1361,10 @@ impl Inner {
     ) -> anyhow::Result<(String, Option<Usage>)> {
         let SummaryInput { previous, hook_context } = summary_input;
         let _tag = gateway::tag(session, "compact", self.turn_number(session));
+        let (model, provider) = self
+            .orchestrator
+            .as_ref()
+            .map_or((model, self.provider.as_ref()), orchestrator::Orchestrator::planner_chat);
         let mut attempt = 0;
         loop {
             let request = compact::summary_request(
@@ -1362,20 +1374,14 @@ impl Inner {
             );
             let mut text = String::new();
             let result =
-                self.provider.stream_chat(
-                    model,
-                    &request,
-                    &[],
-                    stopped,
-                    &mut |event| match event {
-                        StreamEvent::Text(t) => text.push_str(&t),
-                        StreamEvent::Reasoning(_) => {}
-                        StreamEvent::Retrying { status, attempt, delay_ms, reason } => self.emit(
-                            Some(session),
-                            KernelEvent::Retrying { status, attempt, delay_ms, reason },
-                        ),
-                    },
-                );
+                provider.stream_chat(model, &request, &[], stopped, &mut |event| match event {
+                    StreamEvent::Text(t) => text.push_str(&t),
+                    StreamEvent::Reasoning(_) => {}
+                    StreamEvent::Retrying { status, attempt, delay_ms, reason } => self.emit(
+                        Some(session),
+                        KernelEvent::Retrying { status, attempt, delay_ms, reason },
+                    ),
+                });
             match result {
                 Err(err)
                     if attempt < 2
@@ -1451,7 +1457,7 @@ impl Inner {
     /// 本轮结束：清掉自己的标志（取消后可能已经开始了新的一轮）。
     /// 还没送出去的插话也在这里丢掉——界面的输入框已经清空，只能明确告诉用户重发，
     /// 留着会在下一轮被当成新消息「幽灵注入」。
-    fn finish(&self, session: &str, flag: &Arc<AtomicBool>) {
+    fn finish(&self, session: &str, flag: &Arc<AtomicBool>) -> bool {
         let dropped = {
             let mut sessions = self.sessions.lock().unwrap();
             match sessions.get_mut(session) {
@@ -1459,7 +1465,7 @@ impl Inner {
                     state.turn = None;
                     state.pending_steer.drain(..).count()
                 }
-                _ => 0,
+                _ => return false,
             }
         };
         if dropped > 0 {
@@ -1470,6 +1476,7 @@ impl Inner {
                 )),
             );
         }
+        true
     }
 }
 
@@ -1504,6 +1511,52 @@ pub struct BuiltinKernel {
 static NEXT_KERNEL_ID: AtomicU64 = AtomicU64::new(1);
 
 impl BuiltinKernel {
+    fn start_prompt(
+        &self,
+        session: &str,
+        prompt: claudesktop_core::UserPrompt,
+        objective: Option<String>,
+    ) -> anyhow::Result<()> {
+        let submitted_at = Instant::now();
+        let flag = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            let state =
+                sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("未知会话 {session}"))?;
+            anyhow::ensure!(state.turn.is_none(), "上一轮还没结束");
+            anyhow::ensure!(objective.is_none() || state.agent.is_none(), "子会话不支持 /goal",);
+            let flag = Arc::new(AtomicBool::new(false));
+            state.turn = Some(flag.clone());
+            state.turns += 1;
+            flag
+        };
+        let inner = self.inner.clone();
+        let worker_session = session.to_owned();
+        let worker_flag = flag.clone();
+        std::thread::Builder::new()
+            .name("builtin-turn".into())
+            .spawn(move || {
+                run_pending_prompt(
+                    inner,
+                    worker_session,
+                    prompt,
+                    worker_flag,
+                    submitted_at,
+                    objective,
+                );
+            })
+            .map(|_| ())
+            .map_err(|err| {
+                let mut sessions = self.inner.sessions.lock().unwrap();
+                if let Some(state) = sessions.get_mut(session)
+                    && state.turn.as_ref().is_some_and(|current| Arc::ptr_eq(current, &flag))
+                {
+                    state.turn = None;
+                    state.turns = state.turns.saturating_sub(1);
+                }
+                anyhow::anyhow!("spawn turn thread: {err}")
+            })
+    }
+
     /// 创建内核。进程内无握手，立即报告 `Connected`。
     pub fn spawn(config: BuiltinConfig, sink: EventSink) -> anyhow::Result<Self> {
         let agent_name = format!("builtin · {}", config.provider.model);
@@ -1528,6 +1581,7 @@ impl BuiltinKernel {
         let inner = Arc::new(Inner {
             provider: make_provider(&config.provider),
             provider_config: config.provider.clone(),
+            orchestrator: config.orchestrator.map(orchestrator::Orchestrator::new),
             default_model: Mutex::new(config.provider.model.clone()),
             sink,
             agent_name: agent_name.clone(),
@@ -1693,6 +1747,7 @@ impl BuiltinKernel {
             measured: None,
             tools_tokens: 0,
             turn: None,
+            waiting_goal: None,
             accepts_subagent_input: false,
             turns: 0,
             agent: None,
@@ -1741,7 +1796,7 @@ impl BuiltinKernel {
             };
             let tools_tokens = context_breakdown::estimate_specs(&specs);
             state.tools_tokens = tools_tokens;
-            let messages = state.system_messages();
+            let messages = state.system_messages(self.inner.orchestrator.is_none());
             Some(context_breakdown::of_state(&state, &messages, tools_tokens, 0))
         };
         self.inner.sessions.lock().unwrap().insert(session_id.clone(), state);
@@ -1945,34 +2000,17 @@ impl Kernel for BuiltinKernel {
         session: &str,
         prompt: claudesktop_core::UserPrompt,
     ) -> anyhow::Result<()> {
-        let submitted_at = std::time::Instant::now();
-        let flag = {
-            let mut sessions = self.inner.sessions.lock().unwrap();
-            let state =
-                sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("未知会话 {session}"))?;
-            if state.turn.is_some() {
-                anyhow::bail!("上一轮还没结束");
-            }
-            let flag = Arc::new(AtomicBool::new(false));
-            state.turn = Some(flag.clone());
-            state.turns += 1;
-            flag
-        };
-        let inner = self.inner.clone();
-        let session = session.to_string();
-        let worker_session = session.clone();
-        let spawned = std::thread::Builder::new()
-            .name("builtin-turn".into())
-            .spawn(move || run_pending_prompt(inner, worker_session, prompt, flag, submitted_at));
-        if let Err(err) = spawned {
-            let mut sessions = self.inner.sessions.lock().unwrap();
-            if let Some(state) = sessions.get_mut(&session) {
-                state.turn = None;
-                state.turns = state.turns.saturating_sub(1);
-            }
-            return Err(anyhow::anyhow!("spawn turn thread: {err}"));
-        }
-        Ok(())
+        self.start_prompt(session, prompt, None)
+    }
+
+    fn send_goal(
+        &self,
+        session: &str,
+        prompt: claudesktop_core::UserPrompt,
+        objective: String,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!objective.trim().is_empty(), "请在 /goal 后输入目标");
+        self.start_prompt(session, prompt, Some(objective))
     }
 
     fn cancel(&self, session: &str) -> anyhow::Result<()> {
@@ -1991,7 +2029,6 @@ impl Kernel for BuiltinKernel {
         }
         Ok(())
     }
-
     fn can_cancel_subagent(&self, session: &str, task: &str) -> bool {
         if is_managed_child(&self.inner, session, task) {
             return false;
@@ -2216,7 +2253,8 @@ impl Kernel for BuiltinKernel {
             .filter(|run| !run.child_id.is_empty())
             .map(|run| run.child_id.clone())
             .collect();
-        bgtasks::forget_followups(self.inner.kernel_id, session);
+        bgtasks::forget_followups(self.inner.kernel_id, session, None);
+        state.waiting_goal = None;
         state.subagent_waits.clear();
         state.history = rebuilt.messages;
         state.summary = rebuilt.summary;
@@ -2345,7 +2383,8 @@ impl Kernel for BuiltinKernel {
             state.subagent_waits.retain_mut(|batch| !batch.remove_delivered(now, &ready));
             return Ok(true);
         }
-        bgtasks::dispatch_ready(self.inner.kernel_id, session, |req| {
+        let goal_origin = state.waiting_goal.as_ref().map(|(origin, _)| origin.clone());
+        bgtasks::dispatch_ready(self.inner.kernel_id, session, goal_origin.as_ref(), |req| {
             launch(state, runner::BackgroundResume::Command(req))
         })
     }
@@ -2626,7 +2665,7 @@ mod tests {
         let cwd = Path::new("/tmp/proj");
         let empty =
             || Context { instructions: &[], skills: &[], memory_project: &[], memory_global: &[] };
-        let sections = prompt_sections(cwd, MODE_DEFAULT, false, None, None, empty());
+        let sections = prompt_sections(cwd, MODE_DEFAULT, false, None, None, true, empty());
         assert_eq!(sections.len(), 1, "没有背景材料时只有 preamble");
         assert_eq!(sections[0].0, "preamble");
         assert!(sections[0].1.contains("Working directory: /tmp/proj"));
@@ -2658,7 +2697,7 @@ mod tests {
             memory_project: &[],
             memory_global: &[],
         };
-        let sections = prompt_sections(cwd, MODE_PLAN, true, Some("## 摘要"), None, ctx);
+        let sections = prompt_sections(cwd, MODE_PLAN, true, Some("## 摘要"), None, true, ctx);
         let names: Vec<_> = sections.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -2679,11 +2718,11 @@ mod tests {
         let ctx =
             || Context { instructions: &[], skills: &[], memory_project: &[], memory_global: &[] };
         // 没有易变节：一条，和整段提示词相同
-        let plain = prompt_sections(cwd, MODE_DEFAULT, false, None, None, ctx());
+        let plain = prompt_sections(cwd, MODE_DEFAULT, false, None, None, true, ctx());
         let one = prompt_messages(&plain);
         assert_eq!(one, [system_prompt(cwd, MODE_DEFAULT, false, None, None, ctx())]);
         // 有计划 / 摘要：拆成两条，第一条仍是那条稳定前缀，拼回去逐字节不变
-        let volatile = prompt_sections(cwd, MODE_PLAN, false, Some("## 摘要"), None, ctx());
+        let volatile = prompt_sections(cwd, MODE_PLAN, false, Some("## 摘要"), None, true, ctx());
         let two = prompt_messages(&volatile);
         assert_eq!(two.len(), 2);
         assert_eq!(two[0], one[0], "前面的节不变，缓存断点才命中");

@@ -438,9 +438,9 @@ impl Kernel for AcpKernel {
                         .content(content),
                 )
             }
-            crate::QuestionAnswer::ModelDecides | crate::QuestionAnswer::Choices { .. } => {
-                ElicitationAction::Decline
-            }
+            crate::QuestionAnswer::ModelDecides
+            | crate::QuestionAnswer::Answers { .. }
+            | crate::QuestionAnswer::Choices { .. } => ElicitationAction::Decline,
             crate::QuestionAnswer::SelfAnswer | crate::QuestionAnswer::Cancelled => {
                 ElicitationAction::Cancel
             }

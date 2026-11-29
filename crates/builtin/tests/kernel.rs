@@ -3,7 +3,10 @@
 //! 真实端点测试默认忽略：
 //! `CLAUDESKTOP_BASE_URL=… CLAUDESKTOP_MODEL=… CLAUDESKTOP_API_KEY=… cargo test -p claudesktop-builtin -- --ignored`
 
-use claudesktop_builtin::{BuiltinConfig, BuiltinKernel, Protocol, ProviderConfig, RequestParams};
+use claudesktop_builtin::{
+    BuiltinConfig, BuiltinKernel, ModelRoute, OrchestratorConfig, Protocol, ProviderConfig,
+    RequestParams,
+};
 use claudesktop_core::{
     EventSink, Kernel, KernelEvent, McpState, Record, RoutedEvent, SessionKind, SessionSpec,
     SubagentDispatch, SubagentOutcome, SubagentRequest, UserPrompt,
@@ -142,6 +145,216 @@ fn happy_stream(answer: &str) -> Reply {
     }
 }
 
+fn goal_config(base_url: String, cwd: PathBuf) -> BuiltinConfig {
+    let provider = ProviderConfig { base_url, model: "session-model".into(), ..Default::default() };
+    let mut config = BuiltinConfig::new(provider, cwd);
+    config.mcp_config = None;
+    config.rules_path = None;
+    config.user_instructions = None;
+    config.memory_path = None;
+    config.session_titles = false;
+    config
+}
+
+fn model_route(base_url: String, model: &str, protocol: Protocol) -> ModelRoute {
+    ModelRoute {
+        provider: ProviderConfig { base_url, model: model.into(), protocol, ..Default::default() },
+        context_window: None,
+        max_output: None,
+    }
+}
+
+#[test]
+fn goal_reviews_and_routes_tools_on_the_original_session() {
+    let (plan_url, plan_requests) = serve(vec![
+        happy_stream("先找到可验证的证据"),
+        happy_stream(r#"{"status":"continue","message":"读取 proof.txt 验证标记"}"#),
+        happy_stream(r#"{"status":"complete","message":"已验证"}"#),
+    ]);
+    let (exec_url, exec_requests) = serve(vec![
+        happy_stream("未经验证的候选结果"),
+        tool_calls(&[
+            ("read-proof", "read_file", serde_json::json!({"path":"proof.txt"})),
+            ("attempt-delegation", "task", serde_json::json!({"prompt":"不应派发"})),
+        ]),
+        happy_stream("标记已在文件中得到验证"),
+    ]);
+    let cwd = workdir("goal-routed");
+    std::fs::write(cwd.join("proof.txt"), "EVIDENCE-ORCHESTRATOR-77").unwrap();
+    let mut config = goal_config("http://127.0.0.1:1/v1".into(), cwd);
+    config.orchestrator = Some(OrchestratorConfig {
+        planner: model_route(plan_url, "planning-model", Protocol::OpenAiCompat),
+        executor: model_route(exec_url, "executing-model", Protocol::OpenAiCompat),
+    });
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("验证标记"), "验证标记".into()).unwrap();
+    h.wait("goal complete", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"));
+    assert_eq!(h.text(false), "标记已在文件中得到验证");
+    assert_eq!(h.count(|event| matches!(event, KernelEvent::AgentThoughtChunk { .. })), 2);
+    assert_eq!(h.count(|event| matches!(event, KernelEvent::UsageUpdated { .. })), 5);
+    assert_eq!(
+        h.count(|event| matches!(
+            event,
+            KernelEvent::ChildSessionCreated { .. } | KernelEvent::SubagentStarted { .. }
+        )),
+        0
+    );
+    assert!(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| event.session.as_deref().is_none_or(|id| id == sid))
+    );
+    for i in 0..3 {
+        let plan = body(&plan_requests, i);
+        assert_eq!(plan["model"], "planning-model");
+        assert!(plan.get("tools").is_none());
+        assert_eq!(body(&exec_requests, i)["model"], "executing-model");
+    }
+    let tools = tool_names(&body(&exec_requests, 0));
+    assert!(tools.contains(&"read_file".into()));
+    assert!(!tools.iter().any(|name| name == "task"));
+    assert!(body(&exec_requests, 1).to_string().contains("读取 proof.txt"));
+    assert!(
+        tool_contents(&body(&exec_requests, 2))
+            .iter()
+            .any(|text| text.contains("EVIDENCE-ORCHESTRATOR-77"))
+    );
+    let review = body(&plan_requests, 2).to_string();
+    assert!(review.contains("EVIDENCE-ORCHESTRATOR-77"));
+    assert!(review.contains("标记已在文件中得到验证"));
+}
+
+#[test]
+fn orchestrator_routes_ordinary_turns_between_different_protocols() {
+    let (plan_url, plan_requests) = serve(vec![happy_stream("用一句话回答")]);
+    let (exec_url, exec_requests) = serve(vec![Reply::Sse {
+        lines: [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":9}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"执行模型的答复"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+            r#"{"type":"message_stop"}"#,
+        ].map(|payload| format!("data: {payload}")).to_vec(),
+        gap_ms: 0,
+    }]);
+    let mut config = goal_config("http://127.0.0.1:1/v1".into(), empty_dir());
+    config.orchestrator = Some(OrchestratorConfig {
+        planner: model_route(plan_url, "plan-openai", Protocol::OpenAiCompat),
+        executor: model_route(exec_url, "exec-anthropic", Protocol::Anthropic),
+    });
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("你好")).unwrap();
+    h.wait("ordinary turn complete", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"));
+    assert_eq!(h.text(false), "执行模型的答复");
+    assert_eq!(plan_requests.lock().unwrap().len(), 1);
+    assert_eq!(exec_requests.lock().unwrap().len(), 1);
+    let planner = body(&plan_requests, 0);
+    let executor = body(&exec_requests, 0);
+    assert_eq!(planner["model"], "plan-openai");
+    assert_eq!(executor["model"], "exec-anthropic");
+    assert!(executor["system"].is_array());
+    assert!(executor.to_string().contains("用一句话回答"));
+    assert!(!executor.to_string().contains("Delegate with the task tool"));
+}
+
+#[test]
+fn goal_works_without_split_models_and_reports_the_blocker() {
+    let (base, requests) = serve(vec![
+        happy_stream("生成交付物"),
+        happy_stream("需要先取得样本"),
+        happy_stream(r#"{"status":"blocked","message":"需要你提供样本文件。"}"#),
+    ]);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("完成交付物"), "完成交付物".into()).unwrap();
+    h.wait("goal blocked", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "goal_blocked"));
+    assert_eq!(h.text(false), "需要你提供样本文件。");
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    for i in 0..3 {
+        assert_eq!(body(&requests, i)["model"], "session-model");
+    }
+}
+
+#[test]
+fn goal_cancellation_during_review_hides_candidate_and_stops() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let (base, requests) = serve(vec![
+        happy_stream("计划"),
+        happy_stream("未核实的结果"),
+        Reply::Gated(gate, Box::new(happy_stream(r#"{"status":"complete"}"#))),
+    ]);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("验证"), "验证".into()).unwrap();
+    wait_second_body(&requests, 3);
+    h.kernel.cancel(&sid).unwrap();
+    release.send(()).unwrap();
+    h.wait("cancelled", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "cancelled"));
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(h.text(false).is_empty());
+    assert_eq!(
+        h.count(|event| matches!(
+            event,
+            KernelEvent::TurnEnded { .. } | KernelEvent::PromptFailed { .. }
+        )),
+        1
+    );
+}
+
+#[test]
+fn goal_resumes_after_all_its_background_commands_finish() {
+    let dir = workdir("goal-background");
+    let second = if cfg!(windows) {
+        "while (!(Test-Path release)) { Start-Sleep -Milliseconds 30 }; Write-Output proof-two"
+    } else {
+        "while [ ! -f release ]; do sleep 0.03; done; echo proof-two"
+    };
+    let (base, requests) = serve(vec![
+        happy_stream("启动两条检查"),
+        tool_calls(&[
+            (
+                "first",
+                "shell_background",
+                serde_json::json!({"command":"echo proof-one","on_complete":"check one"}),
+            ),
+            (
+                "second",
+                "shell_background",
+                serde_json::json!({"command":second,"on_complete":"check two"}),
+            ),
+        ]),
+        happy_stream("检查两条命令的退出结果"),
+        happy_stream("两项检查均完成"),
+        happy_stream(r#"{"status":"complete"}"#),
+    ]);
+    let mut config = goal_config(base, dir.clone());
+    config.max_steps = 5;
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("完成两项检查"), "完成两项检查".into()).unwrap();
+    for n in 1..=2 {
+        let (id, _) = h.permission(n);
+        h.kernel.resolve_permission(id, Some("allow_once".into())).unwrap();
+    }
+    h.wait("goal waiting", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task"));
+    h.wait("first command finished", |event| matches!(event, KernelEvent::BackgroundTasks { tasks } if tasks.iter().any(|task| task.ready_to_resume)));
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+    std::fs::write(dir.join("release"), "").unwrap();
+    h.wait("both commands finished", |event| matches!(event, KernelEvent::BackgroundTasks { tasks } if tasks.iter().filter(|task| task.ready_to_resume).count() == 2));
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait("goal complete", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"));
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(h.text(false), "两项检查均完成");
+    let resumed = body(&requests, 4).to_string();
+    assert!(resumed.contains("proof-one") && resumed.contains("proof-two"));
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+    h.kernel.shutdown();
+}
+
 struct Harness {
     kernel: BuiltinKernel,
     events: Arc<Mutex<Vec<RoutedEvent>>>,
@@ -278,39 +491,40 @@ impl Harness {
         memory_suggest: bool,
         auto: Option<claudesktop_builtin::AutoModeConfig>,
     ) -> Self {
+        Self::configured(BuiltinConfig {
+            provider,
+            cwd,
+            rules_path: None,
+            user_instructions: None,
+            context_windows,
+            max_output_tokens: HashMap::new(),
+            no_vision_models: Vec::new(),
+            mcp_config,
+            plugins: Vec::new(),
+            max_steps,
+            // 起标题会多发一个请求，打乱剧本；专门测它的用例自己开
+            session_titles: false,
+            memory_path: memory,
+            // 提炼候选记忆也是额外一个请求；专门测它的用例自己开
+            memory_suggest,
+            auto_mode: auto,
+            chat_model: None,
+            subagent_model: None,
+            orchestrator: None,
+            subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
+            chat_web: true,
+            chat_instructions: None,
+            hibernation_dir: None,
+        })
+    }
+
+    fn configured(config: BuiltinConfig) -> Self {
         let events: Arc<Mutex<Vec<RoutedEvent>>> = Arc::default();
         let sink: EventSink = {
             let events = events.clone();
             Arc::new(move |e| events.lock().unwrap().push(e))
         };
-        let kernel = BuiltinKernel::spawn(
-            BuiltinConfig {
-                provider,
-                cwd,
-                rules_path: None,
-                user_instructions: None,
-                context_windows,
-                max_output_tokens: HashMap::new(),
-                no_vision_models: Vec::new(),
-                mcp_config,
-                plugins: Vec::new(),
-                max_steps,
-                // 起标题会多发一个请求，打乱剧本；专门测它的用例自己开
-                session_titles: false,
-                memory_path: memory,
-                // 提炼候选记忆也是额外一个请求；专门测它的用例自己开
-                memory_suggest,
-                auto_mode: auto,
-                chat_model: None,
-                subagent_model: None,
-                subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
-                chat_web: true,
-                chat_instructions: None,
-                hibernation_dir: None,
-            },
-            sink,
-        )
-        .unwrap();
+        let kernel = BuiltinKernel::spawn(config, sink).unwrap();
         Self { kernel, events }
     }
 
@@ -3129,6 +3343,7 @@ fn chat_kernel(
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web,
             chat_instructions,
@@ -3338,6 +3553,7 @@ fn subagents_use_the_configured_subagent_model() {
             auto_mode: None,
             chat_model: None,
             subagent_model: Some("small-model".into()),
+            orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
             chat_instructions: None,
@@ -4833,6 +5049,7 @@ fn session_title_comes_from_a_second_request() {
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
             chat_instructions: None,

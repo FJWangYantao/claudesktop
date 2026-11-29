@@ -27,7 +27,8 @@
 - **调试钩子统一走环境变量（`CLAUDESKTOP_*`），入口集中在 `main.rs`**；
   菜单预览用 `Popover::default_open` 只初始化一次（`CLAUDESKTOP_OPEN=model-menu` 预览设置页默认模型菜单，
   `composer-model-menu` 预览输入框模型菜单及固定思考底栏；`agent-completion` 配合 `CLAUDESKTOP_COMPLETION`
-  预览真实补全面板；`context-card:fresh|mid|full` 在左下角摆出上下文用量卡），不改成受控模式。
+  预览真实补全面板；`context-card:fresh|mid|full` 在左下角摆出上下文用量卡；
+  `question[:multi|:many|:picked]` 摆一张待答的提问卡），不改成受控模式。
   截图用 `--features headless-screenshot` 编译，设 `CLAUDESKTOP_SCREENSHOT=<PNG 路径>`：隐藏窗口离屏渲染后自动退出；`QUIET` 只是不激活，不能代替无头截图。
   正式 exe 的无前台验收可设 `CLAUDESKTOP_HEADLESS=1`（隐藏窗口、每 250ms 离屏绘制，不启用文件控制入口）。
 - 提交信息用英文 conventional commits（见 git log），代码注释和界面文案用中文。

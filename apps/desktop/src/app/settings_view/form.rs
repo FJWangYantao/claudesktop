@@ -149,6 +149,11 @@ impl ChatApp {
             cx.notify();
             return;
         }
+        if let Err(err) = new.orchestrator_config() {
+            self.settings_form.message = Some((true, err.to_string().into()));
+            cx.notify();
+            return;
+        }
         if new.kernel() == KernelChoice::Builtin {
             if let Err(err) = new.builtin_config(self.cwd.clone()) {
                 self.settings_form.message = Some((true, err.to_string().into()));
@@ -194,7 +199,8 @@ impl ChatApp {
             // 聊天空间的一组（模型 / 默认联网 / 说明文件）也要重装才知道
             || new.chat != self.settings.chat
             // 自动模式的开关 / 分类器模型变了：模式列表和分类器都要重装
-            || new.auto_mode != self.settings.auto_mode;
+            || new.auto_mode != self.settings.auto_mode
+            || new.orchestrator != self.settings.orchestrator;
         // 只重启启动命令 / 环境变量变了的档案：改一家的网关开关不该把另一家跑着的一轮杀掉
         //（`last_model`、显示名这些不影响进程的不算）
         let launch = |s: &Settings, id: &str| {
@@ -432,6 +438,7 @@ impl ChatApp {
         keep_kernel_choice(&mut s);
         s.max_steps = parse_max_steps(&value(&f.max_steps, cx));
         s.auto_mode.enabled = f.auto_enabled;
+        s.orchestrator.clone_from(&f.orchestrator);
         s.auto_mode.use_session_model = f.auto_follow;
         s.auto_mode.model = value(&f.auto_model, cx);
         s.auto_mode.environment = f.auto_environment.read(cx).value().to_string();
@@ -509,6 +516,16 @@ impl ChatApp {
         self.settings_form.inputs.remove(i);
         let len = self.settings_form.profiles.len();
         let f = &mut self.settings_form;
+        for choice in [&mut f.orchestrator.planner, &mut f.orchestrator.executor] {
+            if let Some(model) = choice {
+                if model.profile == i {
+                    *choice = None;
+                    f.orchestrator.enabled = false;
+                } else if model.profile > i {
+                    model.profile -= 1;
+                }
+            }
+        }
         f.editing_profile = false;
         if len == 0 {
             f.active = 0;

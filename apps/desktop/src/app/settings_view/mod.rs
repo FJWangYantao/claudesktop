@@ -188,6 +188,7 @@ pub struct SettingsForm {
     auto_environment: Entity<TextareaState>,
     /// 「自动」模式开着没有（保存才生效）
     auto_enabled: bool,
+    orchestrator: OrchestratorSettings,
     /// 分类器跟随当前模型
     auto_follow: bool,
     /// 输入补全开着没有（保存才生效）
@@ -313,6 +314,7 @@ impl SettingsForm {
             auto_model,
             auto_environment,
             auto_enabled: false,
+            orchestrator: OrchestratorSettings::default(),
             auto_follow: true,
             suggest_enabled: false,
             next_suggestion: false,
@@ -566,6 +568,7 @@ impl ChatApp {
             || draft.next_suggestion != saved.next_suggestion
             || draft.memory_suggest != saved.memory_suggest
             || draft.suggest_model != saved.suggest_model
+            || draft.orchestrator != saved.orchestrator
             || draft.subagent_model != saved.subagent_model
             || draft.subagent_concurrency != saved.subagent_concurrency
             || draft.chat != saved.chat
@@ -716,12 +719,12 @@ impl ChatApp {
                     .cursor_pointer()
                     .text_size(TEXT_BODY)
                     .text_color(rgb(INK))
-                    .when(active, |d| d.bg(rgb(SELECTED)))
+                    .when(active, |d| d.bg(rgb(SELECTED)).border_l_2().border_color(rgb(CORAL)))
                     .when(!active, |d| d.hover(|d| d.bg(rgb(HOVER))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_settings_tab(i, window, cx);
                     }))
-                    .child(Icon::new(icon).size_4().text_color(rgb(INK_SOFT)))
+                    .child(settings_tab_icon(i, icon).size_4().text_color(rgb(INK_SOFT)))
                     .child(div().flex_1().min_w_0().child(label))
                     .when(tab_dirty, |d| {
                         d.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(CORAL)))
@@ -802,7 +805,11 @@ impl ChatApp {
                             rems(12.),
                             &cx.entity(),
                             &self.menu_focus,
-                            MenuChip::new(SETTINGS_TABS[f.tab].0, title).filled(),
+                            MenuChip::with_icon(
+                                settings_tab_icon(f.tab, SETTINGS_TABS[f.tab].0),
+                                title,
+                            )
+                            .filled(),
                             move |app, handle, popover| {
                                 settings_tab_menu_items(dirty_tabs, app, handle, popover)
                             },
@@ -1021,8 +1028,59 @@ fn default_model_menu_items(
     handle: &Entity<ChatApp>,
     popover: &Entity<PopoverState>,
 ) -> MenuList {
+    model_choice_menu(app, handle, popover, ModelMenuTarget::Default)
+}
+
+#[derive(Clone, Copy)]
+enum ModelMenuTarget {
+    Default,
+    Planner,
+    Executor,
+}
+
+impl ModelMenuTarget {
+    fn current(self, form: &SettingsForm) -> Option<(usize, &str)> {
+        let choice = match self {
+            Self::Default => {
+                return form.profiles.get(form.active).map(|p| (form.active, p.model.trim()));
+            }
+            Self::Planner => &form.orchestrator.planner,
+            Self::Executor => &form.orchestrator.executor,
+        };
+        choice.as_ref().map(|choice| (choice.profile, choice.model.as_str()))
+    }
+
+    fn pick(
+        self,
+        app: &mut ChatApp,
+        profile: usize,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<ChatApp>,
+    ) {
+        let choice = match self {
+            Self::Default => return app.select_form_model(profile, model, window, cx),
+            Self::Planner => &mut app.settings_form.orchestrator.planner,
+            Self::Executor => &mut app.settings_form.orchestrator.executor,
+        };
+        *choice = Some(OrchestratorModel { profile, model });
+        cx.notify();
+    }
+}
+
+fn model_choice_menu(
+    app: &ChatApp,
+    handle: &Entity<ChatApp>,
+    popover: &Entity<PopoverState>,
+    target: ModelMenuTarget,
+) -> MenuList {
     let f = &app.settings_form;
-    let options = model_options(&f.profiles, None, &f.model_menu_query);
+    let mut options = model_options(&f.profiles, None, &f.model_menu_query);
+    let routed = !matches!(target, ModelMenuTarget::Default);
+    if routed {
+        options.retain(|(i, _)| !f.profiles[*i].base_url.trim().is_empty());
+    }
+    let current = target.current(f);
     let mut menu = MenuList::new("default-model-list", handle, popover)
         .without_shortcuts()
         .scroll_with_bar(rems(20.))
@@ -1042,13 +1100,27 @@ fn default_model_menu_items(
         }
         let picked = model.to_string();
         menu = menu.pick_in(
-            menu_text_item(
-                ("default-model", row),
-                picked.clone(),
-                i == f.active && model == p.model.trim(),
-            ),
-            move |this, window, cx| this.select_form_model(i, picked.clone(), window, cx),
+            menu_text_item(("default-model", row), picked.clone(), current == Some((i, model))),
+            move |this, window, cx| target.pick(this, i, picked.clone(), window, cx),
         );
+    }
+    let query = f.model_menu_query.trim();
+    if routed && options.is_empty() && !query.is_empty() {
+        for (i, profile) in
+            f.profiles.iter().enumerate().filter(|(_, p)| !p.base_url.trim().is_empty())
+        {
+            let picked = query.to_owned();
+            let source = profile_title(profile, &profile.name, &profile.base_url);
+            menu = menu.pick_in(
+                menu_text_item(
+                    ("custom-routed-model", i),
+                    format!("{query} · {source}"),
+                    current == Some((i, query)),
+                ),
+                move |this, window, cx| target.pick(this, i, picked.clone(), window, cx),
+            );
+        }
+        return menu;
     }
     if options.is_empty() {
         menu = menu.child(
@@ -1110,6 +1182,15 @@ fn settings_thinking_menu_items(
         }
     }
     menu
+}
+
+fn settings_tab_icon(index: usize, fallback: IconAll) -> Icon {
+    if index == MCP_TAB
+        && let Some(path) = crate::assets::sidebar_icon_path("mcp")
+    {
+        return Icon::empty().path(path);
+    }
+    Icon::new(fallback)
 }
 
 fn kernel_logo(id: &str) -> Icon {

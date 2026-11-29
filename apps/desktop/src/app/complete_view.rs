@@ -65,6 +65,7 @@ enum CompletionAction {
     Mode(usize),
     View(ViewMode),
     Compact,
+    Goal,
     Export,
     Settings,
     /// 插件的斜杠命令：填进「/名字 」等用户写参数，发出时展开（见 `submit_to`）
@@ -123,7 +124,9 @@ impl ChatApp {
         // 已经写完插件命令名、在写参数了：不再弹列表（否则回车会再选一次命令，参数被冲掉）
         if trigger.kind == TriggerKind::Slash
             && trigger.query.contains(char::is_whitespace)
-            && (claudesktop_core::plugin::find_command(&self.enabled_plugins(), &text).is_some()
+            && ((self.session().kernel == KernelChoice::Builtin
+                && complete::goal_objective(&text).is_some())
+                || claudesktop_core::plugin::find_command(&self.enabled_plugins(), &text).is_some()
                 || self.session().available_commands.iter().any(|command| {
                     trigger.query.split_whitespace().next() == Some(command.name.as_str())
                 }))
@@ -238,6 +241,16 @@ impl ChatApp {
         }
         if s.kernel == KernelChoice::Builtin {
             out.push((
+                "goal".into(),
+                item(
+                    IconAll::Target,
+                    "/goal".into(),
+                    "持续执行并验收目标",
+                    false,
+                    CompletionAction::Goal,
+                ),
+            ));
+            out.push((
                 "compact".into(),
                 item(
                     IconAll::ListCollapse,
@@ -289,6 +302,9 @@ impl ChatApp {
         // 启用的插件带来的命令：说明后面注上参数提示和来自哪个插件
         for p in self.enabled_plugins() {
             for c in &p.commands {
+                if s.kernel == KernelChoice::Builtin && c.name.eq_ignore_ascii_case("goal") {
+                    continue;
+                }
                 let mut detail = c.description.clone();
                 if let Some(hint) = &c.argument_hint {
                     detail = format!("{hint}  {detail}");
@@ -319,6 +335,7 @@ impl ChatApp {
         };
         let replacement = match &item.action {
             CompletionAction::Mention(path) => format!("@{path} "),
+            CompletionAction::Goal => "/goal ".into(),
             CompletionAction::PluginCommand(name) | CompletionAction::AgentCommand(name) => {
                 format!("/{name} ")
             }
@@ -327,6 +344,7 @@ impl ChatApp {
         self.replace_input_range(c.trigger.range, &replacement, window, cx);
         match item.action {
             CompletionAction::Mention(_)
+            | CompletionAction::Goal
             | CompletionAction::PluginCommand(_)
             | CompletionAction::AgentCommand(_) => {}
             CompletionAction::NewSession => {

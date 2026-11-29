@@ -213,6 +213,11 @@ pub struct ChatApp {
     rename_input: Entity<InputState>,
     /// 重命名框真正拿到过焦点（之后失焦才算提交；刚打开时的失焦事件不算）
     rename_focused: bool,
+    /// 提问面板「自己说」那一行的行内输入框（整个应用只建一次，切换题号时换文本）
+    question_input: Entity<InputState>,
+    /// 行内输入框当前装的是哪一题的草稿（会话令牌 + 提问 id + 题号；换题时按它重置，
+    /// 避免带上上一题的残字，也避免两个会话同号提问互相串稿）
+    question_input_for: std::cell::Cell<Option<(u64, u64, usize)>>,
     /// 输入框的 `/指令`、`@文件` 补全（见 `complete_view.rs`）
     completion: complete_view::CompletionState,
     /// 输入历史（发出去的消息，输入框里上下键回溯，见 `history.rs`）
@@ -730,6 +735,20 @@ impl ChatApp {
         )
         .detach();
 
+        // 提问面板「自己说」的行内输入框：回车推进 / 提交当前提问
+        let question_input = cx.new(|cx| InputState::new(window, cx).placeholder("自己说点什么…"));
+        cx.subscribe_in(
+            &question_input,
+            window,
+            |this: &mut ChatApp, _: &Entity<InputState>, event: &InputEvent, window, cx| match event
+            {
+                InputEvent::Change => this.question_input_changed(cx),
+                InputEvent::PressEnter { .. } => this.question_input_enter(window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+
         let settings_form = SettingsForm::new(window, cx);
         let plugins_form = plugins_view::PluginsForm::new(window, cx);
         let mcp_form = mcp_view::McpForm::new(window, cx);
@@ -809,6 +828,8 @@ impl ChatApp {
             renaming: None,
             rename_input,
             rename_focused: false,
+            question_input,
+            question_input_for: Default::default(),
             completion: Default::default(),
             session_stress: None,
             history: Default::default(),
@@ -2822,10 +2843,10 @@ impl ChatApp {
                 claudesktop_core::QuestionKind::Choice
                 | claudesktop_core::QuestionKind::Boolean => {
                     if !question.options.is_empty() {
-                        self.pick_question(idx, q, 0, cx);
+                        self.pick_question(idx, q, 0, window, cx);
                     }
                     if question.multi_select && question.options.len() > 1 {
-                        self.pick_question(idx, q, 1, cx);
+                        self.pick_question(idx, q, 1, window, cx);
                     }
                     if question.multi_select || q + 1 == questions.len() {
                         self.submit_question(idx, cx);
@@ -2888,6 +2909,107 @@ impl ChatApp {
             )
             .into(),
         ));
+        cx.notify();
+    }
+
+    /// 调试钩子：CLAUDESKTOP_OPEN=question[:multi|:many|:picked]，摆一张待答的提问卡
+    /// （单题单选 / 单题多选 / 三题带「自己说」/ 多选已勾两项并填了自定义文本），
+    /// 供无头截图和手动核对面板排版。
+    pub(crate) fn debug_question(&mut self, kind: &str, cx: &mut Context<Self>) {
+        let option =
+            |label: &str, description: Option<&str>| claudesktop_core::QuestionOptionView {
+                label: label.into(),
+                description: description.map(Into::into),
+                value: None,
+            };
+        let question = |text: &str, header: &str, multi: bool, options: Vec<_>| {
+            claudesktop_core::QuestionView {
+                question: text.into(),
+                header: Some(header.into()),
+                options,
+                multi_select: multi,
+                ..Default::default()
+            }
+        };
+        let rewrite = || {
+            vec![
+                option("重写这段", Some("覆盖整个文件，旧内容不再保留")),
+                option("只改这几行", Some("按行替换，其余保持原样")),
+            ]
+        };
+        let (prompt, questions) = if kind == "multi" || kind == "picked" {
+            (
+                "先把这几块一起动一遍",
+                vec![question(
+                    "这一轮动哪几块？",
+                    "范围",
+                    true,
+                    vec![
+                        option("内核", Some("自研 ask_user 的多选与自定义回答")),
+                        option("界面", Some("提问面板的题签与行内输入")),
+                        option("文档", Some("同步 gpui-ui 与 kernel-and-mcp")),
+                    ],
+                )],
+            )
+        } else if kind == "many" {
+            (
+                "照这个方案往下改",
+                vec![
+                    question("先动哪一块？", "范围", false, rewrite()),
+                    question(
+                        "要顺手补测试吗？",
+                        "测试",
+                        false,
+                        vec![
+                            option("补上", Some("内核与会话各加一条")),
+                            option("先不补", Some("留到下一轮一起做")),
+                        ],
+                    ),
+                    question(
+                        "提交方式呢？",
+                        "提交",
+                        false,
+                        vec![
+                            option("直接提交", Some("本地一条 conventional commit")),
+                            option("开 PR", Some("推分支等 CI")),
+                        ],
+                    ),
+                ],
+            )
+        } else {
+            ("这段怎么改", vec![question("用哪种方式改？", "改法", false, rewrite())])
+        };
+        let total = questions.len();
+        let picks = vec![None; total];
+        let mut multi_picks = vec![Vec::new(); total];
+        let mut custom_answers = vec![String::new(); total];
+        let mut custom_selected = vec![false; total];
+        // `question:picked`：多选勾上两项再加一句自己的话，用来核对已选底色和勾选图标
+        if kind == "picked" {
+            multi_picks[0] = vec![0, 2];
+            custom_selected[0] = true;
+            custom_answers[0] = "顺便把 HANDOFF 一起过一遍".into();
+        }
+        let s = &mut self.sessions[self.active];
+        s.transcript.push(ChatItem::User {
+            text: prompt.into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.transcript.push(ChatItem::Question {
+            id: 9_999_999,
+            subagent: None,
+            picks,
+            multi_picks,
+            text_answers: vec![None; total],
+            answered: vec![false; total],
+            custom_answers,
+            custom_selected,
+            cursor: 0,
+            questions,
+            answer: None,
+        });
+        s.follow_tail();
         cx.notify();
     }
 
@@ -3569,6 +3691,12 @@ impl ChatApp {
 
     /// 把一条消息交给内核的插话通道；失败时提示并返回 false。
     fn steer_to(&mut self, idx: usize, prompt: UserPrompt, cx: &mut Context<Self>) -> bool {
+        if self.sessions[idx].kernel == KernelChoice::Builtin
+            && crate::complete::goal_objective(&prompt.text).is_some()
+        {
+            self.toast(Notification::warning("请用发送键提交 /goal"), cx);
+            return false;
+        }
         let Some(kernel) = self.session_kernel(idx) else {
             self.toast(Notification::warning("内核还没连上，插不了话"), cx);
             return false;
@@ -3577,8 +3705,15 @@ impl ChatApp {
             self.toast(Notification::warning("会话还没就绪，插不了话"), cx);
             return false;
         };
+        let shown = prompt.text.clone();
         match kernel.steer(&id, prompt) {
-            Ok(()) => true,
+            Ok(()) => {
+                let s = &mut self.sessions[idx];
+                s.note_pending_steer(shown);
+                s.follow_tail();
+                cx.notify();
+                true
+            }
             Err(err) => {
                 self.toast(Notification::warning(format!("没能插话：{err}")), cx);
                 false
@@ -3762,10 +3897,17 @@ impl ChatApp {
         if self.pending.is_empty() || self.sessions[self.active].kernel != KernelChoice::Builtin {
             return None;
         }
-        let model = &self.sessions[self.active].model_label;
-        let protocol = self.settings.builtin.current().protocol;
+        let (protocol, model) = self.settings.orchestrator_executor().map_or_else(
+            || {
+                (
+                    self.settings.builtin.current().protocol,
+                    self.sessions[self.active].model_label.as_ref(),
+                )
+            },
+            |(profile, model)| (profile.protocol, model),
+        );
         let known_bad =
-            self.settings.no_vision_models.iter().any(|m| m.eq_ignore_ascii_case(model.as_ref()));
+            self.settings.no_vision_models.iter().any(|m| m.eq_ignore_ascii_case(model));
         let support = claudesktop_core::image_prep::vision_support(
             &serde_json::to_string(&protocol).unwrap_or_default(),
             model,
@@ -3859,6 +4001,15 @@ impl ChatApp {
             return false;
         }
         let kind = self.sessions[idx].kernel.clone();
+        let goal = if kind == KernelChoice::Builtin {
+            crate::complete::goal_objective(&prompt.text).map(str::to_owned)
+        } else {
+            None
+        };
+        if goal.as_deref() == Some("") {
+            self.toast(Notification::warning("请在 /goal 后输入目标"), cx);
+            return false;
+        }
         if let Some(slot) = self.slot_mut(&kind.key()) {
             slot.last_used = Some(Instant::now());
         }
@@ -3929,7 +4080,10 @@ impl ChatApp {
             let attachments = std::mem::take(&mut prompt.attachments);
             let has_attachments = !attachments.is_empty();
             let shown = claudesktop_core::attach::display_text(&prompt.text, &attachments);
-            let full = claudesktop_core::attach::compose(&prompt.text, &attachments);
+            let full = claudesktop_core::attach::compose(
+                goal.as_deref().unwrap_or(&prompt.text),
+                &attachments,
+            );
             if !s.has_user_message() && !s.renamed {
                 // 只有附件时用第一个文件名当标题
                 let basis = if prompt.text.trim().is_empty() {
@@ -3952,9 +4106,15 @@ impl ChatApp {
             });
             // 插件的斜杠命令：对话里显示原样的「/命令 参数」，发给内核的是展开后的模板
             let enabled = self.enabled_plugins();
-            let expanded = claudesktop_core::plugin::find_command(&enabled, &prompt.text).map(
-                |(_, command, args)| claudesktop_core::plugin::expand_command(&command.body, &args),
-            );
+            let expanded = if goal.is_none() {
+                claudesktop_core::plugin::find_command(&enabled, &prompt.text).map(
+                    |(_, command, args)| {
+                        claudesktop_core::plugin::expand_command(&command.body, &args)
+                    },
+                )
+            } else {
+                None
+            };
             // 聊天附件的内容跟在（展开后的）文字后面一起发出去
             let mut sent = match &expanded {
                 Some(text) => text.clone(),
@@ -3974,7 +4134,8 @@ impl ChatApp {
                 sent = format!("{}\n\n{sent}", notes.join("\n\n"));
             }
             // 和用户写的一样就不必另存一份（`sent` 只在不一样时进日志）
-            let sent = (reviewed || expanded.is_some() || has_attachments).then_some(sent);
+            let sent = (goal.is_some() || reviewed || expanded.is_some() || has_attachments)
+                .then_some(sent);
             if kernel.is_some()
                 && self.persist(
                     idx,
@@ -4000,7 +4161,11 @@ impl ChatApp {
                         claudesktop_builtin::gateway::note_turn(&id, turn.count() as u64);
                     }
                     // 附件内容已经在 `sent` 里：内核只看文字，不必再拼一遍
-                    if let Err(err) = kernel.send_prompt(&id, prompt) {
+                    let result = match goal {
+                        Some(objective) => kernel.send_goal(&id, prompt, objective),
+                        None => kernel.send_prompt(&id, prompt),
+                    };
+                    if let Err(err) = result {
                         s.busy = false;
                         s.fail(format!("发送失败：{err}"));
                     }
@@ -4055,36 +4220,179 @@ impl ChatApp {
         self.sessions[idx].resolve_permission(item_idx, choice, kernel.as_ref());
         // 接着跑的这一轮跟着到底，和发消息一致
         self.sessions[idx].follow_tail();
-        if let Some(ChatItem::Permission { id, resolved: Some(label), .. }) =
+        if let Some(ChatItem::Permission { id, resolved: Some(label), tool, .. }) =
             self.sessions[idx].transcript.get(item_idx)
         {
             let record = Record::PermissionResolved { id: *id, label: label.to_string() };
+            if tool.as_deref().is_some_and(|id| id.contains('/')) {
+                let token = self.sessions[idx].token;
+                self.hub.update(cx, |_, cx| cx.emit(hub::HubEvent::SubagentChanged(token)));
+            }
             self.persist(idx, record);
         }
         cx.notify();
     }
 
-    /// 点选提问面板上的一个选项。还有题没答就停在下一题，最后一题选完直接交给模型
-    /// （面板上没有「就这样」这一排按钮）。
+    /// 点选提问面板上的一个选项。单选且都答完了就直接交给模型；多选和 ACP 表单
+    /// 一律等底栏的「提交」，免得点了第一项就把面板收走。
     pub(crate) fn pick_question(
         &mut self,
         item_idx: usize,
         q: usize,
         option: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let active = self.active;
         self.sessions[active].pick_question(item_idx, q, option);
-        if self.sessions[active].question_choices(item_idx).is_some() {
+        self.sync_question_input(item_idx, window, cx);
+        if self.question_auto_submits(item_idx, q)
+            && self.sessions[active].question_answers(item_idx).is_some()
+        {
             self.submit_question(item_idx, cx);
             return;
         }
         cx.notify();
     }
 
-    /// 提问面板上的「上一题」：退回到最近选过的那一题重选。
-    pub(crate) fn back_question(&mut self, item_idx: usize, cx: &mut Context<Self>) {
-        self.sessions[self.active].back_question(item_idx);
+    /// 这一题点完是不是就该把整张卡片交出去（判定见 `ChatItem::question_auto_submits`）。
+    fn question_auto_submits(&self, item_idx: usize, q: usize) -> bool {
+        self.session().transcript.get(item_idx).is_some_and(|item| item.question_auto_submits(q))
+    }
+
+    /// 点「自己说」那一行：选中它并把光标放进行内输入框；已经选中的再点一次只是落光标
+    /// （多选要取消勾选就点左边那个图标）。
+    pub(crate) fn focus_custom_question(
+        &mut self,
+        item_idx: usize,
+        q: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active;
+        let selected = match self.sessions[active].transcript.get(item_idx) {
+            Some(ChatItem::Question { custom_selected, .. }) => {
+                custom_selected.get(q).copied().unwrap_or(false)
+            }
+            _ => return,
+        };
+        if !selected {
+            self.sessions[active].toggle_custom_question(item_idx, q);
+        }
+        self.sync_question_input(item_idx, window, cx);
+        self.question_input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    /// 点「自己说」左边的图标：勾上 / 取消都行（单选取消后就回到没选）。
+    pub(crate) fn toggle_custom_question(
+        &mut self,
+        item_idx: usize,
+        q: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active;
+        self.sessions[active].toggle_custom_question(item_idx, q);
+        let selected = match self.sessions[active].transcript.get(item_idx) {
+            Some(ChatItem::Question { custom_selected, .. }) => {
+                custom_selected.get(q).copied().unwrap_or(false)
+            }
+            _ => false,
+        };
+        self.sync_question_input(item_idx, window, cx);
+        if selected {
+            self.question_input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 点顶部的题签切题：只换显示的那一题，已选内容一个都不清。
+    pub(crate) fn select_question(
+        &mut self,
+        item_idx: usize,
+        q: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sessions[self.active].set_question_cursor(item_idx, q);
+        self.sync_question_input(item_idx, window, cx);
+        cx.notify();
+    }
+
+    /// 底栏「下一题」：先把这题的确认记上（ACP 多选点过选项后还得确认一次），
+    /// 再跳到下一道还空着的题。
+    pub(crate) fn next_question(
+        &mut self,
+        item_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(q) = self.session().question_cursor(item_idx) else {
+            return;
+        };
+        self.sessions[self.active].confirm_question(item_idx);
+        let next = self.sessions[self.active].transcript[item_idx].next_open_question(q);
+        self.select_question(item_idx, next, window, cx);
+    }
+
+    /// 把当前题「自己说」的文本回填进行内输入框（切题、点中那一行时）。
+    fn sync_question_input(
+        &mut self,
+        item_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (token, custom, cursor) = {
+            let s = self.session();
+            let Some(custom) = s.custom_answer(item_idx) else {
+                return;
+            };
+            (s.token, custom, s.question_cursor(item_idx))
+        };
+        let Some(cursor) = cursor else {
+            return;
+        };
+        let id = match self.session().transcript.get(item_idx) {
+            Some(ChatItem::Question { id, .. }) => *id,
+            _ => return,
+        };
+        // 记下这一格装的是哪一题的草稿，下一帧 `render_question_panel` 就不用再写一遍
+        self.question_input_for.set(Some((token, id, cursor)));
+        if self.question_input.read(cx).value().as_ref() == custom.as_str() {
+            return;
+        }
+        self.question_input.update(cx, |state, cx| state.set_value(custom, window, cx));
+    }
+
+    /// 行内输入框打字：写回当前题「自己说」的文本。
+    fn question_input_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(item_idx) = self.session().pending_question() else {
+            return;
+        };
+        let Some(q) = self.session().question_cursor(item_idx) else {
+            return;
+        };
+        let text = self.question_input.read(cx).value().to_string();
+        self.sessions[self.active].set_custom_question_text(item_idx, q, text);
+        cx.notify();
+    }
+
+    /// 行内输入框回车：答完了就提交，否则跳到下一道还没答的题。
+    fn question_input_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item_idx) = self.session().pending_question() else {
+            return;
+        };
+        self.question_input_changed(cx);
+        if self.sessions[self.active].question_answers(item_idx).is_some() {
+            self.submit_question(item_idx, cx);
+            return;
+        }
+        if let Some(q) = self.session().question_cursor(item_idx) {
+            let next = self.sessions[self.active].transcript[item_idx].next_open_question(q);
+            self.sessions[self.active].set_question_cursor(item_idx, next);
+            self.sync_question_input(item_idx, window, cx);
+        }
         cx.notify();
     }
 
@@ -4110,31 +4418,24 @@ impl ChatApp {
         self.sessions[idx].resolve_question(item_idx, answer, kernel.as_ref());
         // 答完提问模型接着跑：和发消息一样回到底部
         self.sessions[idx].follow_tail();
-        if let Some(ChatItem::Question { id, answer: Some(answer), .. }) =
+        if let Some(ChatItem::Question { id, answer: Some(answer), subagent, .. }) =
             self.sessions[idx].transcript.get(item_idx)
         {
             let record = Record::QuestionAnswered { id: *id, answer: answer.clone() };
+            if subagent.is_some() {
+                let token = self.sessions[idx].token;
+                self.hub.update(cx, |_, cx| cx.emit(hub::HubEvent::SubagentChanged(token)));
+            }
             self.persist(idx, record);
         }
         cx.notify();
     }
 
-    /// 提问面板上的「自己说」：按自己说结束这一轮，把光标放回输入框，并提示用户输入想法。
-    pub(crate) fn self_answer_question(
-        &mut self,
-        item_idx: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.answer_question(item_idx, claudesktop_core::QuestionAnswer::SelfAnswer, cx);
-        let active = self.active;
-        self.sessions[active].steering = Some("说说你的想法，回车发送");
-        self.focus_input(window, cx);
-        cx.notify();
-    }
-
-    /// 所有题都选好了才提交（每题选中的下标交给内核），由 [`Self::pick_question`] 自动调。
+    /// 所有题都答好了才提交：每题选中的项和「自己说」一起交给内核，
+    /// 由 [`Self::pick_question`]（单题 / 最后一题）或「提交」按钮调。
     pub(crate) fn submit_question(&mut self, item_idx: usize, cx: &mut Context<Self>) {
+        // 行内输入框里的内容先落回当前题，免得刚打完字就点提交丢一行
+        self.question_input_changed(cx);
         let is_form = match self.sessions[self.active].transcript.get(item_idx) {
             Some(ChatItem::Question { questions, .. }) => {
                 questions.iter().any(|question| question.id.is_some())
@@ -4156,10 +4457,11 @@ impl ChatApp {
             }
             return;
         }
-        let Some(choices) = self.sessions[self.active].question_choices(item_idx) else {
+        let Some(answers) = self.sessions[self.active].question_answers(item_idx) else {
+            self.toast(Notification::warning("还有题没答完"), cx);
             return;
         };
-        self.answer_question(item_idx, claudesktop_core::QuestionAnswer::Choices { choices }, cx);
+        self.answer_question(item_idx, claudesktop_core::QuestionAnswer::Answers { answers }, cx);
     }
 
     fn submit_freeform_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4302,19 +4604,32 @@ impl ChatApp {
 
     /// 停下当前会话这一轮。排队的消息退回输入框（对照 CLI：停下来通常是要改主意）。
     pub(crate) fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stop_session_at(self.active, cx) {
+        if let Some(pending_steers) = self.stop_session_at(self.active, cx) {
+            self.sessions[self.active].queued.splice(
+                0..0,
+                pending_steers.into_iter().map(|steer| QueuedPrompt {
+                    text: steer.text.to_string(),
+                    images: Vec::new(),
+                    files: Vec::new(),
+                }),
+            );
             self.unqueue(None, window, cx);
         }
     }
 
     /// 停下第 `idx` 个会话这一轮（不动输入框）。控制接口操作非激活会话时走这里；
-    /// 返回 false = 被拒（托管子会话）。
-    pub(crate) fn stop_session_at(&mut self, idx: usize, cx: &mut Context<Self>) -> bool {
+    /// 返回收回的插话，托管子会话被拒时返回 None。
+    pub(crate) fn stop_session_at(
+        &mut self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<std::collections::VecDeque<PendingSteer>> {
         if self.refuse_managed(idx, cx) {
-            return false;
+            return None;
         }
         let kernel = self.session_kernel(idx);
         let s = &mut self.sessions[idx];
+        let pending_steers = std::mem::take(&mut s.pending_steers);
         s.cancel_token += 1;
         let ended_event_expected = s.busy || s.stopping;
         s.busy = false;
@@ -4340,7 +4655,7 @@ impl ChatApp {
         self.sessions[idx].drop_queued_compaction("已停下");
         self.notify_control_waiters();
         cx.notify();
-        true
+        Some(pending_steers)
     }
 
     /// 内核把一次 `task` 调用升格成一等子会话：界面跟着建一个只读 Session，
@@ -4818,7 +5133,13 @@ impl ChatApp {
                     if let KernelEvent::PromptFailed { message } = &event
                         && claudesktop_core::image_prep::image_rejection(message)
                     {
-                        let model = self.sessions[idx].model_label.to_string();
+                        let model = if self.sessions[idx].kernel == KernelChoice::Builtin {
+                            self.settings.orchestrator_executor().map(|(_, model)| model)
+                        } else {
+                            None
+                        }
+                        .unwrap_or(&self.sessions[idx].model_label)
+                        .to_string();
                         if !model.is_empty()
                             && !self
                                 .settings

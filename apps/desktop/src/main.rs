@@ -322,6 +322,10 @@ fn main() {
                                 "sample-reply" => app.debug_sample_reply(cx),
                                 // 多语言代码块高亮样本，供无头截图验收。
                                 "sample-code" => app.debug_sample_code(cx),
+                                // 待答的提问卡：question（单选）/ question:multi / question:many / question:picked
+                                o if o.starts_with("question") => {
+                                    app.debug_question(o.strip_prefix("question:").unwrap_or(""), cx)
+                                }
                                 #[cfg(feature = "headless-screenshot")]
                                 "auth-login" => app.debug_authenticate_first(cx),
                                 #[cfg(feature = "headless-screenshot")]

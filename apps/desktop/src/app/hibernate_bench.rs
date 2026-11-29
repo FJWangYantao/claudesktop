@@ -119,7 +119,7 @@ impl ChatApp {
                             self.resolve_permission(item, choice, cx);
                             result = json!("permission");
                         } else if let Some(item) = self.sessions[idx].pending_question() {
-                            self.pick_question(item, 0, 0, cx);
+                            self.pick_question(item, 0, 0, window, cx);
                             result = json!("question");
                         } else {
                             return Err("会话没有待应答项".into());

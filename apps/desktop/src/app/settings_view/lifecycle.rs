@@ -67,6 +67,7 @@ impl ChatApp {
         // 「自动」模式的分类器模型和信任边界
         let auto = s.auto_mode.clone();
         self.settings_form.auto_enabled = auto.enabled;
+        self.settings_form.orchestrator = s.orchestrator.clone();
         self.settings_form.auto_follow = auto.use_session_model;
         self.settings_form
             .auto_model

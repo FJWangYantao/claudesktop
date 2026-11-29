@@ -78,7 +78,7 @@ fn system_texts(state: &SessionState) -> (String, String) {
     } else {
         let mut system = String::new();
         let mut memory = String::new();
-        for (name, text) in state.code_sections() {
+        for (name, text) in state.code_sections(true) {
             if name == "memory" {
                 memory = text;
             } else {

@@ -1,6 +1,7 @@
 //! 一次运行的工具循环：提示词进场、并行工具、steer 注入点、压缩与收尾。
 
 use super::*;
+use crate::orchestrator::{Routing, Verdict, work_guidance};
 
 /// 发送的后台兜底：先等休眠写盘 / 预恢复结束并恢复完整历史，再追加用户消息。
 pub(crate) fn run_pending_prompt(
@@ -9,6 +10,7 @@ pub(crate) fn run_pending_prompt(
     prompt: claudesktop_core::UserPrompt,
     flag: Arc<AtomicBool>,
     submitted_at: std::time::Instant,
+    objective: Option<String>,
 ) {
     let worker_at = std::time::Instant::now();
     if let Err(err) = inner.wake_history(&session) {
@@ -39,7 +41,15 @@ pub(crate) fn run_pending_prompt(
         inner.emit(Some(&session), KernelEvent::Notice(warning));
     }
     if inner.prompt_hooks(&session, &flag) {
-        run_turn(inner, session, flag);
+        let goal = objective.map(|objective| Goal { objective, remaining: inner.max_steps });
+        if goal.is_some()
+            && let Some(state) = inner.sessions.lock().unwrap().get_mut(&session)
+            && !flag.load(Ordering::SeqCst)
+            && let Some((origin, _)) = state.waiting_goal.take()
+        {
+            origin.store(true, Ordering::SeqCst);
+        }
+        run_turn(inner, session, flag, goal);
     }
 }
 
@@ -55,19 +65,22 @@ pub(super) fn run_background(
     flag: Arc<AtomicBool>,
     resume: BackgroundResume,
 ) {
-    let event = match resume {
+    let (event, origin) = match resume {
         BackgroundResume::Command(req) => {
             // 在工作线程发领取后的快照，允许宿主在完成通知的回调里同步领取。
             bgtasks::notify_kernel(Some(inner.kernel_id));
-            KernelEvent::BackgroundResumed {
-                id: req.id,
-                context: req.context,
-                command: req.command,
-                exit_code: req.exit_code,
-                duration_secs: req.duration_secs,
-            }
+            (
+                KernelEvent::BackgroundResumed {
+                    id: req.id,
+                    context: req.context,
+                    command: req.command,
+                    exit_code: req.exit_code,
+                    duration_secs: req.duration_secs,
+                },
+                Some(req.origin),
+            )
         }
-        BackgroundResume::Subagents(req) => req.event(),
+        BackgroundResume::Subagents(req) => (req.event(), None),
     };
     let (KernelEvent::BackgroundResumed { context, .. }
     | KernelEvent::SubagentResumed { context, .. }) = &event
@@ -90,7 +103,16 @@ pub(super) fn run_background(
         return;
     }
     inner.emit(Some(&session), event);
-    run_turn(inner, session, flag);
+    let goal = origin.and_then(|origin| {
+        let mut sessions = inner.sessions.lock().unwrap();
+        let state = sessions.get_mut(&session)?;
+        if state.waiting_goal.as_ref().is_some_and(|(waiting, _)| Arc::ptr_eq(waiting, &origin)) {
+            state.waiting_goal.take().map(|(_, goal)| goal)
+        } else {
+            None
+        }
+    });
+    run_turn(inner, session, flag, goal);
 }
 
 pub(crate) fn run_compact(
@@ -143,9 +165,15 @@ impl Drop for HistoryActivityGuard {
     }
 }
 
-/// 一轮对话（在独立线程里运行）：先跑提交消息的钩子，再走工具循环（用量逐步当场报），最后结束。
-pub(crate) fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>) {
-    let stop = match run_steps(&inner, &session, &flag) {
+/// 目标和剩余请求预算。命令等待期间随发起轮保存，结果回来后继续消耗同一份预算。
+pub(super) struct Goal {
+    objective: String,
+    remaining: usize,
+}
+
+/// 跑工具循环，当场报用量；收尾后再跑钩子、标题和记忆。
+fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>, mut goal: Option<Goal>) {
+    let stop = match run_steps_with_goal(&inner, &session, &flag, goal.as_mut()) {
         Steps::Stopped => return, // cancel() 已经报告过 TurnEnded
         Steps::Failed(message) => {
             // 和从日志重建的历史一致（见 history::rebuild）：失败也占一条 assistant 消息，
@@ -155,8 +183,9 @@ pub(crate) fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>
                 &flag,
                 vec![ChatMessage::new("assistant", format!("[turn failed: {message}]"))],
             );
-            inner.finish(&session, &flag);
-            inner.emit(Some(&session), KernelEvent::PromptFailed { message });
+            if inner.finish(&session, &flag) {
+                inner.emit(Some(&session), KernelEvent::PromptFailed { message });
+            }
             return;
         }
         Steps::Done { stop, .. } => stop,
@@ -166,7 +195,16 @@ pub(crate) fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>
         return;
     }
     let _activity = HistoryActivityGuard { inner: inner.clone(), session: session.clone() };
-    inner.finish(&session, &flag);
+    if stop == "waiting_for_task"
+        && let Some(goal) = goal
+        && let Some(state) = inner.sessions.lock().unwrap().get_mut(&session)
+        && !flag.load(Ordering::SeqCst)
+    {
+        state.waiting_goal = Some((flag.clone(), goal));
+    }
+    if !inner.finish(&session, &flag) {
+        return;
+    }
     let cwd = inner.sessions.lock().unwrap().get(&session).map(|s| s.cwd.clone());
     inner.emit(Some(&session), KernelEvent::TurnEnded { stop_reason: stop.clone() });
     // 「一轮结束」钩子只是通知：这一轮已经结束了，结果不影响什么
@@ -191,9 +229,13 @@ fn suggest_memories(inner: &Inner, session: &str) {
     };
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     let no_stop = || false;
+    let (config, model) =
+        inner.orchestrator.as_ref().map_or((&inner.provider_config, model.as_str()), |route| {
+            (&route.executor.provider, route.executor.provider.model.as_str())
+        });
     let candidates = remember::suggest(
-        &inner.provider_config,
-        &model,
+        config,
+        model,
         session,
         inner.turn_number(session),
         &known,
@@ -221,7 +263,11 @@ fn name_session(inner: &Inner, session: &str) {
     let no_stop = || false;
     let mut text = String::new();
     let _tag = gateway::tag(session, "title", 1);
-    let outcome = inner.provider.stream_chat(&model, &messages, &[], &no_stop, &mut |event| {
+    let (model, provider) =
+        inner.orchestrator.as_ref().map_or((model.as_str(), inner.provider.as_ref()), |route| {
+            (route.executor.provider.model.as_str(), route.provider.as_ref())
+        });
+    let outcome = provider.stream_chat(model, &messages, &[], &no_stop, &mut |event| {
         if let StreamEvent::Text(t) = event {
             text.push_str(&t);
         }
@@ -236,6 +282,15 @@ fn name_session(inner: &Inner, session: &str) {
 /// 工具循环：请求模型 → 执行工具 → 再请求，直到不再调用工具。主会话的一轮和子任务（子会话）都走这里。
 /// 每一步的用量当场报给界面（`Inner::report_usage`），不攒到一轮结束。
 pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) -> Steps {
+    run_steps_with_goal(inner, session, flag, None)
+}
+
+fn run_steps_with_goal(
+    inner: &Inner,
+    session: &str,
+    flag: &Arc<AtomicBool>,
+    goal: Option<&mut Goal>,
+) -> Steps {
     let stopped = || flag.load(Ordering::SeqCst);
     // 用量网关的日志按会话、用途归类（子任务的 ID 是 `主会话/调用 ID`）
     let child = subagent::split_id(session).is_some();
@@ -256,6 +311,33 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
     let Some(thinking) = inner.sessions.lock().unwrap().get(session).map(|s| s.thinking) else {
         return Steps::Stopped;
     };
+    let mut normal_budget = inner.max_steps;
+    let (objective, remaining) = match goal {
+        Some(goal) => (Some(goal.objective.as_str()), &mut goal.remaining),
+        None => (None, &mut normal_budget),
+    };
+    let routing = Routing::new(inner, session, objective);
+    let executor = routing.as_ref().and_then(|route| route.executor);
+    let mut guidance = None;
+    if let Some(route) = &routing {
+        let required = if objective.is_some() { 3 } else { 2 };
+        if *remaining < required {
+            return Steps::Failed(format!(
+                "本轮至少需要 {required} 次模型请求，请调高设置中的步数上限。"
+            ));
+        }
+        *remaining -= 1;
+        match route.plan(inner, session, objective, &stopped) {
+            _ if stopped() => return Steps::Stopped,
+            Ok(plan) => guidance = Some(work_guidance(objective, &plan)),
+            Err(err) => return Steps::Failed(format!("没能制定计划：{err:#}")),
+        }
+    }
+    let mut previous_candidate = String::new();
+    let mut repeated_reviews = 0;
+    let mut goal_waiting = false;
+    let config = executor.map_or(&inner.provider_config, |route| &route.executor.provider);
+    let thinking = thinking.filter(|_| executor.is_none());
     // 覆盖了档位 / 输出上限时造的 provider，按 (模型, 输出上限, 档位) 缓存（一轮里一般只造一次）
     #[allow(clippy::type_complexity)]
     let mut turn_provider: Option<(
@@ -269,12 +351,18 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         if stopped() {
             return Steps::Stopped;
         }
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
         // 插话的安全点：上一步的 assistant(tool_calls) 和它的全部 tool 结果都已经进历史，
         // 下一轮请求还没发。插在这里不会破坏 assistant → tool 的消息配对（见 `Kernel::steer`）。
         // 第 0 步不收：用户消息刚由 `prepare_prompt` 提交，紧跟着再来一条会变成连续两条 user
         // （严格校验角色交替的端点直接 400）；留到第 1 步，或在收尾处继续跑一步。
         if step > 0 {
             for steer in inner.take_steer(session) {
+                previous_candidate.clear();
+                repeated_reviews = 0;
                 let full = if steer.attachments.is_empty() {
                     steer.text.clone()
                 } else {
@@ -286,8 +374,12 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         }
         // 用量快到窗口：先压缩再请求
         if !just_compacted {
-            if let Some((model, window)) =
-                inner.model_of(session).and_then(|m| inner.window(&m).map(|w| (m, w)))
+            let window = match executor {
+                Some(route) => route.executor.context_window,
+                None => inner.model_of(session).and_then(|model| inner.window(&model)),
+            };
+            if let Some(window) = window.filter(|&window| window > 0)
+                && let Some(model) = inner.model_of(session)
                 && inner.context_estimate(session) * 100 >= window * compact::AUTO_COMPACT_PERCENT
             {
                 match inner.compact(
@@ -310,10 +402,27 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         } else {
             just_compacted = false;
         }
-        let Some(Snapshot { mut messages, mode, cwd, model, agent }) = inner.snapshot(session)
+        let Some(Snapshot { mut messages, mode, cwd, model, agent }) =
+            inner.snapshot(session, routing.is_some())
         else {
             return Steps::Stopped;
         };
+        let model = routing.as_ref().map_or(model, |route| route.execution_model().to_owned());
+        if let Some(guidance) = guidance.as_deref() {
+            if let Some(message) = messages.iter_mut().rfind(|m| m.is_user_turn()) {
+                message.append_text(guidance);
+            }
+            messages.insert(
+                0,
+                ChatMessage::new(
+                    "system",
+                    "Work directly in this conversation using its tools and existing permissions. \
+                 Treat work-guidance as provisional, adapt to tool results, and follow the latest \
+                 user instructions. When there is an ongoing objective, keep working and verify \
+                 it or explain the blocker. Do not mention internal routing or delegation.",
+                ),
+            );
+        }
         // 提醒只挂在这次请求的最后一条（用户消息或工具结果）上，不进历史
         if let Some(reminder) = inner.todo_nudge(session)
             && let Some(last) = messages.last_mut().filter(|m| m.role == "user" || m.role == "tool")
@@ -339,7 +448,8 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         }
         // 当前模型看不了图（能力表知道，或被 400 记过）：历史里的图片换成文字占位，
         // 不让整轮报错。只影响发出去的请求，日志不动（换回能看图的模型又是原图）
-        if inner.model_blind_to_images(&model) {
+        let model_blind = inner.model_blind_to_images(config.protocol, &model);
+        if model_blind {
             for m in &mut messages {
                 m.replace_images_with_placeholder();
             }
@@ -380,11 +490,11 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
                 specs.retain(|spec| include(subagent::spec_name(spec)));
             }
             specs.extend(inner.mcp.specs_for(mode != MODE_PLAN, &disabled, include));
-            if agent.is_none() && include(subagent::TASK) {
+            if agent.is_none() && routing.is_none() && include(subagent::TASK) {
                 specs.push(subagent::spec(&inner.agents(plugin_scope.as_deref())).into());
             }
             // 托管子会话的续发 / 等待 / 关闭：同样只在主会话里声明（子会话一律不给）
-            if agent.is_none() {
+            if agent.is_none() && routing.is_none() {
                 for spec in subagent::child_specs() {
                     if include(subagent::spec_name(&spec)) {
                         specs.push(spec.into());
@@ -404,12 +514,19 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         // 输出上限：显式设的按用户的来；没设时只有 Anthropic 协议必须带 `max_tokens`
         //（按端点报的该模型真实上限推导）。OpenAI 兼容 / Responses 端点很多不认这个字段
         //（推理模型只接受 `max_completion_tokens`），没设就不发，保持请求原样。
-        let explicit = inner.provider_config.params.max_tokens;
-        let out_tokens = match (explicit, inner.provider_config.protocol) {
+        let explicit = config.params.max_tokens;
+        let out_tokens = match (explicit, config.protocol) {
             (Some(n), _) => Some(n),
-            (None, crate::provider::Protocol::Anthropic) => {
-                Some(inner.max_output(&model, input_tokens))
-            }
+            (None, crate::provider::Protocol::Anthropic) => Some(executor.map_or_else(
+                || inner.max_output(&model, input_tokens),
+                |route| {
+                    clamp_to_window(
+                        route.executor.context_window,
+                        input_tokens,
+                        route.executor.max_output.unwrap_or_else(|| fallback_max_tokens(&model)),
+                    )
+                },
+            )),
             (None, _) => None,
         };
         // 没动档位也没动上限：直接用内核常驻的 provider，不重复造连接
@@ -420,7 +537,7 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
                 .as_ref()
                 .is_none_or(|(m, n, t, _)| *m != model || *n != out_tokens || *t != thinking)
         {
-            let mut config = inner.provider_config.clone();
+            let mut config = config.clone();
             config.model = model.clone();
             config.params.max_tokens = out_tokens;
             // 会话级档位覆盖档案里的那份（工具循环中途开 / 关思考会让 Anthropic 400，
@@ -433,7 +550,7 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         let provider: &dyn ChatProvider = if override_needed {
             turn_provider.as_ref().map(|(_, _, _, p)| p.as_ref()).expect("刚造好")
         } else {
-            inner.provider.as_ref()
+            executor.map_or(inner.provider.as_ref(), |route| route.provider.as_ref())
         };
         let result = provider.stream_chat(&model, &messages, &specs, &stopped, &mut |event| {
             if stopped() {
@@ -442,7 +559,9 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             match event {
                 StreamEvent::Text(t) => {
                     text.push_str(&t);
-                    inner.emit(Some(session), KernelEvent::AgentMessageChunk { text: t });
+                    if objective.is_none() {
+                        inner.emit(Some(session), KernelEvent::AgentMessageChunk { text: t });
+                    }
                 }
                 StreamEvent::Reasoning(t) => {
                     inner.emit(Some(session), KernelEvent::AgentThoughtChunk { text: t })
@@ -463,14 +582,17 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
                 // 超出上下文：压缩一次再重发这一步
                 if !overflow_compacted && claudesktop_core::is_context_overflow(&message) {
                     overflow_compacted = true;
-                    let window = inner.window(&model);
+                    let window = match executor {
+                        Some(route) => route.executor.context_window,
+                        None => inner.window(&model),
+                    };
                     let keep = window.unwrap_or_else(|| compact::estimate_tokens(&messages))
                         * compact::KEEP_PERCENT
                         / 100;
                     match inner.compact(
                         session,
                         flag,
-                        &model,
+                        &inner.model_of(session).unwrap_or_else(|| model.clone()),
                         false,
                         keep,
                         transcript_budget(window),
@@ -506,6 +628,9 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             inner.report_usage(session, u, context);
             measured
         });
+        if objective.is_some() && !outcome.tool_calls.is_empty() && !text.is_empty() {
+            inner.emit(Some(session), KernelEvent::AgentMessageChunk { text: text.clone() });
+        }
         // 回复被输出上限截断（`finish_reason == "length"`）：流式解析器会把半截 JSON 尽量补全成
         // 能过 schema 的参数，`edit_file` 的 `old_string` / `write_file` 的 `content` 可能就是残缺的前半段。
         // 所以这一批调用一个都不执行（不看参数是否合法），全部回错误让模型重发——pi 的
@@ -531,6 +656,9 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             // 界面：每个调用都报一行工具，状态直接是 failed。不走 `start_tool`：截断的参数不该被
             // 解析（`Action::parse` 可能成功），也不该发 diff 预览
             for (call, content) in outcome.tool_calls.iter().zip(&contents) {
+                if routing.is_some() && !orchestrator::allows(&call.function.name) {
+                    continue;
+                }
                 inner.emit(
                     Some(session),
                     KernelEvent::ToolCallStarted {
@@ -574,6 +702,69 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         silent_steps = if text.trim().is_empty() { silent_steps + 1 } else { 0 };
 
         if outcome.tool_calls.is_empty() {
+            if let Some((objective, route)) = objective.zip(routing.as_ref()) {
+                if inner.has_steer(session) && *remaining > 0 {
+                    continue;
+                }
+                if goal_waiting {
+                    stop = "waiting_for_task".into();
+                    break;
+                }
+                if !outcome.completed || stop_reason(outcome.finish_reason.as_deref()) != "end_turn"
+                {
+                    return Steps::Failed("目标还未验收，模型没有返回完整结果。".into());
+                }
+                if *remaining == 0 {
+                    break;
+                }
+                *remaining -= 1;
+                let verdict = route.review(inner, session, objective, &text, &stopped);
+                if stopped() {
+                    return Steps::Stopped;
+                }
+                if inner.has_steer(session) && *remaining > 0 {
+                    continue;
+                }
+                match verdict {
+                    Ok(Verdict::Complete) if !text.trim().is_empty() => {
+                        stop = "end_turn".into();
+                    }
+                    Ok(Verdict::Complete) => {
+                        return Steps::Failed("目标验收没有可交付的结果。".into());
+                    }
+                    Ok(Verdict::Continue { message: next }) => {
+                        repeated_reviews = if previous_candidate.trim() == text.trim() {
+                            repeated_reviews + 1
+                        } else {
+                            0
+                        };
+                        if repeated_reviews >= 2 {
+                            return Steps::Failed(format!(
+                                "目标尚未完成，连续多次没有新的执行进展。\n{next}"
+                            ));
+                        }
+                        let excerpt = &text[..text.floor_char_boundary(12_000)];
+                        guidance = Some(work_guidance(
+                            Some(objective),
+                            &format!("{next}\n\nPrevious candidate:\n{excerpt}"),
+                        ));
+                        previous_candidate = text;
+                        continue;
+                    }
+                    Ok(Verdict::Blocked { message: reason }) => {
+                        text = reason;
+                        stop = "goal_blocked".into();
+                    }
+                    Err(err) => return Steps::Failed(format!("没能验收目标：{err:#}")),
+                }
+                if !inner.commit(session, flag, vec![ChatMessage::new("assistant", text.clone())]) {
+                    return Steps::Stopped;
+                }
+                inner.emit(Some(session), KernelEvent::AgentMessageChunk { text: text.clone() });
+                inner.measure(session, measured_tokens, 0);
+                reply = text;
+                break;
+            }
             reply = text.clone();
             if !text.is_empty()
                 && !inner.commit(session, flag, vec![ChatMessage::new("assistant", text)])
@@ -587,7 +778,7 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
             };
             // 模型这一轮只说完了话，但用户插了话：再跑一步把它当成新的用户消息发出去，
             // 别让输入框已清空的插话落空（步数用尽时才交给 `finish` 明确提示丢掉）
-            let more_steps = step + 1 < inner.max_steps;
+            let more_steps = *remaining > 0;
             let has_input = if child {
                 inner.continue_subagent_for_input(session, more_steps)
             } else {
@@ -602,13 +793,16 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
 
         // 同一步的多个调用执行完（连续的只读调用并行）；assistant 消息和全部结果一起写进历史，
         // 保证 tool_calls 后面总跟着对应的 tool 消息
-        let Some(mut outputs) = inner.run_tools(session, &cwd, &outcome.tool_calls, flag) else {
+        let Some(mut outputs) =
+            inner.run_tools(session, &cwd, &outcome.tool_calls, flag, routing.is_some())
+        else {
             return Steps::Stopped;
         };
         // 用户在提问卡片上选了「自己说」/ 取消：结果写进历史后这一轮就结束
         let child_waits: Vec<_> =
             outputs.iter_mut().filter_map(|o| o.subagent_wait.take()).collect();
         let waiting = !child_waits.is_empty() || outputs.iter().any(|o| o.wait_background);
+        goal_waiting |= objective.is_some() && waiting;
         let halt = outcome
             .tool_calls
             .iter()
@@ -618,6 +812,10 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         // 按单个调用数会把「一步里并行试探几条路径、都不存在」误判成卡住
         if outputs.iter().any(|o| !o.stop_turn) {
             failed_steps = if outputs.iter().any(|o| o.ok) { 0 } else { failed_steps + 1 };
+        }
+        if outputs.iter().any(|o| o.ok) {
+            previous_candidate.clear();
+            repeated_reviews = 0;
         }
         let results: Vec<_> = outcome
             .tool_calls
@@ -641,12 +839,8 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         // - OpenAI 兼容协议：`role: tool` 的 content 只能是字符串，图片另起一条 user 消息；
         // - Anthropic / Responses：本来就能带，留在工具结果里（Responses 会自己拆成 input_image）。
         let mut results = results;
-        let mut image_message = images_as_user_message(
-            &mut results,
-            inner.provider_config.protocol,
-            &model,
-            inner.model_blind_to_images(&model),
-        );
+        let mut image_message =
+            images_as_user_message(&mut results, config.protocol, &model, model_blind);
         let wrote_todo = outcome.tool_calls.iter().any(|c| c.function.name == tools::TODO_WRITE);
         let mut step = Vec::with_capacity(results.len() + 2);
         let unmeasured = results.len();
@@ -665,14 +859,23 @@ pub(crate) fn run_steps(inner: &Inner, session: &str, flag: &Arc<AtomicBool>) ->
         // 工具结果还没被端点数过
         inner.measure(session, measured_tokens, unmeasured);
         inner.count_step(session, wrote_todo);
-        if waiting && !inner.has_steer(session) {
+        if waiting && !inner.has_steer(session) && (!halt || objective.is_none()) {
             stop = "waiting_for_task".into();
             break;
         }
         if halt {
-            stop = "end_turn".into();
+            if goal_waiting {
+                bgtasks::forget_followups(inner.kernel_id, session, Some(flag));
+            }
+            stop = if objective.is_some() { "goal_blocked" } else { "end_turn" }.into();
             break;
         }
+    }
+    if objective.is_some() && stop == "max_turn_requests" {
+        if goal_waiting {
+            bgtasks::forget_followups(inner.kernel_id, session, Some(flag));
+        }
+        return Steps::Failed("已达到本轮模型请求上限，目标尚未验收。".into());
     }
     Steps::Done { stop, reply }
 }

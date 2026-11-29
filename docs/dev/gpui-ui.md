@@ -80,10 +80,13 @@ Tooltip / Switch / Tabs / theme / virtual_list / chart / dock 等 60 余个模�
 - **向用户提问（自研 `ask_user`）**：在 `Inner::run_tool` 开头拦截，不走 `start_tool` / `authorize`——「自动」模式的分类器
   不能替用户答，也不发 `ToolCallStarted`（提问不占工具行）。事件是 `KernelEvent::UserQuestion`，应答走
   `Kernel::resolve_question`；`Inner::pending` 按 `Reply` 分权限 / 提问两种。界面在输入框上沿的提问面板
-  （`composer.rs` 的 `render_question_panel`）：一次一题，点一个选项就进下一题、最后一题选完自动交给模型
-  （没有「就这样」按钮）；「自己说」/「你来定」是面板底边的两个小链接。对话流里只留一行 `ChatItem::Question`
-  （摘要模式也显示，`is_step` 为假），答完那一行写上所选的；`Record::QuestionAnswered` 记答案，`history::rebuild`
-  折成 `[tool] ask_user → …` 一行。选项「自己说」/ 取消用 `ToolOutput::fail_stop` 让这一轮当场结束。
+  （`composer.rs` 的 `render_question_panel`）：一次显示一题，单选点一个就进下一题、最后一题选完自动交给模型；
+  多选（工具参数 `multi_select`）只切换勾选，走底边的「提交」；「自己说」是选项列表最后一项，点中就地把字打进
+  那一行，回车 / 提交都算答案（单选与预设项互斥，多选可以补充在勾选项之外）。多题时顶部是能点的题签
+  （答过的带对勾，切题不清空已选），「你来定」在顶栏尾部。对话流里只留一行 `ChatItem::Question`
+  （摘要模式也显示，`is_step` 为假），答完那一行写上所选的；`Record::QuestionAnswered` 记 `QuestionAnswer::Answers`
+  （每题 `selected` 下标 + `custom` 文本），`history::rebuild` 折成 `[tool] ask_user → …` 一行。
+  自研提问的答案都算正常完成（`ToolOutput::ok`）；只有 ACP 表单取消 / 旧的 `SelfAnswer`、`Cancelled` 用 `fail_stop`。
   子会话没有这个工具；聊天会话有。
 - **Markdown（`TextView`）**：字号、颜色、行高要直接设在 `TextView` 上（它实现了 `Styled`），
   设在外层 div 上不生效。
@@ -240,6 +243,8 @@ Tooltip / Switch / Tabs / theme / virtual_list / chart / dock 等 60 余个模�
   加 `:flow` 走一遍添加 / 移除项目并断言。
 - 托管子会话由父会话行展开，默认收起，重启按持久化的父 ID 归组。项目组预览按主会话计数，状态筛选会在父行下列出命中的子会话。
   完成后保留归档记录，未打开的正文可以后台休眠；从侧栏或任务卡片重看时按需恢复。
+- 右侧概览和「子代理」面板只统计运行中与等待操作的子代理。实时终态沿用主题退出曲线原位淡出，关闭动画时直接移除。
+  续发恢复运行态，历史回放不补播退场，从对话里的子任务卡片仍可打开报告。
 - **侧栏是缓存 view**（`SidebarView`，`.cached()`）：侧栏要显示新状态时，把它并进 `sync_sidebar` 的指纹。
 - **输入框上方的内容区也是缓存 view**（`ContentView`，见 `content.rs`）：`ChatApp` 每次 `cx.notify()` 都让它重画，
   打字时只有输入区重画。所以**只影响输入区的刷新**（补全、发送键、聚焦边框）用 `ChatApp::refresh_composer`，

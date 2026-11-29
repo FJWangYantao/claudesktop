@@ -13,10 +13,10 @@ impl SessionState {
                 &self.memory_global,
             );
         }
-        self.code_sections().into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n")
+        self.code_sections(true).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n")
     }
 
-    pub(crate) fn code_sections(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn code_sections(&self, delegate: bool) -> Vec<(&'static str, String)> {
         let ctx = Context {
             instructions: &self.instructions,
             skills: &self.skills,
@@ -29,6 +29,7 @@ impl SessionState {
             self.restored,
             self.summary.as_deref(),
             self.agent.as_ref(),
+            delegate,
             ctx,
         )
     }
@@ -38,11 +39,11 @@ impl SessionState {
     /// 两条消息按 `\n\n` 拼起来和 [`Self::system_prompt`] 逐字节相同；`anthropic.rs` 把每条
     /// 都当独立 block 并各打一个 `cache_control` 断点，于是压缩、切模式、记忆变化只让后一条
     /// 失效，前面的字节仍然命中提示缓存（见「方案-内核提速.md」阶段 2 B）。
-    pub(crate) fn system_messages(&self) -> Vec<ChatMessage> {
+    pub(crate) fn system_messages(&self, delegate: bool) -> Vec<ChatMessage> {
         if self.kind == SessionKind::Chat {
             return vec![ChatMessage::new("system", self.system_prompt())];
         }
-        prompt_messages(&self.code_sections())
+        prompt_messages(&self.code_sections(delegate))
             .into_iter()
             .map(|text| ChatMessage::new("system", text))
             .collect()
@@ -70,7 +71,7 @@ pub(crate) fn system_prompt(
     agent: Option<&AgentDef>,
     ctx: Context<'_>,
 ) -> String {
-    prompt_sections(cwd, mode, restored, summary, agent, ctx)
+    prompt_sections(cwd, mode, restored, summary, agent, true, ctx)
         .into_iter()
         .map(|(_, text)| text)
         .collect::<Vec<_>>()
@@ -107,6 +108,7 @@ pub(crate) fn prompt_sections(
     restored: bool,
     summary: Option<&str>,
     agent: Option<&AgentDef>,
+    delegate: bool,
     ctx: Context<'_>,
 ) -> Vec<(&'static str, String)> {
     let Context { instructions: project, skills, memory_project, memory_global } = ctx;
@@ -118,8 +120,11 @@ pub(crate) fn prompt_sections(
     } else {
         ""
     };
-    let delegation =
-        if agent.is_none() { format!("{}\n", subagent::DELEGATION) } else { String::new() };
+    let delegation = if agent.is_none() && delegate {
+        format!("{}\n", subagent::DELEGATION)
+    } else {
+        String::new()
+    };
     let questions = if agent.is_none() {
         "When a decision is really the user's (which of two approaches, whether to overwrite \
          something they own, anything irreversible), call `ask_user` with 2-4 concrete options. \

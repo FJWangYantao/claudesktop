@@ -31,10 +31,13 @@
 - **向用户提问（自研 `ask_user`）**：在 `Inner::run_tool` 开头拦截，不走 `start_tool` / `authorize`——「自动」模式的分类器
   不能替用户答，也不发 `ToolCallStarted`（提问不占工具行）。事件是 `KernelEvent::UserQuestion`，应答走
   `Kernel::resolve_question`；`Inner::pending` 按 `Reply` 分权限 / 提问两种。界面在输入框上沿的提问面板
-  （`composer.rs` 的 `render_question_panel`）：一次一题，点一个选项就进下一题、最后一题选完自动交给模型
-  （没有「就这样」按钮）；「自己说」/「你来定」是面板底边的两个小链接。对话流里只留一行 `ChatItem::Question`
-  （摘要模式也显示，`is_step` 为假），答完那一行写上所选的；`Record::QuestionAnswered` 记答案，`history::rebuild`
-  折成 `[tool] ask_user → …` 一行。选项「自己说」/ 取消用 `ToolOutput::fail_stop` 让这一轮当场结束。
+  （`composer.rs` 的 `render_question_panel`）：一次显示一题，单选点一个就进下一题、最后一题选完自动交给模型；
+  多选（工具参数 `multi_select`）只切换勾选，走底边的「提交」；「自己说」是选项列表最后一项，点中就地把字打进
+  那一行，回车 / 提交都算答案（单选与预设项互斥，多选可以补充在勾选项之外）。多题时顶部是能点的题签
+  （答过的带对勾，切题不清空已选），「你来定」在顶栏尾部。对话流里只留一行 `ChatItem::Question`
+  （摘要模式也显示，`is_step` 为假），答完那一行写上所选的；`Record::QuestionAnswered` 记 `QuestionAnswer::Answers`
+  （每题 `selected` 下标 + `custom` 文本），`history::rebuild` 折成 `[tool] ask_user → …` 一行。
+  自研提问的答案都算正常完成（`ToolOutput::ok`）；只有 ACP 表单取消 / 旧的 `SelfAnswer`、`Cancelled` 用 `fail_stop`。
   子会话没有这个工具；聊天会话有。
 
 ## magpie 网关、MCP、插件
@@ -119,6 +122,12 @@
   磁盘搜索逐行扫描，只留短标题和有限命中，遇回退撤销失效命中，跳转等加载完成再定位。
   `has_user_message` 对未加载占位也为真，别把占位误删成空会话。用量由 `usage::build_index` 在后台读
   `usage-cache.json`，复用行缓冲按偏移补扫，末尾半行留待下次；当前格式的 `event` 行按标签跳过。删除会话要换代，迟到的索引结果不能覆盖新轮次。
+
+## 目标与模型编排
+
+- 自研会话用 `/goal <目标>` 启动目标。桌面原样显示输入，日志的 `Record::User.sent` 保存实际送出的目标正文。独立使用目标时，计划、执行和验收都用当前会话模型。
+- 「设置 → 内核 → 编排」开启后，主模型制定计划和验收目标，执行模型沿用主会话的工具循环、权限与检查点。两个模型可来自不同服务商和协议。普通消息只走计划、执行。计划和验收通过独立的无工具请求完成，给执行模型的计划只附到请求副本，子会话工具在编排回合中不可用。
+- 目标回合的候选答复先验收再上屏。验收可以交付、给出下一步或报告需要用户处理的阻塞。计划、执行和验收共用步数上限。后台命令使用原本的续办入口，同批结果就绪后继续目标，保留剩余预算。待续办目标只保留在当前应用进程，超限、网络失败和用户停止会结束本次运行。
 
 ## 休眠、渲染缓存与流式
 

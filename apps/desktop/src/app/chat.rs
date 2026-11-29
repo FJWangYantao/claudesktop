@@ -1393,6 +1393,31 @@ impl ChatApp {
         let first: SharedString =
             questions.first().map(|q| q.question.clone()).unwrap_or_default().into();
         let picked = answer.as_ref().map(|answer| match answer {
+            claudesktop_core::QuestionAnswer::Answers { answers } => {
+                let parts: Vec<String> = questions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, q)| {
+                        let response = answers.get(i)?;
+                        let mut picked: Vec<String> = response
+                            .selected
+                            .iter()
+                            .filter_map(|n| q.options.get(*n))
+                            .map(|option| option.label.clone())
+                            .collect();
+                        if let Some(custom) = response
+                            .custom
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                        {
+                            picked.push(custom.to_string());
+                        }
+                        (!picked.is_empty()).then(|| picked.join("、"))
+                    })
+                    .collect();
+                parts.join("；")
+            }
             claudesktop_core::QuestionAnswer::Choices { choices } => {
                 let parts: Vec<String> = questions
                     .iter()
@@ -2147,6 +2172,40 @@ impl ChatApp {
         cx.notify();
     }
 
+    fn user_bubble(text: &SharedString) -> Div {
+        div()
+            .max_w(relative(0.78))
+            .bg(rgb(USER_BUBBLE))
+            .text_color(rgb(INK))
+            .rounded(COMPOSER_INNER_RADIUS)
+            .px_4()
+            .py_2p5()
+            .text_size(TEXT_BODY)
+            .line_height(LEADING)
+            .child(text.clone())
+    }
+
+    pub(super) fn render_pending_steers(&self, window: &mut Window, cx: &App) -> Option<Div> {
+        let pending = &self.session().pending_steers;
+        if pending.is_empty() {
+            return None;
+        }
+        Some(div().v_flex().gap(STEP_GAP).children(pending.iter().map(|steer| {
+            let block =
+                div().v_flex().items_end().gap_0p5().child(Self::user_bubble(&steer.text)).child(
+                    div()
+                        .h_flex()
+                        .h_5()
+                        .items_center()
+                        .px_2()
+                        .text_size(TEXT_META)
+                        .text_color(rgb(INK_SOFT))
+                        .child("下一步生效"),
+                );
+            motion::entering(block, Some(steer.queued_at), window, cx)
+        })))
+    }
+
     /// 用户消息气泡；悬停时下方淡入「复制 / 编辑 / 回退 / 在另一个内核上重跑」。刚发出的一条从下方淡入升起。
     fn render_user(
         &self,
@@ -2257,22 +2316,7 @@ impl ChatApp {
             );
         }
         // 气泡：有文字才画文本气泡，图片另起一行缩略图（丢了文件就跳过）。
-        let bubble = if text.is_empty() {
-            None
-        } else {
-            Some(
-                div()
-                    .max_w(relative(0.78))
-                    .bg(rgb(USER_BUBBLE))
-                    .text_color(rgb(INK))
-                    .rounded(COMPOSER_INNER_RADIUS)
-                    .px_4()
-                    .py_2p5()
-                    .text_size(TEXT_BODY)
-                    .line_height(LEADING)
-                    .child(text.clone()),
-            )
-        };
+        let bubble = (!text.is_empty()).then(|| Self::user_bubble(text));
         let thumbs = if images.is_empty() {
             None
         } else {

@@ -40,9 +40,10 @@ impl ChatApp {
         }
         let window = match s.kernel {
             // 窗口设置里有就按设置；没有再用端点报告的（无头预览靠这条注入窗口）
-            KernelChoice::Builtin => {
-                self.settings.builtin.context_window(&s.model_label).or(s.context_size)
-            }
+            KernelChoice::Builtin => match self.settings.orchestrator_executor() {
+                Some((profile, model)) => profile.context_window(model),
+                None => self.settings.builtin.context_window(&s.model_label).or(s.context_size),
+            },
             _ => s.context_size,
         };
         Some(usage::context_gauge(s.context_tokens, window))

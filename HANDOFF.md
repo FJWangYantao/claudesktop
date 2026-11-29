@@ -3,6 +3,7 @@
 接新任务前先读这一页；踩到新的坑就往对应小节加一行（是什么现象、为什么、怎么绕开）。
 按主题分节，写完超过一屏就往下归档。
 
+- **右侧子代理卡取活跃状态**（2026-11-29）。`Session::subagents` 同时存历史报告，不能按表里的条目数显示。托管子会话同一轮会发 `SubagentFinished` 和 `ChildSessionClosed`，退场时刻只取第一条，续发清空，重放不写。终态行原位淡出再移除，避免 `Reveal` 在终态初帧把图标裁掉。隐藏窗口验收见 `.claudesktop/bench/subagent-sidebar-20261129/overview-lifecycle.png`。
 - **子会话休眠与续发**（2026-11-29）。子会话 ID 含 `/`，快照文件名须换成单个安全组件。先发布报告，再在工作线程卸载上下文。续发先占运行名额，恢复后才追加指令。桌面快照读取期间，把续发指令与后续事件按顺序回放；父会话回放生命周期事件时，不再对同一子会话重复执行续发或归档。 子会话没有自己的 `TurnEnded`，终态处理须刷出合并中的最后一块正文并关闭日志句柄。 回归覆盖同一父会话连续完成 13 个子任务、恢复第一份上下文、关闭后清理快照。隐藏窗口验证四份报告逐次交付、再续发一次、日志顺序及重启后侧栏展开、收起和重看，见 `.claudesktop/bench/subagent-reclaim-20261129-03/`。
 - 后台命令可能先于发起轮结束。完成快照和 `TurnEnded` 都要尝试领取续办，在内核按会话原子消费；后台结果单独标记轮次，否则统计会覆盖用户刚聊完的那一轮。
 - **Windows 清理远端跟踪引用**（2026-11-29）：沙箱内 Git 连不上本机代理时，授权后运行 `git remote prune origin --dry-run` 核对名单。PowerShell 文本管道的 CRLF 会让 `git update-ref --stdin` 报 `extra input`。核对提交仍可从其他引用找到后，直接用 `git remote prune origin`。
@@ -11,6 +12,7 @@
 
 ## 构建 / 测试
 
+- **并行工作区共用 `D:/t3` 时核对依赖产物**（2026-11-29）。隔离副本的 Clippy 曾读到其他工作区编出的 `QuestionAnswer` 枚举，报源文件里不存在的分支。更新隔离副本 `crates/core/src/lib.rs` 的修改时间强制重编，Clippy 和工作区测试通过。
 - **侧栏无头交互需要先绘制命中区**（2026-11-29）。隐藏窗口发 `WM_MOUSEMOVE`、按下、拖动或松手后，用 `WM_GPUI_FORCE_UPDATE_WINDOW`（`0x405`）推进离屏绘制。展开后根据新位置点「收起」，避免点到新增行。左右卡片展开、收起、拖动落位和重启保序的截图在 `.claudesktop/bench/sidebar-cards-20261129/`。
 - **Codex 沙箱的临时 HTML 可能跨调用不可见**（2026-11-29）。`am render` 回退到带 `#!sandbox` 的 `Temp` 后，下一次命令找不到产物。用 `--no-open -o` 直接写入项目忽略的 `.claudesktop/answer-me-with-html/`，再用产物路径交付。
 - **并行压测的回环请求和进程树采样**（2026-11-29）。控制口有发现文件但 Node 连回环报 `EACCES` 时，检查沙箱网络权限。旧采样按父 PID 递归并缓存一秒，曾在 4 个主会话组误计 237 个进程。`-LiveTree` 每次用 Toolhelp 取进程快照，比较父子进程的创建时间排除过期父 PID，并同时采样主进程线程数。旧结果留档用于排查。
@@ -43,6 +45,7 @@
 - **Windows SDK 的 Lib / Include 曾被掏空，`setup.exe modify --add` 不修**（2026-11-24，已修复）：现象是编译卡在 `LNK1181 无法打开输入文件 kernel32.lib`，`C:\Program Files (x86)\Windows Kits\10\` 只剩 `bin` / `Redist` / `DesignTime`。此时 `vswhere -requires Microsoft.VisualStudio.Component.Windows11SDK.26100` 仍返回安装路径，`modify --add` 6 秒退出 0（组件登记着，MSI 的 `Lib`/`Include` 文件没了）。正确做法是跑 `setup.exe repair --installPath ...\2022\BuildTools --quiet --norestart`：它会先自更新 installer，再在后台进程里重装缺的 MSI；父进程立刻返回，要以 `Get-Process setup` 是否退出为准。修复后 `Windows Kits\10\Lib\10.0.26100.0\um\x64\kernel32.lib` 回来，`cargo check` 通过。
 - **Windows 沙箱里的 exe 可带低完整性标签，离开沙箱双击也不一定恢复**（2026-11-24）：滚轮候选从 Explorer 启动后，进程令牌仍为 `S-1-16-4096`。用该进程的令牌只请求目录的 `FILE_ADD_FILE`，用户目录、桌面、文档和默认会话目录均返回 Windows 错误 5，低完整性的工作区可写。排查导出弹窗和历史不落盘，先核对实际运行的 exe、令牌完整性和目标目录；版本号相同不代表是同一构建。给用户验收时，从发布 ZIP 用资源管理器重新解压到普通用户目录，不复用沙箱解压的 exe，也不改目录权限。
   2026-11-29 再次复现：`dist` 里的 exe 继承低完整性，隔离到同样低完整性的工作区做无头验收会漏掉。交付直跑路径前核对 exe 的完整性标签，并从普通目录启动同一 SHA256 的产物，确认其进程令牌能对真实会话目录请求 `FILE_ADD_FILE`（无需写入用户数据）。
+- **桌面 exe 已打开时，沙箱内 `Get-Process` 可能漏报**（2026-11-29）。在获准的宿主命令里启动 v0.21.0 后，沙箱命令找不到该 PID，但桌面窗口列表仍能看到同一个窗口句柄。先核对桌面窗口或同权限环境里的进程再决定是否重开。
 - **磁盘余量不足时截图构建可能报 `LNK1318: LIMIT (12)`**：本轮临时 PDB 已 503 MiB，删除后普通链接仍失败；
   曾只为截图 exe 加 `cargo rustc … -- -C link-arg=/DEBUG:NONE` 临时通过。清理旧临时 target 释放约 16 GiB 后，
   标准 `cargo build -p claudesktop --features headless-screenshot` 重新通过；最终验收用标准构建，不能用早期绕过结果代替。
@@ -90,6 +93,7 @@
 
 - **隐藏窗口验收退出只关主窗口**（2026-11-16）：同 PID 还拥有平台内部消息窗口，给枚举出的所有窗口都发 `WM_CLOSE`
   会造成退出超时；按 PID + 标题 `claudesktop` 筛选主窗口后通过。复用 `.claudesktop/bench/release-window-driver.ps1` 的筛法，别批量关同进程的 HWND。
+- **v0.21.0 下载包验收**（2026-11-29）。ZIP、内外 exe 和 `SHA256SUMS.txt` 与 GitHub 摘要一致。三对隐藏窗口使用 12 会话 / 577 轮，打开用量后观察 2 秒。v0.20.0 对 v0.21.0 的首帧中位 262.49 → 259.17 ms，CPU 937.50 → 640.63 ms，峰值提交内存 210.00 → 171.75 MiB，均为 0 次模型请求。两版打开用量时走各自的默认范围。复跑见 `.claudesktop/bench/release-v0.21.0/`。Python 驱动的轮次变量用 `pair_index`，避免覆盖窗口坐标换算用的 `round()`。
 - **正式包也要用同一份 exe 验收**：`CLAUDESKTOP_HEADLESS=1` 隐藏窗口、每 250ms 离屏绘制；不用截图 feature 或文件控制入口。
   本机把 GUI 放到 `CreateDesktop` 新建桌面时，进程在 `main` 前以 `0xc0000142` 退出，不能拿它判断业务启动失败；
   验收走隐藏窗口、隔离数据目录和回环模拟端点，按自己创建的 PID 发送窗口消息，不切前台、不移动用户鼠标。
@@ -129,6 +133,20 @@
   git 提交时会按 `eol=lf` 归一，脚本批量改写时才要自己写 LF（见上一条 —— 全程用 Edit/Write）。
 
 ## UI / gpui
+
+- **提问面板（`ask_user`）三项改造**（2026-11-29）：
+  1. 协议层新增 `QuestionAnswer::Answers { answers: Vec<QuestionResponse> }`（每题 `selected: Vec<usize>` + `custom: Option<String>`），
+     「自己说」从「中止本轮」变成正常答案回传；旧的 `Choices` / `SelfAnswer` 变体不能删，历史 `.jsonl` 和休眠快照还在里面对号。
+     `ChatItem::Question` 新增的 `custom_answers` / `custom_selected` / `cursor` 一律 `#[serde(default)]`，漏一个旧快照就加载失败。
+  2. 行内「自己说」输入框是 `ChatApp::question_input`（在 `ChatApp::new` 建一次）：换题靠 `question_input_for` 记住 `(卡片 id, 题号)`
+     再 `set_value` 换成这题自己的草稿。在 `render_question_panel` 里 `cx.new` 会每帧重建，焦点和中文输入法组合态都会丢。
+  3. 面板只在需要显式提交时画底栏（多选 / 选中「自己说」/ ACP 表单），单题单选点完即走；多题用可点的题签切换，
+     切题不清空已选，题数大于 1 也不再显示「第 N/M 题」那行计数。ACP 表单（`QuestionView::id` 有值）不画「自己说」行，
+     它的枚举字段不能提交 schema 外的自由文本。
+     两处容易写错：**多选点第一项不能自动交卷**（否则来不及勾第二项，判定统一在 `ChatItem::question_auto_submits`），
+     底栏按钮叫「下一题」还是「提交」看 `next_open_question` 还有没有别的题空着（先答完后几题再回第一题不能卡在「下一题」上）。
+     「自己说」那一行点输入框只落光标、点左侧图标才切换勾选，删空文本也不反选——否则点一下就把手打的内容和底栏一起弄丢。
+  4. 验收：`CLAUDESKTOP_OPEN=question[:multi|:many|:picked]` 摆出待答卡，截图在 `.claudesktop/bench/question-panel-03/`。
 
 - **概览卡里嵌计划卡会画出双层框**（2026-11-28）：`ChatApp::render_plan` 自己带 `rounded_xl + border + CARD` 外壳和「计划 N/M」标题，`overview_pane` 的 `card_box()` 也有一层，于是同一条计划出现两层边框、两个标题。共用外壳的容器改用 `render_plan_rows`（纯步骤列表，`gap_1` + 每行 `plan_row`），对话流和计划 Pane 仍用 `render_plan`。
 - **改右侧栏默认宽度后老用户看不到变化**（2026-11-28）：`workspace.rs` 启动时优先读 `<数据目录>/layout.json` 里的 `right_dock.size`，存过 460 就不会再跑 `right_dock_w()`。`PANEL_DEFAULT_W` 从 `rems(28.75)`(460px) 收到 `rems(20.)`(320px) 后，验默认值要删 `layout.json` 或走「重置工作区布局」；不要为此升 `persist.rs` 的 `LAYOUT_SCHEMA_VERSION`（会连用户所有分屏和弹出窗存档一起清掉）。
@@ -488,6 +506,13 @@
 
 ## 内核 / 工具
 
+- **`ask_user` 的 `multi_select` 与自定义回答**（2026-11-29）：工具 schema 每道题可以带 `multi_select: true`，
+  用户勾多项、或在「自己说」里手打一句，都作为 `QuestionAnswer::Answers` 正常回给模型（审批走 `ToolOutput::ok`，
+  `history::rebuild` 记 `completed`，不再当作中止本轮）。`question_result` 把每题的选中项与手填文本拼成
+  `- 问题 → 答案`；自动审批分类器的 `UserInput::question_answer` 也要带上这些文字，否则它只看到「已回答」。
+
+- **目标等后台命令时按发起轮领取**（2026-11-29）。命令可以比发起轮先退出。同一发起轮的有效续办一起交回目标，避免第一条命令完成后就提前验收。停下或替换目标后，旧的续办不能领走新目标的预算。计划和验收只读协议无关的文字记录，执行模型的思考签名留在自己的工具请求里。
+
 - **托管子会话是一等会话，老 `Subagent*` 假设会成片失效**（2026-11-28）：`task` 现在发
   `ChildSessionCreated/Prompted/Closed`，子会话事件**直接送到 `父会话/调用 ID`**，再镜像一份
   `for_subagent` 给父会话（父卡片照常完整）。因此：①事件计数类测试要按 session 拆开数
@@ -527,6 +552,13 @@
   `user` 消息（`wire_messages`），OpenAI 兼容端点开头多条 `system` 要合并成一条（`request::WireMessages`，
   vLLM / Ollama 模板只认一条）。界面侧目前只允许插纯文字——`SteerInjected` 不带附件，带图 / 文件插话
   会在气泡和续接历史里缺内容。
+- **待注入的插话只画在虚拟列表末行**（2026-11-30）。提前加 `ChatItem::User` 会截断流式回复和思考，也会提前切轮。
+  内核收下后用 `cx.notify()` 通知正文，末行指纹带待注入文本以重测高度。只在 `SteerInjected` 到达后落成真实气泡。
+  Esc 收回的插话放在普通队列和当前草稿之前，供用户编辑。用回环模拟端点在隐藏窗口验过两个发送入口、流式回复、运行中的
+  PowerShell 命令及停止回填，截图见 `.claudesktop/bench/steer-20261130/`。验收夹具直接用启动时的空会话，避免
+  `hibernate_bench` 的 `open` 在切会话并回收旧空白会话后沿用旧下标。
+- 插话转正后是 `ChatItem::User`，日志仍是 `SteerInjected`。现有回退按 `Record::User` 找切点，插话及其后的
+  消息可能对不上。要支持逐条回退，须一起处理检查点定位、回退折算和历史搜索，并保留旧回退记录的下标语义。
 - **思考强度统一进模型菜单，`modes` 可能只是思考档位**（2026-11-26）：ACP agent 有两条通道——
   原生 `config_options[thought_level]`（走 `session/set_config_option`），和把档位塞进 `session.modes`
   的（pi-acp 的 `off / low / … / xhigh`，只能走 `session/set_mode`）。后者由 `is_thinking_modes`
@@ -889,7 +921,7 @@
 
 ## 模块化 Pane 工作台（dock / 弹出窗 / 终端 / 浏览器）
 
-- **进设置后右侧工作区还在**（2026-11-29，已修复）：设置替换对话正文时，主窗还在独立绘制右侧 Dock。用 `set_hidden_dock` 临时隐藏并停用面板，保留布局文件里的展开状态、宽度和选中项。`CLAUDESKTOP_OPEN=settings` 可无头验收，退出用「返回对话」复核恢复情况。
+- **设置和用量页都临时隐藏右侧工作区**（2026-11-30）：用 `settings_open` 驱动 `set_hidden_dock`，保留布局里的展开状态、宽度和选中项。`settings_navigation_only()` 只控制左侧分类导航，用量页仍显示普通侧栏。`CLAUDESKTOP_OPEN=settings` / `settings:8` 可无头验收，退出后复核右栏恢复情况。
 
 - **gpui-base 的测试目标跑不起来**（2026-11-28）：`cargo check -p gpui-base --all-targets` 报约
   1600 条既有错误（`simulate_next_frame` / `advance_clock` / `HitboxId::placeholder` 这些 API
@@ -1088,3 +1120,20 @@
   发现文件只由持有 pid+token 的实例删除。挂着的 `wait=true` 在退出时拿到 `503`（不是 504），实机已验证。
 - 停止语义：控制接口的 `/stop` 除了停这一轮，还要清 `autoprompt` 和 `queued` 并 `persist_queued`，
   否则停下之后排队的消息 / 自动续跑会自己再跑起来。演示回放实机验证：排队 1 条 → stop 后 `queued` 为 0。
+
+## 侧栏卡片抓手内嵌（2026-11-29）
+
+- **抓手搬进卡片里**：卡片顶部内缘居中一条胶囊（常态 `opacity(0)`，`group_hover("sidebar-card")` 浮现，
+  再悬停抓手本身加宽加深），左右侧栏共用 `sidebar_cards::grip`。抓手外层是全宽绝对定位包装，
+  只负责居中，**不能加 `id` / `occlude`**，否则整条顶带吃掉卡片点击。
+  左侧分组卡因此把内边距从 `py_1` 改成 `pt_2/pb_1`、组头从 `1.875rem` 收到 `1.75rem`，
+  概览栈用 `gap_2p5`、侧栏卡片列表用 `gap_2` 走均匀节奏。折叠成一行（无展开行、无空提示）时底边补回 `pb_2`，
+  否则单行卡片看起来偏下。
+- **抓手胶囊的颜色别用 `LINE_STRONG`**：深色卡底上几乎看不见（实拍放大 4 倍才认出来）。静止用 `INK_SOFT`、
+  悬停用 `INK`，浅色深色都不用按 `is_dark()` 分支。
+- **`v_flex().child(抓手).child(card)` 的老写法要去掉**：抓手现在是卡片子元素，`motion::ReorderSlide`
+  直接收 `card`，否则卡片上方又冒出 18px 的抓手行。
+- **拖拽浮层不要复用 `card()`**：它带 `group("sidebar-card")`，浮层里挂着会跟卡片悬停状态混在一起。
+- **`verify.py` 的 steps 参数在 PowerShell 里传不进去**：`[["move",132,300]]` 的引号会被吞，
+  `json.loads` 报 `Expecting value: line 1 column 3`。要么在 Python 里直接调 `verify.run()`，要么写文件传参。
+  坐标是逻辑像素，脚本自己按 `dpi/96` 换算；截图 PNG 是 `CLAUDESKTOP_SCREENSHOT_SIZE` × dpi 比例（1152x850 → 1728x1275）。

@@ -42,6 +42,36 @@ impl UserInput {
         answer: &QuestionAnswer,
     ) -> Option<Self> {
         let answers = match answer {
+            QuestionAnswer::Answers { answers } if answers.len() == questions.len() => questions
+                .iter()
+                .zip(answers)
+                .map(|(question, response)| {
+                    // 空答案不进分类器上下文：既没有选项也没有自定义文本，没什么可判断的
+                    if response.is_empty() {
+                        return None;
+                    }
+                    let selected = response
+                        .selected
+                        .iter()
+                        .map(|index| {
+                            let option = question.options.get(*index)?;
+                            Some(json!({
+                                "label": option.label,
+                                "description": option.description,
+                            }))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    // 用户自己写的答案同样是模型看不到的输入，按原话说清楚
+                    let custom =
+                        response.custom.as_deref().map(str::trim).filter(|text| !text.is_empty());
+                    Some(json!({
+                        "question": question.question,
+                        "heading": question.header,
+                        "selected_options": selected,
+                        "custom_answer": custom,
+                    }))
+                })
+                .collect::<Option<Vec<_>>>()?,
             QuestionAnswer::Choices { choices } if choices.len() == questions.len() => questions
                 .iter()
                 .zip(choices)
@@ -606,6 +636,38 @@ mod tests {
         let text = user_sections(&[input]).concat();
         assert!(text.contains("Which command?") && text.contains("List the files"), "{text}");
         assert!(!text.contains("opaque-option-id"), "{text}");
+
+        // 自研提问的「自己说」也进分类器上下文：按用户原话，选项只带文案
+        let answer = QuestionAnswer::Answers {
+            answers: vec![claudesktop_core::QuestionResponse {
+                selected: vec![0],
+                custom: Some("顺便清一下缓存".into()),
+            }],
+        };
+        let input = UserInput::question_answer(&questions, &answer).unwrap();
+        let text = user_sections(&[input]).concat();
+        assert!(text.contains("List the files"), "{text}");
+        assert!(text.contains("顺便清一下缓存"), "{text}");
+        assert!(!text.contains("opaque-option-id"), "{text}");
+        // 下标越界或数量对不上就不算已提交
+        for answer in [
+            QuestionAnswer::Answers {
+                answers: vec![claudesktop_core::QuestionResponse {
+                    selected: vec![42],
+                    custom: None,
+                }],
+            },
+            QuestionAnswer::Answers { answers: vec![] },
+            // 空回答（既没选项也没自定义文本）同样不算提交
+            QuestionAnswer::Answers {
+                answers: vec![claudesktop_core::QuestionResponse {
+                    selected: vec![],
+                    custom: Some("  ".into()),
+                }],
+            },
+        ] {
+            assert!(UserInput::question_answer(&questions, &answer).is_none());
+        }
     }
 
     #[test]

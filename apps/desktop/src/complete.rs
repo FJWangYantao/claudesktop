@@ -181,9 +181,24 @@ pub fn command_matches(keyword: &str, label: &str, query: &str) -> bool {
     keyword.to_lowercase().starts_with(&q) || label.to_lowercase().contains(&q)
 }
 
+/// /goal 只占首个完整指令词，后面的多行文字都是目标。
+pub(crate) fn goal_objective(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let (command, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    command.eq_ignore_ascii_case("/goal").then(|| args.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goal_accepts_multiline_objectives_and_requires_the_command_boundary() {
+        assert_eq!(goal_objective("/goal\t  修复错误\n跑测试  "), Some("修复错误\n跑测试"));
+        assert_eq!(goal_objective("/goal "), Some(""));
+        assert_eq!(goal_objective("/goal-status"), None);
+        assert_eq!(goal_objective("解释 /goal"), None);
+    }
 
     #[test]
     fn slash_only_at_start() {

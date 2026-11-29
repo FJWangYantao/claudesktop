@@ -487,17 +487,51 @@ fn task_progress(card: &ToolCard, run: Option<&SubagentRun>) -> String {
     if steps == 0 { doing } else { format!("{doing} · {steps} 次工具调用") }
 }
 
-pub(super) fn task_status(card: &ToolCard, run: Option<&SubagentRun>) -> &'static str {
-    match (card.phase, run.and_then(|run| run.outcome), run.and_then(|run| run.activity)) {
-        (_, Some(SubagentOutcome::Cancelled), _) => "已停止",
-        (ToolPhase::Running, _, Some(SubagentActivity::RequiresAction)) => "等待用户操作",
-        (ToolPhase::Running, _, _) => "进行中",
-        (ToolPhase::Failed, _, _) => "失败",
-        (ToolPhase::Done, Some(SubagentOutcome::Completed), _) => "已完成",
-        (ToolPhase::Done, _, Some(SubagentActivity::Idle)) => "空闲",
-        (ToolPhase::Done, _, Some(SubagentActivity::Unknown)) => "状态未知",
-        (ToolPhase::Done, _, _) => "已完成",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TaskStatus {
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Idle,
+    Unknown,
+}
+
+impl TaskStatus {
+    pub(super) fn new(card: &ToolCard, run: Option<&SubagentRun>) -> Self {
+        match (card.phase, run.and_then(|run| run.outcome), run.and_then(|run| run.activity)) {
+            (_, Some(SubagentOutcome::Completed), _) => Self::Completed,
+            (_, Some(SubagentOutcome::Failed), _) => Self::Failed,
+            (_, Some(SubagentOutcome::Cancelled), _) => Self::Cancelled,
+            (ToolPhase::Running, _, Some(SubagentActivity::RequiresAction)) => Self::Waiting,
+            (ToolPhase::Running, _, _) => Self::Running,
+            (ToolPhase::Failed, _, _) => Self::Failed,
+            (ToolPhase::Done, _, Some(SubagentActivity::Idle)) => Self::Idle,
+            (ToolPhase::Done, _, Some(SubagentActivity::Unknown)) => Self::Unknown,
+            (ToolPhase::Done, _, _) => Self::Completed,
+        }
     }
+
+    pub(super) fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "进行中",
+            Self::Waiting => "等待用户操作",
+            Self::Completed => "已完成",
+            Self::Failed => "失败",
+            Self::Cancelled => "已停止",
+            Self::Idle => "空闲",
+            Self::Unknown => "状态未知",
+        }
+    }
+}
+
+fn task_status(card: &ToolCard, run: Option<&SubagentRun>) -> &'static str {
+    TaskStatus::new(card, run).label()
 }
 
 /// 状态图标：跑着转圈，失败红叉，完成是机器人。

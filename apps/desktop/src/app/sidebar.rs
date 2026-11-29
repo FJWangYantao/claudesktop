@@ -1719,20 +1719,8 @@ impl ChatApp {
                             .gap_0p5()
                             .rounded_r_md()
                             .bg(rgb(SELECTED))
-                            .child(
-                                icon_button(
-                                    "session-split",
-                                    IconAll::PanelRight,
-                                    "在右侧并排打开（Ctrl+点击）",
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_chat_in_pane(i, window, cx);
-                                    },
-                                )),
-                            )
-                            // 托管子会话只读：只留「并排打开」，改名 / 归档 / 删除都不给
+                            // 托管子会话只读：改名 / 归档 / 删除都不给，悬停区为空
+                            // 并排打开用 Ctrl+点击触发（见下方 on_click）
                             .when(!s.is_agent_managed(), |d| {
                                 d.child(
                                     icon_button("session-rename", IconAll::SquarePen, "重命名")

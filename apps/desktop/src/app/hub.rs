@@ -267,6 +267,7 @@ impl super::ChatApp {
             run.items.len().hash(&mut hasher);
             run.outcome.map(|status| status as u8).hash(&mut hasher);
             run.activity.map(|status| status as u8).hash(&mut hasher);
+            run.finished_at.hash(&mut hasher);
         }
         hasher.finish()
     }

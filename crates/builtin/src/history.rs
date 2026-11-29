@@ -323,7 +323,8 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                 if let Some(tool) = assistant.tool(&key) {
                     // 和实时一致（`Inner::ask_user`）：选了 / 让模型定算成功，自己说 / 取消算失败
                     tool.status = match answer {
-                        QuestionAnswer::Choices { .. }
+                        QuestionAnswer::Answers { .. }
+                        | QuestionAnswer::Choices { .. }
                         | QuestionAnswer::ModelDecides
                         | QuestionAnswer::Form { .. } => "completed".into(),
                         QuestionAnswer::SelfAnswer | QuestionAnswer::Cancelled => "failed".into(),
@@ -519,12 +520,27 @@ mod tests {
             asked(2),
             Record::QuestionAnswered { id: 2, answer: QuestionAnswer::SelfAnswer },
             ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
+            Record::user("还是再改"),
+            asked(3),
+            Record::QuestionAnswered {
+                id: 3,
+                answer: QuestionAnswer::Answers {
+                    answers: vec![claudesktop_core::QuestionResponse {
+                        selected: vec![0],
+                        custom: Some("换个说法".into()),
+                    }],
+                },
+            },
+            ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
         ];
         let msgs = rebuild(&records).messages;
         let assistant: Vec<_> =
             msgs.iter().filter(|m| m.role == "assistant").map(|m| m.text().unwrap()).collect();
         assert!(assistant[0].starts_with("[tool] ask_user → completed"), "{assistant:?}");
         assert!(assistant[1].starts_with("[tool] ask_user → failed"), "{assistant:?}");
+        // 自研提问的「自己说」是正常答完，不是中止
+        assert!(assistant[2].starts_with("[tool] ask_user → completed"), "{assistant:?}");
+        assert!(assistant[2].contains("自己说：换个说法"), "{assistant:?}");
     }
 
     #[test]

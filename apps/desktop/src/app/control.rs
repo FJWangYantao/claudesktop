@@ -132,7 +132,7 @@ impl ChatApp {
                     envelope.respond(HttpResponse::error(404, format!("找不到会话 `{id}`")));
                     return;
                 };
-                if !self.stop_session_at(idx, cx) {
+                if self.stop_session_at(idx, cx).is_none() {
                     envelope.respond(HttpResponse::error(409, "托管子会话不能从外部停止"));
                     return;
                 }
@@ -383,6 +383,59 @@ impl ChatApp {
             Some("self_answer") => QuestionAnswer::SelfAnswer,
             Some("model_decides") => QuestionAnswer::ModelDecides,
             Some("cancel") => QuestionAnswer::Cancelled,
+            Some("answers") if req.answers.is_none() => {
+                envelope.respond(HttpResponse::error(400, "action=answers 需要给 answers"));
+                return;
+            }
+            Some("answers") | None if req.answers.is_some() => {
+                let questions = match &self.sessions[idx].transcript[item_idx] {
+                    ChatItem::Question { questions, answer: None, .. } => questions,
+                    _ => {
+                        envelope.respond(HttpResponse::error(409, "提问已经收尾"));
+                        return;
+                    }
+                };
+                let answers = match serde_json::from_value::<Vec<claudesktop_core::QuestionResponse>>(
+                    req.answers.clone().unwrap_or_default(),
+                ) {
+                    Ok(answers) => answers,
+                    Err(err) => {
+                        envelope
+                            .respond(HttpResponse::error(400, format!("answers 格式不对：{err}")));
+                        return;
+                    }
+                };
+                if answers.len() != questions.len() {
+                    envelope.respond(HttpResponse::error(
+                        400,
+                        format!("answers 要给 {} 项（每题一个回答）", questions.len()),
+                    ));
+                    return;
+                }
+                if let Some((i, n)) = questions.iter().enumerate().find_map(|(i, q)| {
+                    answers[i]
+                        .selected
+                        .iter()
+                        .copied()
+                        .find(|n| *n >= q.options.len())
+                        .map(|n| (i, n))
+                }) {
+                    envelope.respond(HttpResponse::error(
+                        400,
+                        format!("第 {} 题的选项下标 {n} 超出范围", i + 1),
+                    ));
+                    return;
+                }
+                // 每题至少要有选中的选项或一句自定义回答，空答案等于没答
+                if let Some(i) = answers.iter().position(|answer| answer.is_empty()) {
+                    envelope.respond(HttpResponse::error(
+                        400,
+                        format!("第 {} 题既没选选项也没有自定义回答", i + 1),
+                    ));
+                    return;
+                }
+                QuestionAnswer::Answers { answers }
+            }
             Some("choices") if req.choices.is_none() => {
                 envelope.respond(HttpResponse::error(400, "action=choices 需要给 choices"));
                 return;
@@ -434,12 +487,15 @@ impl ChatApp {
             Some(other) => {
                 envelope.respond(HttpResponse::error(
                     400,
-                    format!("未知的 action `{other}`（self_answer / model_decides / cancel / choices / form）"),
+                    format!("未知的 action `{other}`（self_answer / model_decides / cancel / answers / choices / form）"),
                 ));
                 return;
             }
             None => {
-                envelope.respond(HttpResponse::error(400, "需要 choices / form / action 之一"));
+                envelope.respond(HttpResponse::error(
+                    400,
+                    "需要 answers / choices / form / action 之一",
+                ));
                 return;
             }
         };
@@ -786,6 +842,9 @@ mod tests {
             multi_picks: Vec::new(),
             text_answers: Vec::new(),
             answered: Vec::new(),
+            custom_answers: Vec::new(),
+            custom_selected: Vec::new(),
+            cursor: 0,
             answer: None,
         });
     }

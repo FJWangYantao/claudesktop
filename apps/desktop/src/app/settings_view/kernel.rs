@@ -15,6 +15,7 @@ impl ChatApp {
             return body.child(self.render_advanced(window, cx));
         }
         body.child(self.render_auto_mode(window, cx))
+            .child(self.render_orchestrator(cx))
             .child(self.render_suggest(cx))
             .child(self.render_memory_options(cx))
             .child(self.render_chat(cx))
@@ -535,6 +536,52 @@ impl ChatApp {
                 .child(note(IconAll::Info, "这些模型发图时被端点拒过，之后附上图会先提醒你换模型"))
                 .child(chips),
         )
+    }
+
+    fn render_orchestrator(&self, cx: &mut Context<Self>) -> Div {
+        let f = &self.settings_form;
+        let enabled = Switch::new("orchestrator-enabled")
+            .small()
+            .checked(f.orchestrator.enabled)
+            .color(rgb(CORAL))
+            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                this.settings_form.orchestrator.enabled = *checked;
+                cx.notify();
+            }));
+        let mut rows = vec![setting_row("启用模型编排", enabled)];
+        if f.orchestrator.enabled {
+            for (id, title, target) in [
+                ("orchestrator-planner", "主模型", ModelMenuTarget::Planner),
+                ("orchestrator-executor", "执行模型", ModelMenuTarget::Executor),
+            ] {
+                let label = target
+                    .current(f)
+                    .and_then(|(i, model)| {
+                        let profile = f.profiles.get(i)?;
+                        let inputs = f.inputs.get(i)?;
+                        let source = profile_title(
+                            profile,
+                            &value(&inputs.name, cx),
+                            &value(&inputs.base_url, cx),
+                        );
+                        Some(SharedString::from(format!("{model} · {source}")))
+                    })
+                    .unwrap_or_else(|| "选择模型".into());
+                rows.push(setting_row(
+                    title,
+                    div().h_flex().min_w_0().child(menu_popover(
+                        id,
+                        Anchor::BottomLeft,
+                        rems(20.),
+                        &cx.entity(),
+                        &self.menu_focus,
+                        MenuChip::new(IconAll::Bot, label).filled().shrink(),
+                        move |app, handle, popover| model_choice_menu(app, handle, popover, target),
+                    )),
+                ));
+            }
+        }
+        section("编排", None, compact_setting_group(rows)).gap_2()
     }
 
     /// 输入补全：两个独立的开关 + 用哪个模型。每次都是一次请求，所以默认关、推荐另填小模型。

@@ -74,7 +74,9 @@
   `/permission`、`/question` 代答。审批选项按 `option_id`（`pending_permission.options[].option_id`）
   或 `kind`（`allow_once` / `allow_always` / `reject_once` / `reject_always`）挑；
   `cancel: true` 表示取消。提问的 `action` 取 `self_answer` / `model_decides` / `cancel`，
-  或给 `choices`（每题一个选项下标，长度必须等于题数、下标不能越界）/ `form`（ACP 表单字段）。
+  或给 `answers`（每题一个 `{ selected: [下标…], custom: "自己说的文本" }`，长度必须等于题数、
+  下标不能越界、每题至少要有选项或一句自定义文本；多选题就靠 `selected` 给多个下标）、
+  `choices`（旧写法，每题一个选项下标）/ `form`（ACP 表单字段）。
 - 自研内核运行中收到 `/stop` 时，停止当前轮及它发起的子任务和等待，先前轮次的后台任务可以继续送回结果。主会话空闲时收到 `/stop`，会停止仍在运行的子任务并清除尚未领取的子任务续办。
 - 应用退出时挂着的 `wait=true` 回 `503`（不是超时）；同时在处理的连接上限 64，超出直接 `503`。
 

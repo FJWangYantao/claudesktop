@@ -455,9 +455,9 @@ impl Inner {
         }
         let (content, summary) = tools::question_result(&questions, &answer);
         match answer {
-            QuestionAnswer::Choices { .. } | QuestionAnswer::Form { .. } => {
-                ToolOutput::ok(content, summary)
-            }
+            QuestionAnswer::Answers { .. }
+            | QuestionAnswer::Choices { .. }
+            | QuestionAnswer::Form { .. } => ToolOutput::ok(content, summary),
             // 「你来定」：模型自己挑一个继续，结果照常回给它
             QuestionAnswer::ModelDecides => ToolOutput::ok(content, summary),
             // 「自己说」/ 取消：这一轮停在这里，等用户下一条消息

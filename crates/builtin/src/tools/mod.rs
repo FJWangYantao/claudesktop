@@ -888,6 +888,10 @@ fn ask_user_params() -> Value {
                                 },
                                 "required": ["label"]
                             }
+                        },
+                        "multi_select": {
+                            "type": "boolean",
+                            "description": "Set true when the user may pick several options (or write their own)"
                         }
                     },
                     "required": ["question", "options"]
@@ -914,6 +918,9 @@ struct AskUserQuestion {
     #[serde(default)]
     header: Option<String>,
     options: Vec<AskUserOption>,
+    /// 允许多选（用户也可以只写自己的答案）
+    #[serde(default)]
+    multi_select: bool,
 }
 
 #[derive(Deserialize)]
@@ -965,15 +972,66 @@ pub fn parse_questions(arguments: &str) -> Result<Vec<QuestionView>, String> {
             question: q.question.trim().to_string(),
             header: q.header.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()),
             options,
+            multi_select: q.multi_select,
             ..Default::default()
         });
     }
     Ok(out)
 }
 
+/// 一题的答案文案：选中的选项加上「自己说」填的内容。
+/// 返回 `(回给模型的正文, 卡片摘要里的写法)`。
+fn response_answer(
+    question: &QuestionView,
+    response: &claudesktop_core::QuestionResponse,
+) -> Option<(String, String)> {
+    let labels: Vec<&str> = response
+        .selected
+        .iter()
+        .filter_map(|index| question.options.get(*index))
+        .map(|option| option.label.as_str())
+        .collect();
+    let custom = response.custom.as_deref().map(str::trim).filter(|text| !text.is_empty());
+    match (labels.is_empty(), custom) {
+        (true, None) => None,
+        (true, Some(custom)) => Some((custom.to_string(), custom.to_string())),
+        (false, None) => {
+            let text = labels.join(", ");
+            Some((text.clone(), labels.join("、")))
+        }
+        (false, Some(custom)) => Some((
+            format!("{} (the user also said: {custom})", labels.join(", ")),
+            format!("{}、自己说：{custom}", labels.join("、")),
+        )),
+    }
+}
+
 /// 用户答完回给模型的内容和卡片摘要（中文）。
 pub fn question_result(questions: &[QuestionView], answer: &QuestionAnswer) -> (String, String) {
     match answer {
+        QuestionAnswer::Answers { answers } => {
+            let mut lines = vec!["The user answered:".to_string()];
+            let mut picked = Vec::new();
+            for (i, question) in questions.iter().enumerate() {
+                let Some(response) = answers.get(i) else {
+                    continue;
+                };
+                let Some((content, summary)) = response_answer(question, response) else {
+                    continue;
+                };
+                lines.push(format!("- {} → {}", question.question, content));
+                picked.push(format!("{} → {}", question.question, summary));
+            }
+            if picked.is_empty() {
+                return (
+                    "The user did not pick an option. Ask again only if it really matters, otherwise \
+                     make a reasonable assumption and say so."
+                        .into(),
+                    "问了一下（没选）".into(),
+                );
+            }
+            (lines.join("\n"), format!("问了一下：{}", picked.join("；")))
+        }
         QuestionAnswer::Choices { choices } => {
             let mut lines = vec!["The user answered:".to_string()];
             let mut picked = Vec::new();
@@ -1554,6 +1612,45 @@ mod tests {
         let (content, summary) = question_result(&questions, &QuestionAnswer::Cancelled);
         assert!(content.contains("Cancelled by the user"));
         assert!(summary.contains("未回答"));
+    }
+
+    #[test]
+    fn ask_user_multi_select_and_custom_text_round_trip() {
+        let questions = parse_questions(
+            r#"{"questions":[{"question":"改哪几块？","multi_select":true,"options":[{"label":"内核"},{"label":"界面"},{"label":"文档"}]},{"question":"怎么发？","options":[{"label":"直接推"},{"label":"开 PR"}]}]}"#,
+        )
+        .unwrap();
+        assert!(questions[0].multi_select);
+        assert!(!questions[1].multi_select);
+        // 多选 + 自己说；单选只剩自己说
+        let answer = QuestionAnswer::Answers {
+            answers: vec![
+                claudesktop_core::QuestionResponse {
+                    selected: vec![0, 2],
+                    custom: Some("顺手补测试".into()),
+                },
+                claudesktop_core::QuestionResponse {
+                    selected: vec![],
+                    custom: Some("先别发".into()),
+                },
+            ],
+        };
+        let (content, summary) = question_result(&questions, &answer);
+        assert!(content.contains("内核, 文档 (the user also said: 顺手补测试)"), "{content}");
+        assert!(content.contains("怎么发？ → 先别发"), "{content}");
+        assert_eq!(
+            summary,
+            "问了一下：改哪几块？ → 内核、文档、自己说：顺手补测试；怎么发？ → 先别发"
+        );
+        // 一项都没选时按「没选」处理
+        let empty = QuestionAnswer::Answers {
+            answers: vec![
+                claudesktop_core::QuestionResponse::default(),
+                claudesktop_core::QuestionResponse::default(),
+            ],
+        };
+        let (_, summary) = question_result(&questions, &empty);
+        assert_eq!(summary, "问了一下（没选）");
     }
 
     #[test]

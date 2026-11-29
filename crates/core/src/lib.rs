@@ -288,11 +288,31 @@ impl Default for QuestionView {
     }
 }
 
+/// 单题的应答：选了哪些预设项，外加「自己说」填的内容。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionResponse {
+    /// 选中的预设选项下标（单选 0～1 个，多选 0～N 个）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<usize>,
+    /// 「自己说」填的文本（没填 = None）；多选时可以补充在预设项之外
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
+}
+
+impl QuestionResponse {
+    /// 这题到底答了什么：有预设项，或者有一段非空的自定义文本。
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty() && self.custom.as_deref().is_none_or(|text| text.trim().is_empty())
+    }
+}
+
 /// 用户对一次 [`KernelEvent::UserQuestion`] 的应答。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestionAnswer {
-    /// 每题选中的选项下标（和 `questions` 一一对应）
+    /// 每题选中 / 自己说的答案（和 `questions` 一一对应，单选、多选、自定义文本都在这里）
+    Answers { answers: Vec<QuestionResponse> },
+    /// 老版本每题只选一个下标（保留用于读旧日志）
     Choices { choices: Vec<usize> },
     /// 「自己说」：这一轮停在这里，下一条用户消息就是答案
     SelfAnswer,
@@ -307,12 +327,13 @@ pub enum QuestionAnswer {
 impl QuestionAnswer {
     /// 是不是真的选了（重放时据此决定卡片还点不点得动）
     pub fn is_choices(&self) -> bool {
-        matches!(self, Self::Choices { .. } | Self::Form { .. })
+        matches!(self, Self::Answers { .. } | Self::Choices { .. } | Self::Form { .. })
     }
 
     /// 卡片答完那一行的中文说明（`None` = 还没答）
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Answers { .. } => "已答",
             Self::Choices { .. } => "已选",
             Self::SelfAnswer => "自己说",
             Self::ModelDecides => "让模型自己定",
@@ -1136,6 +1157,15 @@ pub trait Kernel: Send + Sync {
     }
     /// 向某会话发送一轮用户消息（文本 + 可选图片）；返回仅代表「已投递」。
     fn send_prompt(&self, session: &str, prompt: UserPrompt) -> anyhow::Result<()>;
+    /// 在同一会话推进目标，直到验收通过、遇到阻塞或用户停止。
+    fn send_goal(
+        &self,
+        _session: &str,
+        _prompt: UserPrompt,
+        _objective: String,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("当前内核不支持 /goal")
+    }
     /// 请求取消某会话的当前轮（尽力而为）。
     fn cancel(&self, session: &str) -> anyhow::Result<()>;
     /// 当前是否允许单独停止这个子任务。

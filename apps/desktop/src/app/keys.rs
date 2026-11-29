@@ -255,8 +255,13 @@ impl ChatApp {
             && let Some(idx) = self.session().pending_question()
         {
             let active = self.active;
+            let q = self.session().question_cursor(idx);
             self.sessions[active].pick_question_key(idx, n);
-            if self.sessions[active].question_choices(idx).is_some() {
+            self.sync_question_input(idx, window, cx);
+            // 多选和 ACP 表单要显式点「提交」，数字键只负责勾上
+            if q.is_some_and(|q| self.question_auto_submits(idx, q))
+                && self.sessions[active].question_answers(idx).is_some()
+            {
                 self.submit_question(idx, cx);
             } else {
                 cx.notify();

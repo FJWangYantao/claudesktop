@@ -13,7 +13,7 @@ use claudesktop_core::Kernel;
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::base::PopoverState;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::Textarea;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
@@ -995,20 +995,36 @@ impl ChatApp {
             )
     }
 
-    /// 输入框正上方的提问面板（`ask_user`）：一次只问一题，点一个选项就走到下一题，
-    /// 最后一题选完直接交给模型——所以没有「就这样」那一排按钮。
+    /// 输入框正上方的提问面板（`ask_user`）：一次只显示一题，单选点一个就前进，
+    /// 多选和「自己说」走底边的提交按钮；多题时顶部是能点的题签。
     /// 和补全面板一样按输入框上沿量到的位置限高，窗口矮 / 字号大时在面板里滚。
-    fn render_question_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_question_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.session().auth.is_some() {
             return Some(self.render_auth_panel(cx));
         }
         let item_idx = self.session().pending_question()?;
-        let crate::model::ChatItem::Question { questions, picks, multi_picks, .. } =
-            &self.session().transcript[item_idx]
+        let crate::model::ChatItem::Question {
+            id,
+            questions,
+            picks,
+            multi_picks,
+            custom_answers,
+            custom_selected,
+            ..
+        } = &self.session().transcript[item_idx]
         else {
             return None;
         };
         let cursor = self.session().question_cursor(item_idx)?;
+        let question_key = (self.session().token, *id, cursor);
+        // 换会话或切题时，把行内输入框换成当前问题的草稿。
+        if self.question_input_for.get() != Some(question_key) {
+            let text = custom_answers.get(cursor).cloned().unwrap_or_default();
+            self.question_input_for.set(Some(question_key));
+            if self.question_input.read(cx).value().as_ref() != text.as_str() {
+                self.question_input.update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        }
         let question = questions.get(cursor)?;
         let multi = question.multi_select;
         let freeform = matches!(
@@ -1020,6 +1036,7 @@ impl ChatApp {
         let total = questions.len();
         let last = cursor + 1 >= total;
         let is_form = questions.iter().any(|question| question.id.is_some());
+        let custom = custom_selected.get(cursor).copied().unwrap_or(false);
         let rem = window.rem_size();
         let max_h = self.composer_top.get().map(|top| {
             let gap = rems(1.).to_pixels(rem);
@@ -1027,6 +1044,16 @@ impl ChatApp {
             let above = rems(0.375).to_pixels(rem);
             (top - chrome - gap - above).max(rems(6.).to_pixels(rem))
         });
+        // 单选是圆圈，多选是方框：一眼看出这题能不能多勾
+        let mark = |selected: bool| {
+            if multi {
+                if selected { IconAll::Check } else { IconAll::Square }
+            } else if selected {
+                IconAll::CircleDot
+            } else {
+                IconAll::Circle
+            }
+        };
 
         let header = div()
             .h_flex()
@@ -1047,32 +1074,68 @@ impl ChatApp {
                     .text_color(rgb(INK_SOFT))
                     .child(question.header.clone().unwrap_or_else(|| "需要你定一下".to_string())),
             )
+            // 不选任何一个、让模型自己合理假设：弱按钮，一直在顶栏尾
             .child(
                 div()
+                    .id("question-model")
                     .flex_shrink_0()
+                    .px_1()
+                    .rounded_md()
+                    .cursor_pointer()
                     .text_size(TEXT_META)
                     .text_color(rgb(INK_SOFT))
-                    .font_features(tabular_nums())
-                    .child(format!("第 {}/{} 题", cursor + 1, total)),
-            )
-            .when(cursor > 0, |d| {
-                d.child(
+                    .hover(|d| d.bg(rgb(HOVER)).text_color(rgb(INK)))
+                    .child("你来定")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.answer_question(
+                            item_idx,
+                            claudesktop_core::QuestionAnswer::ModelDecides,
+                            cx,
+                        );
+                    })),
+            );
+
+        // 多题：一行能点的题签，答过的带对勾；切题不清空已经选好的内容
+        let tabs = (total > 1).then(|| {
+            let mut row = div().h_flex().items_center().gap_1().px_2p5().pb_1().min_w_0();
+            for (q, item) in questions.iter().enumerate() {
+                let done = self.session().transcript[item_idx].question_filled(q);
+                let active = q == cursor;
+                let label: SharedString =
+                    item.header.clone().unwrap_or_else(|| format!("第 {} 题", q + 1)).into();
+                row = row.child(
                     div()
-                        .id("question-back")
+                        .id(("question-tab", q))
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
                         .flex_shrink_0()
                         .px_1p5()
                         .py_0p5()
                         .rounded_md()
                         .cursor_pointer()
+                        .when(active, |d| d.bg(rgb(SELECTED)))
+                        .hover(|d| d.bg(rgb(HOVER)))
                         .text_size(TEXT_META)
-                        .text_color(rgb(INK_SOFT))
-                        .hover(|d| d.bg(rgb(HOVER)).text_color(rgb(INK)))
-                        .child("上一题")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.back_question(item_idx, cx);
+                        .text_color(rgb(if active { INK } else { INK_SOFT }))
+                        .when(done, |d| {
+                            d.child(Icon::new(IconAll::Check).size_3().text_color(rgb(GREEN)))
+                        })
+                        .child(
+                            div()
+                                .max_w(rems(9.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_question(item_idx, q, window, cx);
                         })),
-                )
-            });
+                );
+            }
+            row
+        });
 
         let prompt = div()
             .px_2p5()
@@ -1093,98 +1156,126 @@ impl ChatApp {
             } else {
                 picks.get(cursor) == Some(&Some(o))
             };
-            rows =
-                rows.child(
-                    div()
-                        .id(("question-option", o))
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(HOVER)))
-                        .when_some(key.map(Self::key_text), |d, key| d.aria_keyshortcuts(key))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pick_question(item_idx, cursor, o, cx);
-                        }))
-                        .child(
-                            Icon::new(if selected { IconAll::Check } else { IconAll::Circle })
-                                .size_3p5()
-                                .flex_shrink_0()
-                                .text_color(rgb(if selected { CORAL } else { INK_FAINT })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_size(TEXT_BODY)
-                                        .text_color(rgb(INK))
-                                        .child(option.label.clone()),
-                                )
-                                .children(option.description.clone().map(|d| {
-                                    div().text_size(TEXT_META).text_color(rgb(INK_SOFT)).child(d)
-                                })),
-                        )
-                        .children(key.map(|key| {
-                            div().flex_shrink_0().child(Self::kbd(key).appearance(false))
-                        })),
-                );
+            rows = rows.child(
+                div()
+                    .id(("question-option", o))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(rgb(SELECTED)))
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .when_some(key.map(Self::key_text), |d, key| d.aria_keyshortcuts(key))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_question(item_idx, cursor, o, window, cx);
+                    }))
+                    .child(
+                        Icon::new(mark(selected))
+                            .size_3p5()
+                            .flex_shrink_0()
+                            .text_color(rgb(if selected { CORAL } else { INK_FAINT })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(TEXT_BODY)
+                                    .text_color(rgb(INK))
+                                    .child(option.label.clone()),
+                            )
+                            .children(option.description.clone().map(|d| {
+                                div().text_size(TEXT_META).text_color(rgb(INK_SOFT)).child(d)
+                            })),
+                    ),
+            );
         }
 
-        // 底边一句提示 + 两个退路（不再是一排按钮）
-        let link = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .flex_shrink_0()
-                .rounded_md()
-                .px_1()
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(HOVER)).text_color(rgb(INK)))
-                .child(label)
-        };
-        let footer = div()
-            .h_flex()
-            .items_center()
-            .gap_3()
-            .px_2p5()
-            .pt_1()
-            .pb_1p5()
-            .text_size(TEXT_META)
-            .text_color(rgb(INK_SOFT))
-            .child(div().flex_1().min_w_0().child(if freeform {
-                "在下方输入回答，回车提交"
-            } else if multi {
-                "选完点提交"
-            } else if last {
-                "选一个就交给模型"
+        // 「自己说」是列表最后一项：点这一行就选中并把光标放进去，点左边图标可以取消勾选
+        // （多选时它和勾上的项共存，单选时它替代预设项）。
+        // ACP 表单的枚举字段不能提交 schema 之外的自由文本，所以那里不画。
+        if !is_form && !freeform {
+            rows = rows.child(
+                div()
+                    .id("question-custom")
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_text()
+                    .when(custom, |d| d.bg(rgb(SELECTED)))
+                    .hover(|d| d.bg(rgb(HOVER)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus_custom_question(item_idx, cursor, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .id("question-custom-mark")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_custom_question(item_idx, cursor, window, cx);
+                            }))
+                            .child(Icon::new(mark(custom)).size_3p5().text_color(rgb(if custom {
+                                CORAL
+                            } else {
+                                INK_FAINT
+                            }))),
+                    )
+                    .child(div().flex_1().min_w_0().child(
+                        Input::new(&self.question_input).appearance(false).bordered(false).small(),
+                    )),
+            );
+        }
+
+        // 底栏只在需要显式提交时才出现：多选、选中「自己说」、ACP 表单（自由文本题提示答案打在
+        // 下面主输入框里）。单题单选点完即走，卡片上没有按钮也没有解释句。
+        // 按钮叫「下一题」还是「提交」看还有没有别的题空着：先答了第 2、3 题再回第 1 题多选时，
+        // 全都答完就该是「提交」，不能卡在跳到自己的「下一题」上。
+        let has_other_open =
+            self.session().transcript[item_idx].next_open_question(cursor) != cursor;
+        let needs_submit = multi || custom || (is_form && !freeform && last);
+        let footer = (needs_submit || freeform).then(|| {
+            let mut row = div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .pt_0p5()
+                .pb_1p5()
+                .text_size(TEXT_META)
+                .text_color(rgb(INK_SOFT));
+            if freeform {
+                // ACP 文本 / 数字字段：答案打在下方主输入框里
+                row = row.child(div().flex_1().min_w_0().child("在下方输入回答"));
             } else {
-                "选一个继续下一题"
-            }))
-            .when(multi || (is_form && !freeform && last), |d| {
-                d.child(link("question-submit", if last { "提交" } else { "继续" }).on_click(
-                    cx.listener(move |this, _, _, cx| this.submit_question(item_idx, cx)),
-                ))
-            })
-            .child(link("question-self", "自己说").on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.self_answer_question(item_idx, window, cx);
-                },
-            )))
-            .child(link("question-model", "你来定").on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.answer_question(
-                        item_idx,
-                        claudesktop_core::QuestionAnswer::ModelDecides,
-                        cx,
-                    );
-                },
-            )));
+                row = row.child(div().flex_1()).child(
+                    Self::text_button(
+                        ("question-submit", item_idx),
+                        if has_other_open { "下一题" } else { "提交" },
+                        true,
+                    )
+                    .small()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if has_other_open {
+                            this.next_question(item_idx, window, cx);
+                        } else {
+                            this.submit_question(item_idx, cx);
+                        }
+                    })),
+                );
+            }
+            row
+        });
 
         Some(
             div()
@@ -1198,9 +1289,10 @@ impl ChatApp {
                 .bg(rgb(CARD))
                 .shadow(float_shadow())
                 .child(header)
+                .children(tabs)
                 .child(prompt)
                 .child(rows)
-                .child(footer),
+                .children(footer),
         )
     }
 }

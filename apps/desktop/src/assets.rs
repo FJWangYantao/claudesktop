@@ -61,6 +61,27 @@ pub fn provider_logo_path(id: &str) -> Option<&'static str> {
     PROVIDER_LOGOS.iter().find(|(name, _, _)| *name == id).map(|(_, path, _)| *path)
 }
 
+const SIDEBAR_ICONS: &[(&str, &str, &[u8])] = &[
+    ("mcp", "sidebar-icons/mcp.svg", include_bytes!("../assets/icons/mcp.svg")),
+    ("skills", "sidebar-icons/skills.svg", include_bytes!("../assets/icons/skills.svg")),
+    (
+        "skill-item",
+        "sidebar-icons/skill-item.svg",
+        include_bytes!("../assets/icons/skill-item.svg"),
+    ),
+    ("skill-cmd", "sidebar-icons/skill-cmd.svg", include_bytes!("../assets/icons/skill-cmd.svg")),
+    ("branch", "sidebar-icons/branch.svg", include_bytes!("../assets/icons/branch.svg")),
+    ("task", "sidebar-icons/task.svg", include_bytes!("../assets/icons/task.svg")),
+    ("workspace", "sidebar-icons/workspace.svg", include_bytes!("../assets/icons/workspace.svg")),
+    ("plan", "sidebar-icons/plan.svg", include_bytes!("../assets/icons/plan.svg")),
+    ("outputs", "sidebar-icons/outputs.svg", include_bytes!("../assets/icons/outputs.svg")),
+    ("subagent", "sidebar-icons/subagent.svg", include_bytes!("../assets/icons/subagent.svg")),
+];
+
+pub fn sidebar_icon_path(id: &str) -> Option<&'static str> {
+    SIDEBAR_ICONS.iter().find(|(name, _, _)| *name == id).map(|(_, path, _)| *path)
+}
+
 pub fn provider_logo_for_url(base_url: &str) -> Option<&'static str> {
     let url = base_url.to_ascii_lowercase();
     [
@@ -231,6 +252,9 @@ impl AssetSource for Assets {
         if let Some((_, _, bytes)) = PROVIDER_LOGOS.iter().find(|(_, name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        if let Some((_, _, bytes)) = SIDEBAR_ICONS.iter().find(|(_, name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         for prefix in [MATH_PREFIX, IMAGE_PREFIX] {
             if let Some(rest) = path.strip_prefix(prefix) {
                 let mut reg = registry().lock().unwrap();
@@ -265,6 +289,9 @@ impl AssetSource for Assets {
         }
         if path.trim_end_matches('/') == "providers" {
             return Ok(PROVIDER_LOGOS.iter().map(|(_, name, _)| (*name).into()).collect());
+        }
+        if path.trim_end_matches('/') == "sidebar-icons" {
+            return Ok(SIDEBAR_ICONS.iter().map(|(_, name, _)| (*name).into()).collect());
         }
         let math = path.starts_with(MATH_PREFIX) || path.trim_end_matches('/') == "math";
         let image = path.starts_with(IMAGE_PREFIX) || path.trim_end_matches('/') == "remote";
@@ -384,6 +411,21 @@ pub(crate) mod tests {
             assert!(Assets.load(path).unwrap().is_some(), "{path}");
         }
         assert_eq!(provider_logo_for_url("https://api.example.com/v1"), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn sidebar_icons_load_and_list() {
+        let listed = Assets.list("sidebar-icons").unwrap();
+        assert_eq!(listed.len(), SIDEBAR_ICONS.len());
+        for (id, expected_path, _) in SIDEBAR_ICONS {
+            let path = sidebar_icon_path(id).expect(id);
+            assert_eq!(path, *expected_path);
+            let bytes = Assets.load(path).unwrap().expect(path);
+            let text = std::str::from_utf8(&bytes).expect("valid utf8 svg");
+            assert!(text.trim_start().starts_with("<svg"), "{path}");
+            assert!(listed.iter().any(|entry| entry.as_ref() == path), "{path}");
+        }
+        assert_eq!(sidebar_icon_path("nonexistent"), None);
     }
 
     #[core::prelude::v1::test]

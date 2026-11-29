@@ -3,10 +3,11 @@
 //! 1. **常驻概览卡**：当前分支 + 文件改动汇总（点进 `改动`）+ 上下文用量（点进 `用量`）；
 //! 2. **计划卡**（仅本会话有计划时出现）：步骤清单，点标题进独立 `计划` Pane；
 //! 3. **Outputs 卡**（仅本会话有改动文件时出现）：改过的文件清单，点任一行直达该文件 Diff；
-//! 4. **子代理卡**（仅有子代理时出现）：运行中 / 已完成的子任务列表，点任一行看详情；
+//! 4. **子代理卡**（有活跃子代理时出现）：点任一行看详情；
 //! 5. **MCP 连接卡**：已配置的 MCP 服务器与实时连接状态，点进设置页「MCP」管理；
 //! 6. **Skills 卡**：已启用插件与当前内核提供的 Skills / 斜杠指令，点开预览或填入输入框。
 
+use super::subagent_pane::{sidebar_subagents, sidebar_task_status};
 use super::{ClaudesktopPane, PaneKind};
 use crate::app::hub::HubEvent;
 use crate::app::menu::diff_stat;
@@ -465,23 +466,12 @@ impl ChatApp {
             card_box().child(head).child(list)
         });
 
-        // ---------- 卡 4：子代理卡（有子代理才长出来） ----------
-        let mut subagents: Vec<(String, SharedString, SharedString, Option<String>)> = s
-            .subagents
-            .iter()
-            .map(|(id, run)| {
-                let running = s
-                    .subagent_card(id)
-                    .is_some_and(|c| c.phase == crate::model::ToolPhase::Running);
-                let tokens =
-                    crate::app::subagent_view::task_token_meta(run, running).map(|(l, _)| l);
-                (id.clone(), run.agent.clone(), run.prompt.clone(), tokens)
-            })
-            .collect();
+        // ---------- 卡 4：子代理 ----------
+        let subagents = sidebar_subagents(s, window, cx);
         let agent_commands: Vec<String> =
             s.available_commands.iter().map(|c| c.name.clone()).collect();
-        subagents.sort_by(|a, b| a.0.cmp(&b.0));
         let subagent_card = (!subagents.is_empty()).then(|| {
+            let active = subagents.iter().filter(|row| row.status.is_active()).count();
             let head = card_action_row("overview-subagent-card")
                 .child(
                     div()
@@ -507,7 +497,7 @@ impl ChatApp {
                         .text_size(TEXT_META)
                         .text_color(rgb(INK_SOFT))
                         .font_features(tabular_nums())
-                        .child(subagents.len().to_string())
+                        .when(active > 0, |d| d.child(active.to_string()))
                         .child(
                             Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)),
                         ),
@@ -521,56 +511,49 @@ impl ChatApp {
                 |range, cx| {
                     let mut list = div().v_flex().gap_0p5();
                     for ix in range {
-                        let (id, agent, prompt, tokens) = subagents[ix].clone();
-                        let row = card_action_row(("overview-subagent-row", ix))
+                        let entry = &subagents[ix];
+                        let task = entry.id.to_owned();
+                        let id = ElementId::Name(
+                            format!("overview-subagent-row-{}-{task}", s.token).into(),
+                        );
+                        let title = if !entry.run.prompt.is_empty() {
+                            entry.run.prompt.clone()
+                        } else if !entry.card.arg.is_empty() {
+                            entry.card.arg.clone()
+                        } else {
+                            "子代理".into()
+                        };
+                        let tokens = crate::app::subagent_view::task_token_meta(
+                            entry.run,
+                            entry.status.is_active(),
+                        );
+                        let tip = match tokens {
+                            Some((label, _)) => format!("{title}\n{label}"),
+                            None => title.to_string(),
+                        };
+                        let row = card_action_row(id)
+                            .opacity(entry.opacity)
+                            .tooltip(move |window, cx| {
+                                super::super::chat::text_tip(&tip, window, cx)
+                            })
                             .child(
                                 div()
-                                    .h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(TEXT_META)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(INK))
-                                            .child(if agent.is_empty() {
-                                                "子代理".into()
-                                            } else {
-                                                agent
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .text_size(TEXT_META)
-                                            .text_color(rgb(INK_SOFT))
-                                            .child(prompt),
-                                    ),
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(TEXT_META)
+                                    .child(title),
                             )
-                            .when_some(tokens, |d, label| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(TEXT_META)
-                                        .text_color(rgb(INK_SOFT))
-                                        .font_features(tabular_nums())
-                                        .child(label),
-                                )
-                            })
+                            .child(sidebar_task_status(entry.status))
                             .child(
                                 Icon::new(IconAll::ChevronRight)
                                     .size_3()
                                     .text_color(rgb(INK_FAINT)),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_task(id.clone(), cx);
+                                this.open_task(task.clone(), cx);
                             }));
                         list = list.child(row);
                     }

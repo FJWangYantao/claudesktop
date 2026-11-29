@@ -152,7 +152,7 @@ impl ChatApp {
         data_rows.push(self.settings_file_row(cx));
         div()
             .v_flex()
-            .gap_5()
+            .gap_4()
             .child(section("外观", None, appearance))
             .child(section("侧栏", None, sidebar))
             .child(section("提醒", None, reminders))

@@ -10,7 +10,7 @@ use claudesktop_core::{
     SessionMeta,
 };
 use gpui_kit::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,11 @@ pub use wheel::{DEFAULT_FRAME_DT, WheelInput, WheelScroll};
 
 /// 内核没上报模型时显示的模型名（统计时当作「未知模型」）
 pub const UNKNOWN_MODEL: &str = "默认模型";
+
+pub(crate) struct PendingSteer {
+    pub(crate) text: SharedString,
+    pub(crate) queued_at: Instant,
+}
 
 /// 一个对话会话：自己的对话记录、忙闲、模式、模型。一条内核连接上可以同时有多个。
 pub struct Session {
@@ -233,6 +238,8 @@ pub struct Session {
     pub unread: bool,
     /// 这一轮跑着时用户又发的消息（先进先出）：这一轮正常结束就发出第一条，见 `ChatApp::dispatch_queued`。只在内存里
     pub queued: Vec<QueuedPrompt>,
+    /// 内核已收下、还没注入上下文的插话，只在列表末尾显示。
+    pub(crate) pending_steers: VecDeque<PendingSteer>,
     /// 这一轮跑着时点了 `/compact`：排在这轮后面，轮子正常结束后、发排队的消息之前压（见
     /// `ChatApp::queued_compaction`）。用户停下 / 这一轮出错时撤掉并说明。只在内存里
     pub compact_queued: bool,
@@ -351,6 +358,9 @@ pub struct SubagentRun {
     /// 子任务内容变更序号（供详情页自动跟底待命态 & 「回到底部」未读点判断）
     #[serde(skip)]
     pub content_seq: u64,
+    /// 仅供右侧栏退场用，历史重放不补播。
+    #[serde(skip)]
+    pub finished_at: Option<Instant>,
     /// 托管子会话的内核侧 ID（`父会话/调用 ID`）：卡片点开时直接跳到那个只读会话。
     /// 旧日志和老的 `Subagent*` 路径没有，为空
     #[serde(default)]
@@ -360,6 +370,12 @@ pub struct SubagentRun {
 }
 
 impl SubagentRun {
+    fn mark_finished(&mut self, replaying: bool) {
+        if !replaying {
+            self.finished_at.get_or_insert_with(Instant::now);
+        }
+    }
+
     pub fn bump_content(&mut self) {
         self.content_seq = self.content_seq.wrapping_add(1);
     }
@@ -641,6 +657,7 @@ impl Session {
             retry: None,
             unread: false,
             queued: Vec::new(),
+            pending_steers: VecDeque::new(),
             compact_queued: false,
             reveal: None,
             wheel: None,
@@ -1657,9 +1674,16 @@ impl Session {
         (self.busy && self.last_user() == Some(idx)).then_some(self.turn_started).flatten()
     }
 
+    pub(crate) fn note_pending_steer(&mut self, text: impl Into<SharedString>) {
+        self.pending_steers
+            .push_back(PendingSteer { text: text.into(), queued_at: Instant::now() });
+        self.content_seq += 1;
+    }
+
     /// 一轮开始：置忙并开始计时。
     pub fn begin_turn(&mut self) {
         self.flush_stream();
+        self.pending_steers.clear();
         self.busy = true;
         self.compact_turn = false;
         self.retry = None;
@@ -1831,6 +1855,32 @@ impl Session {
                     out += "> **提问**\n";
                     for (n, q) in questions.iter().enumerate() {
                         let picked = match answer {
+                            Some(claudesktop_core::QuestionAnswer::Answers { answers }) => {
+                                match answers.get(n) {
+                                    Some(response) => {
+                                        let mut parts: Vec<String> = response
+                                            .selected
+                                            .iter()
+                                            .filter_map(|i| q.options.get(*i))
+                                            .map(|o| o.label.clone())
+                                            .collect();
+                                        if let Some(custom) = response
+                                            .custom
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|text| !text.is_empty())
+                                        {
+                                            parts.push(format!("自己说：{custom}"));
+                                        }
+                                        if parts.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" → {}", parts.join("、"))
+                                        }
+                                    }
+                                    None => String::new(),
+                                }
+                            }
                             Some(claudesktop_core::QuestionAnswer::Choices { choices }) => choices
                                 .get(n)
                                 .and_then(|i| q.options.get(*i))
@@ -2056,30 +2106,127 @@ impl Session {
     }
 
     /// 点选提问里第 `q` 题的第 `option` 个选项（还没提交时才动）。
+    /// 单选点完就前进到下一道没答的题并取消「自己说」；多选只切换勾选，停在本题。
     pub fn pick_question(&mut self, idx: usize, q: usize, option: usize) {
         let Some(ChatItem::Question {
-            questions, picks, multi_picks, answered, answer: None, ..
+            questions,
+            picks,
+            multi_picks,
+            answered,
+            custom_selected,
+            answer: None,
+            ..
         }) = self.transcript.get_mut(idx)
         else {
             return;
         };
-        if questions.get(q).is_some_and(|item| item.multi_select && option < item.options.len())
-            && let Some(selected) = multi_picks.get_mut(q)
-        {
-            if let Some(existing) = selected.iter().position(|value| *value == option) {
-                selected.remove(existing);
-            } else {
-                selected.push(option);
+        let Some(question) = questions.get(q) else {
+            return;
+        };
+        if option >= question.options.len() {
+            return;
+        }
+        if question.multi_select {
+            if let Some(selected) = multi_picks.get_mut(q) {
+                if let Some(existing) = selected.iter().position(|value| *value == option) {
+                    selected.remove(existing);
+                } else {
+                    selected.push(option);
+                }
+            }
+            // ACP 多选：勾完还要点一次确认才算填好
+            if question.id.is_some()
+                && let Some(done) = answered.get_mut(q)
+            {
+                *done = false;
             }
             return;
         }
-        if questions.get(q).is_some_and(|item| option < item.options.len())
+        if let Some(slot) = picks.get_mut(q) {
+            *slot = Some(option);
+        }
+        if let Some(flag) = custom_selected.get_mut(q) {
+            *flag = false;
+        }
+        if let Some(done) = answered.get_mut(q) {
+            *done = true;
+        }
+        self.advance_question_cursor(idx, q);
+    }
+
+    /// 把面板移到从 `from` 起下一道还空着的题（都答完就停在原地）。
+    fn advance_question_cursor(&mut self, idx: usize, from: usize) {
+        let next = self.transcript.get(idx).map_or(from, |item| item.next_open_question(from));
+        if let Some(ChatItem::Question { cursor, .. }) = self.transcript.get_mut(idx) {
+            *cursor = next;
+        }
+    }
+
+    /// 点「自己说」那一行：单选与预设项互斥，多选可以和勾上的项共存。
+    pub fn toggle_custom_question(&mut self, idx: usize, q: usize) {
+        let Some(ChatItem::Question { questions, picks, custom_selected, answer: None, .. }) =
+            self.transcript.get_mut(idx)
+        else {
+            return;
+        };
+        let Some(question) = questions.get(q) else {
+            return;
+        };
+        let multi = question.multi_select;
+        let Some(flag) = custom_selected.get_mut(q) else {
+            return;
+        };
+        *flag = !*flag;
+        if !multi
+            && *flag
             && let Some(slot) = picks.get_mut(q)
         {
-            *slot = Some(option);
-            if let Some(done) = answered.get_mut(q) {
-                *done = true;
-            }
+            *slot = None;
+        }
+    }
+
+    /// 写入第 `q` 题「自己说」的文本；有内容就等于选中了那一行（单选同时清掉预设项）。
+    pub fn set_custom_question_text(&mut self, idx: usize, q: usize, text: String) {
+        let Some(ChatItem::Question {
+            questions,
+            picks,
+            custom_answers,
+            custom_selected,
+            answer: None,
+            ..
+        }) = self.transcript.get_mut(idx)
+        else {
+            return;
+        };
+        let Some(question) = questions.get(q) else {
+            return;
+        };
+        if let Some(slot) = custom_answers.get_mut(q) {
+            *slot = text;
+        }
+        let filled = custom_answers.get(q).is_some_and(|text| !text.trim().is_empty());
+        // 打了字就算选中这一行（单选同时让出预设项）；删空不反过来取消勾选，
+        // 否则整行高亮和底栏会跟着消失、卡片跳一下。空文本本来也不算答好。
+        if filled && let Some(flag) = custom_selected.get_mut(q) {
+            *flag = true;
+        }
+        if filled
+            && !question.multi_select
+            && let Some(slot) = picks.get_mut(q)
+        {
+            *slot = None;
+        }
+    }
+
+    /// 直接切到第 `q` 题（点顶部的题签），已选的内容一个都不清。
+    pub fn set_question_cursor(&mut self, idx: usize, q: usize) {
+        let Some(ChatItem::Question { questions, cursor, answer: None, .. }) =
+            self.transcript.get_mut(idx)
+        else {
+            return;
+        };
+        if q < questions.len() {
+            *cursor = q;
         }
     }
 
@@ -2111,6 +2258,7 @@ impl Session {
             return false;
         };
         *done = true;
+        self.advance_question_cursor(idx, q);
         true
     }
 
@@ -2136,18 +2284,26 @@ impl Session {
         if let Some(done) = answered.get_mut(q) {
             *done = true;
         }
+        self.advance_question_cursor(idx, q);
     }
 
-    /// 每题都选好了才能提交：返回每题选中的下标。
-    pub fn question_choices(&self, idx: usize) -> Option<Vec<usize>> {
-        let ChatItem::Question { questions, picks, answer: None, .. } = self.transcript.get(idx)?
+    /// 当前这题「自己说」的文本（切题 / 选中那一行时回填行内输入框）。
+    pub fn custom_answer(&self, idx: usize) -> Option<String> {
+        let ChatItem::Question { questions, custom_answers, cursor, .. } =
+            self.transcript.get(idx)?
         else {
             return None;
         };
-        if questions.iter().any(|question| question.multi_select) {
-            return None;
+        let q = (*cursor).min(questions.len().checked_sub(1)?);
+        Some(custom_answers.get(q).cloned().unwrap_or_default())
+    }
+
+    /// 每题都答好了才能提交：返回每题的回答（预设选项 + 「自己说」）。
+    pub fn question_answers(&self, idx: usize) -> Option<Vec<claudesktop_core::QuestionResponse>> {
+        match self.transcript.get(idx)? {
+            ChatItem::Question { answer: None, .. } => self.transcript[idx].question_answers(),
+            _ => None,
         }
-        picks.iter().copied().collect()
     }
 
     pub fn pending_freeform(&self) -> Option<(usize, usize, claudesktop_core::QuestionKind)> {
@@ -2245,45 +2401,17 @@ impl Session {
         Some(answers)
     }
 
-    /// 提问面板当前停在哪一题：第一道还没答完的；都答过了就停在最后一题。
+    /// 提问面板当前停在哪一题（点题签切换、答完一题自动前进）。
     pub fn question_cursor(&self, idx: usize) -> Option<usize> {
-        let ChatItem::Question { questions, picks, answered, answer: None, .. } =
+        let ChatItem::Question { questions, cursor, answer: None, .. } =
             self.transcript.get(idx)?
         else {
             return None;
         };
-        let last = questions.len().saturating_sub(1);
-        if answered.len() == questions.len() {
-            Some(answered.iter().position(|done| !done).unwrap_or(last))
-        } else {
-            Some(picks.iter().position(|pick| pick.is_none()).unwrap_or(last))
+        if questions.is_empty() {
+            return None;
         }
-    }
-
-    /// 面板上的「上一题」：把最近答过的一题退回去重答，再答就顺着往下走。
-    pub fn back_question(&mut self, idx: usize) {
-        let Some(ChatItem::Question {
-            questions,
-            picks,
-            multi_picks,
-            text_answers,
-            answered,
-            answer: None,
-            ..
-        }) = self.transcript.get_mut(idx)
-        else {
-            return;
-        };
-        if answered.len() == questions.len() {
-            if let Some(q) = answered.iter().rposition(|done| *done) {
-                answered[q] = false;
-                picks[q] = None;
-                multi_picks[q].clear();
-                text_answers[q] = None;
-            }
-        } else if let Some(slot) = picks.iter_mut().rev().find(|pick| pick.is_some()) {
-            *slot = None;
-        }
+        Some((*cursor).min(questions.len() - 1))
     }
 }
 
@@ -2821,8 +2949,67 @@ mod tests {
         assert_eq!(run.child_id, "s1/t1");
         assert_eq!(run.agent.as_ref(), "explore");
         assert_eq!(run.outcome, Some(claudesktop_core::SubagentOutcome::Completed));
+        assert_eq!(run.report(), Some("报告"));
+        assert!(run.finished_at.is_none(), "重放已经结束的子任务时不播退场");
         assert_eq!(run.usage.input, 1);
         assert_eq!(run.usage.output, 2);
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_terminal_receipts_do_not_restart_its_exit_animation() {
+        use claudesktop_core::SubagentOutcome;
+        let mut session = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        session.apply_event(
+            KernelEvent::ToolCallStarted {
+                id: "task-1".into(),
+                title: "查样本".into(),
+                status: "in_progress".into(),
+                kind: "subagent".into(),
+                parent: None,
+            },
+            None,
+        );
+        let child = "parent/task-1";
+        session.apply_event(
+            KernelEvent::ChildSessionCreated {
+                child_session_id: child.into(),
+                call_id: "task-1".into(),
+                title: "查样本".into(),
+                agent: "explore".into(),
+                prompt: "查样本".into(),
+                cwd: PathBuf::from("."),
+                model: String::new(),
+                async_run: true,
+            },
+            None,
+        );
+        let closed = || KernelEvent::ChildSessionClosed {
+            child_session_id: child.into(),
+            call_id: "task-1".into(),
+            outcome: SubagentOutcome::Completed,
+            report: Some("报告".into()),
+            reason: "end_turn".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+        };
+        session.apply_event(closed(), None);
+        let first_end = session.subagents["task-1"].finished_at.expect("收到终态才开始退场");
+        session.apply_event(closed(), None);
+        assert_eq!(session.subagents["task-1"].finished_at, Some(first_end));
+        session.apply_event(
+            KernelEvent::ChildSessionPrompted {
+                child_session_id: child.into(),
+                prompt: "继续".into(),
+            },
+            None,
+        );
+        assert!(session.subagent_card("task-1").unwrap().phase == ToolPhase::Running);
+        assert!(session.subagents["task-1"].finished_at.is_none());
+        // 父会话已空闲时，内核退出也要收掉还在跑的子任务。
+        session.on_fatal("内核已断开", None);
+        assert!(session.subagent_card("task-1").unwrap().phase == ToolPhase::Failed);
+        assert!(session.subagents["task-1"].finished_at.is_some());
     }
 
     #[core::prelude::v1::test]
@@ -4927,20 +5114,238 @@ mod tests {
         // 选完第一题就停在第二题
         s.pick_question(idx, 0, 1);
         assert_eq!(s.question_cursor(idx), Some(1));
-        assert_eq!(s.question_choices(idx), None);
-        // 「上一题」把那题退回去重选
-        s.back_question(idx);
+        assert!(s.question_answers(idx).is_none());
+        // 点题签切回第一题：已选的内容不清
+        s.set_question_cursor(idx, 0);
         assert_eq!(s.question_cursor(idx), Some(0));
-        s.pick_question_key(idx, 1);
         s.pick_question_key(idx, 0);
-        assert_eq!(s.question_choices(idx), Some(vec![1, 0]));
-        assert_eq!(s.question_cursor(idx), Some(1), "都选过了停在最后一题");
+        s.pick_question_key(idx, 0);
+        assert_eq!(
+            s.question_answers(idx),
+            Some(vec![
+                claudesktop_core::QuestionResponse { selected: vec![0], custom: None },
+                claudesktop_core::QuestionResponse { selected: vec![0], custom: None },
+            ])
+        );
+        assert_eq!(s.question_cursor(idx), Some(1), "都答过了停在最后一题");
+    }
+
+    #[core::prelude::v1::test]
+    fn multi_select_and_custom_answers_share_the_card() {
+        let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        let q = |text: &str, multi: bool| claudesktop_core::QuestionView {
+            question: text.into(),
+            options: vec![
+                claudesktop_core::QuestionOptionView {
+                    label: "甲".into(),
+                    description: None,
+                    value: None,
+                },
+                claudesktop_core::QuestionOptionView {
+                    label: "乙".into(),
+                    description: None,
+                    value: None,
+                },
+            ],
+            multi_select: multi,
+            ..Default::default()
+        };
+        s.apply_event(
+            KernelEvent::UserQuestion {
+                id: 11,
+                tool: None,
+                questions: vec![q("单选", false), q("多选", true)],
+            },
+            None,
+        );
+        let idx = s.pending_question().expect("挂着提问");
+        // 单选点完前进到下一题
+        s.pick_question(idx, 0, 0);
+        assert_eq!(s.question_cursor(idx), Some(1));
+        // 单选选中「自己说」会和预设项互斥
+        s.set_question_cursor(idx, 0);
+        s.toggle_custom_question(idx, 0);
+        s.set_custom_question_text(idx, 0, "都不合适".into());
+        assert_eq!(s.custom_answer(idx).as_deref(), Some("都不合适"));
+        // 多选既勾预设项又能自己补一句，而且停在本题
+        assert_eq!(s.question_cursor(idx), Some(0), "切题之后停在原题");
+        s.set_question_cursor(idx, 1);
+        s.pick_question(idx, 1, 0);
+        assert_eq!(s.question_cursor(idx), Some(1), "多选不自动跳题");
+        s.toggle_custom_question(idx, 1);
+        s.set_custom_question_text(idx, 1, "再补一句".into());
+        let answers = s.question_answers(idx).expect("两题都答好了");
+        assert_eq!(answers[0].selected, Vec::<usize>::new());
+        assert_eq!(answers[0].custom.as_deref(), Some("都不合适"));
+        assert_eq!(answers[1].selected, vec![0]);
+        assert_eq!(answers[1].custom.as_deref(), Some("再补一句"));
+    }
+
+    #[core::prelude::v1::test]
+    fn multi_select_waits_for_explicit_submit() {
+        let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        let q = |text: &str, multi: bool, id: Option<&str>| claudesktop_core::QuestionView {
+            id: id.map(Into::into),
+            question: text.into(),
+            options: vec![
+                claudesktop_core::QuestionOptionView {
+                    label: "甲".into(),
+                    description: None,
+                    value: None,
+                },
+                claudesktop_core::QuestionOptionView {
+                    label: "乙".into(),
+                    description: None,
+                    value: None,
+                },
+            ],
+            multi_select: multi,
+            ..Default::default()
+        };
+        s.apply_event(
+            KernelEvent::UserQuestion {
+                id: 12,
+                tool: None,
+                questions: vec![q("单选", false, None), q("多选", true, None)],
+            },
+            None,
+        );
+        let idx = s.pending_question().expect("挂着提问");
+        let auto = |s: &Session, q: usize| s.transcript[idx].question_auto_submits(q);
+        // 单选点完就交卷；多选得用户再点一次「提交」
+        assert!(auto(&s, 0));
+        assert!(!auto(&s, 1));
+        // 多选勾了第一项，卡片也还不算交给内核
+        s.pick_question(idx, 1, 0);
+        assert!(!auto(&s, 1));
+        assert_eq!(s.transcript[idx].question_answers(), None, "还有题没答完");
+        // ACP 表单（question.id 有值）整张卡都要显式确认，单选也不自动交卷
+        let mut form = Session::new(2, KernelChoice::Builtin, PathBuf::from("."));
+        form.apply_event(
+            KernelEvent::UserQuestion {
+                id: 15,
+                tool: None,
+                questions: vec![q("字段", false, Some("field"))],
+            },
+            None,
+        );
+        let form_idx = form.pending_question().expect("挂着提问");
+        assert!(!form.transcript[form_idx].question_auto_submits(0));
+    }
+
+    #[core::prelude::v1::test]
+    fn custom_text_keeps_its_own_selection_when_cleared() {
+        let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        let q = |text: &str, multi: bool| claudesktop_core::QuestionView {
+            question: text.into(),
+            options: vec![
+                claudesktop_core::QuestionOptionView {
+                    label: "甲".into(),
+                    description: None,
+                    value: None,
+                },
+                claudesktop_core::QuestionOptionView {
+                    label: "乙".into(),
+                    description: None,
+                    value: None,
+                },
+            ],
+            multi_select: multi,
+            ..Default::default()
+        };
+        s.apply_event(
+            KernelEvent::UserQuestion {
+                id: 13,
+                tool: None,
+                questions: vec![q("单选", false), q("多选", true)],
+            },
+            None,
+        );
+        let idx = s.pending_question().expect("挂着提问");
+        let flag = |s: &Session, q: usize| match &s.transcript[idx] {
+            ChatItem::Question { custom_selected, .. } => custom_selected[q],
+            _ => false,
+        };
+        // 单选：打上字就顶掉预设项，删空之后勾选还留着（不算答好，但不闪）
+        s.pick_question(idx, 0, 0);
+        s.set_custom_question_text(idx, 0, "我来说".into());
+        assert!(flag(&s, 0));
+        assert_eq!(
+            match &s.transcript[idx] {
+                ChatItem::Question { picks, .. } => picks[0],
+                _ => Some(0),
+            },
+            None,
+            "单选写自定义文本要顶掉预设项"
+        );
+        s.set_custom_question_text(idx, 0, String::new());
+        assert!(flag(&s, 0), "删空不该把勾选一起取消");
+        assert!(!s.transcript[idx].question_filled(0), "空文本不算答好");
+        // 多选：自己说和勾上的项共存，选几个都留在答案里
+        s.pick_question(idx, 1, 0);
+        s.pick_question(idx, 1, 1);
+        s.set_custom_question_text(idx, 1, "顺便".into());
+        assert!(flag(&s, 1));
+        let answers = s.transcript[idx].question_response(1).expect("多选这题答好了");
+        assert_eq!(answers.selected, vec![0, 1]);
+        assert_eq!(answers.custom.as_deref(), Some("顺便"));
+        // 单选那题删空之后不算答好，整张卡片也就还不能提交
+        assert!(s.question_answers(idx).is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn replayed_answers_restore_picks_and_custom_text() {
+        use claudesktop_core::{QuestionAnswer, QuestionResponse};
+
+        let question = |text: &str, multi: bool| claudesktop_core::QuestionView {
+            question: text.into(),
+            options: vec![
+                claudesktop_core::QuestionOptionView {
+                    label: "甲".into(),
+                    description: None,
+                    value: None,
+                },
+                claudesktop_core::QuestionOptionView {
+                    label: "乙".into(),
+                    description: None,
+                    value: None,
+                },
+            ],
+            multi_select: multi,
+            ..Default::default()
+        };
+        let mut records = vec![Record::user("改哪块")];
+        records.push(ev(KernelEvent::UserQuestion {
+            id: 14,
+            tool: None,
+            questions: vec![question("单选", false), question("多选", true)],
+        }));
+        records.push(Record::QuestionAnswered {
+            id: 14,
+            answer: QuestionAnswer::Answers {
+                answers: vec![
+                    QuestionResponse { selected: Vec::new(), custom: Some("我来说".into()) },
+                    QuestionResponse { selected: vec![1], custom: None },
+                ],
+            },
+        });
+        let s = Session::from_records(1, meta(), records, &Default::default());
+        let Some(ChatItem::Question {
+            picks, multi_picks, custom_answers, custom_selected, ..
+        }) = s.transcript.iter().find(|item| matches!(item, ChatItem::Question { .. }))
+        else {
+            panic!("重放之后卡片还在");
+        };
+        assert_eq!(picks[0], None);
+        assert_eq!(multi_picks[1], vec![1]);
+        assert_eq!(custom_answers[0].as_str(), "我来说");
+        assert!(custom_selected[0]);
+        assert!(!custom_selected[1]);
     }
 
     #[core::prelude::v1::test]
     fn replay_drops_rewound_turns() {
         let records = vec![
-            Record::user("第一问"),
             ev(KernelEvent::AgentMessageChunk { text: "答".into() }),
             ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
             Record::user("第二问"),
@@ -5393,6 +5798,101 @@ mod tests {
         let l = s.compute_layout(ViewMode::Summary);
         assert!(l[0].head.unwrap().open);
         assert!(l[0].body && l[1].body);
+    }
+
+    #[core::prelude::v1::test]
+    fn pending_steer_makes_the_tail_visible_and_changes_its_measurement() {
+        let mut s = live_test_session();
+        let view = ViewMode::Normal;
+        assert!(!s.status_visible());
+        let empty = s.status_row_key(view);
+
+        s.note_pending_steer("改用方案 B");
+        assert!(s.status_visible());
+        assert!(s.has_unseen());
+        assert_ne!(s.status_row_key(view), empty);
+        assert!(s.transcript.is_empty());
+
+        s.pending_steers.front_mut().unwrap().text = "换行\n也要重测".into();
+        let multiline = s.status_row_key(view);
+        s.pending_steers.front_mut().unwrap().text = "改用方案 B".into();
+        assert_ne!(s.status_row_key(view), multiline);
+    }
+
+    #[core::prelude::v1::test]
+    fn pending_steer_keeps_the_current_reply_in_one_item_until_injected() {
+        let mut s = live_test_session();
+        s.transcript.push(ChatItem::User {
+            text: "原始问题".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.begin_turn();
+        s.apply_event(KernelEvent::AgentMessageChunk { text: "前半段".into() }, None);
+        s.flush_stream();
+        s.note_pending_steer("插话");
+        s.apply_event(KernelEvent::AgentMessageChunk { text: "后半段".into() }, None);
+        s.flush_stream();
+
+        assert_eq!(s.transcript.len(), 2);
+        assert_eq!(s.user_message_count(), 1);
+        assert!(matches!(s.transcript.last(), Some(ChatItem::Agent(t)) if t == "前半段后半段"));
+        assert_eq!(s.pending_steers.front().unwrap().text.as_ref(), "插话");
+        let waiting = s.status_row_key(ViewMode::Normal);
+
+        s.apply_event(KernelEvent::SteerInjected { text: "插话".into() }, None);
+        assert!(s.pending_steers.is_empty());
+        assert_eq!(s.user_message_count(), 2);
+        assert!(matches!(s.transcript.last(), Some(ChatItem::User { text, .. }) if text == "插话"));
+        assert_ne!(s.status_row_key(ViewMode::Normal), waiting);
+    }
+
+    #[core::prelude::v1::test]
+    fn injected_steers_finish_thinking_and_consume_duplicate_text_one_at_a_time() {
+        let mut s = live_test_session();
+        s.begin_turn();
+        s.apply_event(KernelEvent::AgentThoughtChunk { text: "思考中".into() }, None);
+        s.flush_stream();
+        assert!(s.is_streaming_thinking());
+        for text in ["第一条", "第一条", "第二条"] {
+            s.note_pending_steer(text);
+        }
+        // 历史重放或托管子会话可以收到没有本地占位的注入事件。
+        for (text, remaining) in [("已有插话", 3), ("第一条", 2), ("第一条", 1), ("第二条", 0)]
+        {
+            s.apply_event(KernelEvent::SteerInjected { text: text.into() }, None);
+            assert_eq!(s.pending_steers.len(), remaining);
+            assert!(
+                matches!(s.transcript.last(), Some(ChatItem::User { text: shown, .. }) if shown.as_ref() == text)
+            );
+        }
+        assert!(matches!(s.transcript.first(), Some(ChatItem::Thinking { streaming: false, .. })));
+    }
+
+    #[core::prelude::v1::test]
+    fn pending_steers_are_cleared_when_the_turn_or_kernel_ends() {
+        let finish: [fn(&mut Session); 5] = [
+            |s| {
+                s.apply_event(
+                    KernelEvent::TurnEnded { stop_reason: "max_turn_requests".into() },
+                    None,
+                );
+            },
+            |s| {
+                s.apply_event(KernelEvent::PromptFailed { message: "请求失败".into() }, None);
+            },
+            |s| s.detach_kernel(None),
+            |s| s.on_fatal("内核出错", None),
+            Session::begin_turn,
+        ];
+        for finish in finish {
+            let mut s = live_test_session();
+            s.begin_turn();
+            s.note_pending_steer("还没注入");
+            finish(&mut s);
+            assert!(s.pending_steers.is_empty());
+            assert_eq!(s.user_message_count(), 0);
+        }
     }
 
     #[core::prelude::v1::test]

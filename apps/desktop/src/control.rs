@@ -132,11 +132,13 @@ pub(crate) struct PermissionRequest {
 pub(crate) struct QuestionRequest {
     /// 不填 = 最早那条待回答
     pub(crate) request_id: Option<u64>,
-    /// 每题选中的选项下标
+    /// 每题选中的选项下标（旧的单选写法，仍兼容）
     pub(crate) choices: Option<Vec<usize>>,
+    /// 每题的完整回答：`[{ "selected": [0, 2], "custom": "自己说" }]`
+    pub(crate) answers: Option<Value>,
     /// ACP 表单：`[{ "id": "field", "value": { "kind": "text", "value": "..." } }]`
     pub(crate) form: Option<Value>,
-    /// `self_answer` / `model_decides` / `cancel` / `choices`
+    /// `self_answer` / `model_decides` / `cancel` / `choices` / `answers`
     pub(crate) action: Option<String>,
     pub(crate) wait: bool,
     pub(crate) timeout_ms: Option<u64>,

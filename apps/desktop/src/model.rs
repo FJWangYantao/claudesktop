@@ -1,8 +1,8 @@
 //! 对话记录的数据模型、模式表与工具行辅助函数（UI 无关逻辑）。
 
 use claudesktop_core::{
-    DiffView, PermissionHunks, PermissionOptionView, PromptImage, QuestionAnswer, QuestionView,
-    UserPrompt,
+    DiffView, PermissionHunks, PermissionOptionView, PromptImage, QuestionAnswer, QuestionResponse,
+    QuestionView, UserPrompt,
 };
 use gpui_kit::SharedString;
 use gpui_kit::assets::IconName as IconAll;
@@ -530,15 +530,24 @@ pub enum ChatItem {
         questions: Vec<QuestionView>,
         /// 每题当前点着的选项（提交前可改；`None` = 这题还没点）
         picks: Vec<Option<usize>>,
-        /// ACP 多选字段的选中下标；单选仍只看 picks
+        /// 多选的选中下标
         #[serde(default)]
         multi_picks: Vec<Vec<usize>>,
         /// ACP 文本 / 数字字段的暂存值，全部字段完成后一起提交
         #[serde(default)]
         text_answers: Vec<Option<String>>,
-        /// 多选要显式确认才进入下一项；旧快照为空时仍按 picks 推断进度
+        /// 多选要显式确认才进入下一项；旧快照为空时仍按选中的项推断进度
         #[serde(default)]
         answered: Vec<bool>,
+        /// 每题「自己说」填的文本（和 `questions` 一一对应）
+        #[serde(default)]
+        custom_answers: Vec<String>,
+        /// 每题是否选中了「自己说」那一行
+        #[serde(default)]
+        custom_selected: Vec<bool>,
+        /// 面板当前停在第几题（点题签 / 答完一题自动前进）
+        #[serde(default)]
+        cursor: usize,
         /// 提交后的结果；`None` = 还在等你答
         answer: Option<QuestionAnswer>,
     },
@@ -896,6 +905,93 @@ impl ChatItem {
         }
     }
 
+    /// 提问卡片第 `q` 题算不算答好了：自研提问看选中的选项或「自己说」，
+    /// ACP 表单要显式确认（多选 / 一路填完）。
+    pub fn question_filled(&self, q: usize) -> bool {
+        let Self::Question {
+            questions,
+            picks,
+            multi_picks,
+            answered,
+            custom_answers,
+            custom_selected,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Some(question) = questions.get(q) else {
+            return false;
+        };
+        if question.id.is_some() {
+            return answered.get(q).copied().unwrap_or(false);
+        }
+        let custom = custom_selected.get(q).copied().unwrap_or(false)
+            && custom_answers.get(q).is_some_and(|text| !text.trim().is_empty());
+        if question.multi_select {
+            custom || multi_picks.get(q).is_some_and(|picked| !picked.is_empty())
+        } else {
+            custom || picks.get(q).copied().flatten().is_some()
+        }
+    }
+
+    /// 这一题点完是不是就该把整张卡片交给模型：多选要用户自己点「提交」慢慢勾，
+    /// ACP 表单（`question.id` 有值）要显式确认，两者都不自动交卷。
+    pub fn question_auto_submits(&self, q: usize) -> bool {
+        let Self::Question { questions, .. } = self else {
+            return false;
+        };
+        let is_form = questions.iter().any(|question| question.id.is_some());
+        !is_form && !questions.get(q).is_some_and(|question| question.multi_select)
+    }
+
+    /// 从 `from` 之后找下一道没答的题（绕一圈）；都答完了就停在 `from`。
+    pub fn next_open_question(&self, from: usize) -> usize {
+        let Self::Question { questions, .. } = self else {
+            return from;
+        };
+        let total = questions.len();
+        (1..=total)
+            .map(|step| (from + step) % total.max(1))
+            .find(|q| !self.question_filled(*q))
+            .unwrap_or(from)
+    }
+
+    /// 第 `q` 题的答案：选中的预设项 + 「自己说」填的文本。还没答好时返回 `None`。
+    pub fn question_response(&self, q: usize) -> Option<QuestionResponse> {
+        if !self.question_filled(q) {
+            return None;
+        }
+        let Self::Question {
+            questions, picks, multi_picks, custom_answers, custom_selected, ..
+        } = self
+        else {
+            return None;
+        };
+        let question = questions.get(q)?;
+        let selected = if question.multi_select {
+            multi_picks.get(q).cloned().unwrap_or_default()
+        } else {
+            picks.get(q).copied().flatten().into_iter().collect()
+        };
+        let custom = custom_selected
+            .get(q)
+            .copied()
+            .unwrap_or(false)
+            .then(|| custom_answers.get(q).map(|text| text.trim().to_string()))
+            .flatten()
+            .filter(|text| !text.is_empty());
+        Some(QuestionResponse { selected, custom })
+    }
+
+    /// 每题都答好了才能提交：按题目顺序返回每题的回答。
+    pub fn question_answers(&self) -> Option<Vec<QuestionResponse>> {
+        let Self::Question { questions, .. } = self else {
+            return None;
+        };
+        questions.iter().enumerate().map(|(q, _)| self.question_response(q)).collect()
+    }
+
     /// 这一行显示数据占的堆字节（估算）：字符串按字节长度，容器加每元素的头，
     /// 不含 `SharedString` / `Arc` 的共享与容量富余。给「测量计数」
     /// （`Session::retained_bytes`，`CLAUDESKTOP_MEM_REPORT`）量趋势用；
@@ -965,7 +1061,16 @@ impl ChatItem {
                     + keep.as_ref().map_or(0, |k| k.len() * 4)
                     + 96
             }
-            Self::Question { questions, multi_picks, text_answers, answered, answer, .. } => {
+            Self::Question {
+                questions,
+                multi_picks,
+                text_answers,
+                answered,
+                custom_answers,
+                custom_selected,
+                answer,
+                ..
+            } => {
                 questions
                     .iter()
                     .map(|q| {
@@ -985,6 +1090,8 @@ impl ChatItem {
                     + multi_picks.iter().map(Vec::len).sum::<usize>() * 8
                     + text_answers.iter().flatten().map(String::len).sum::<usize>()
                     + answered.len()
+                    + custom_answers.iter().map(String::len).sum::<usize>()
+                    + custom_selected.len()
                     + answer.is_some() as usize * 64
                     + 96
             }

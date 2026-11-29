@@ -30,9 +30,9 @@ pub(super) fn section(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(TEXT_LEAD)
-                        .font_weight(WEIGHT_STRONG)
-                        .text_color(rgb(INK))
+                        .text_size(TEXT_SMALL)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(INK_SOFT))
                         .child(title),
                 )
                 .when_some(actions, |d, a| d.child(div().flex_none().h_flex().gap_1p5().child(a))),
@@ -94,10 +94,18 @@ fn row(title: SharedString, extra: Option<AnyElement>, control: impl IntoElement
 
 /// 一组设置行，行与行之间细分隔线（第一行顶上不留白，紧跟分区标题）。
 pub(super) fn setting_group(rows: impl IntoIterator<Item = Div>) -> Div {
-    let mut group = div().v_flex();
+    let mut group = div()
+        .v_flex()
+        .rounded_xl()
+        .border_1()
+        .border_color(rgb(LINE))
+        .overflow_hidden()
+        .bg(rgb(CARD));
     for (i, row) in rows.into_iter().enumerate() {
         group = group.child(
-            row.when(i == 0, |d| d.pt_0()).when(i > 0, |d| d.border_t_1().border_color(rgb(LINE))),
+            row.px_4()
+                .when(i == 0, |d| d.pt_0())
+                .when(i > 0, |d| d.border_t_1().border_color(rgb(LINE))),
         );
     }
     group

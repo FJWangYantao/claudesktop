@@ -136,6 +136,17 @@ pub(super) fn paint_pulse_dot(bounds: Bounds<Pixels>, color: Rgba, window: &mut 
     }
 }
 
+/// 等待用户处理的呼吸点，与运行中的双块区分。
+pub(super) fn waiting_dot() -> Div {
+    div().size_3().flex_shrink_0().child(
+        canvas(
+            |_, _, _| (),
+            |bounds, _, window, _| paint_pulse_dot(bounds, rgb(CORAL_DEEP), window),
+        )
+        .size_full(),
+    )
+}
+
 /// 运行状态的几何指示器：常规工作使用统一的双块，需用户处理或特殊状态用线性图标。
 pub(super) fn mascot(mood: Mood) -> Div {
     let icon = match mood {
@@ -279,6 +290,16 @@ pub(super) fn settle(
 ) -> f32 {
     let policy = Transition::new(cx.theme().motion_tokens().duration_normal);
     transition((id.into(), "settle"), if done { 1f32 } else { 0. }, policy, window, cx)
+}
+
+/// 一次性退场的剩余不透明度。动画完成或关闭时，调用方可以移除行。
+pub(super) fn exit_opacity(age: Duration, cx: &App) -> Option<f32> {
+    let policy = cx.theme().motion_tokens();
+    let duration = policy.duration_slow;
+    if cx.reduce_motion() || age >= duration {
+        return None;
+    }
+    Some(1. - policy.easing_exit.sample(age.as_secs_f32() / duration.as_secs_f32()))
 }
 
 /// 刚出现的东西（刚发出的消息、刚变成对勾的「已复制」）入场：出现了 `age`，

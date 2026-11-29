@@ -609,7 +609,11 @@ impl Session {
 
     /// 列表末尾那一行运行状态行显不显示。
     pub(crate) fn status_visible(&self) -> bool {
-        self.busy || self.resuming || self.worktree_busy.is_some() || self.has_live_linger()
+        self.busy
+            || self.resuming
+            || self.worktree_busy.is_some()
+            || self.has_live_linger()
+            || !self.pending_steers.is_empty()
     }
 
     /// 底部预览卡片内每行大约能容下多少个窄字符列。
@@ -926,6 +930,10 @@ impl Session {
     pub(crate) fn status_row_key(&self, view: ViewMode) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.pending_steers.len().hash(&mut h);
+        for steer in &self.pending_steers {
+            steer.text.as_ref().hash(&mut h);
+        }
         if !self.status_visible() {
             0u8.hash(&mut h);
             return h.finish();
@@ -1359,7 +1367,7 @@ impl Session {
 
 impl Session {
     /// 把对话记录的变化同步给虚拟列表：新增的行追加，高度可能变了的行重新测量。
-    /// 列表比记录多一行：第 `n` 行是运行状态行，忙 / 闲切换时重新测量。
+    /// 列表比记录多一行：第 `n` 行显示待注入插话和运行状态。
     /// 每次渲染前调用；滚动等没有改变内容的帧只比对版本。内容改变时再重算分组和行指纹。
     /// 指纹里带着视图模式和分组结果，切模式、展开 / 收起组时相关的行自动重测。
     pub fn sync_list(&mut self, view: ViewMode) {

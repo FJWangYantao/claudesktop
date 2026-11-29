@@ -153,6 +153,7 @@ impl Harness {
                 auto_mode: None,
                 chat_model: None,
                 subagent_model: None,
+                orchestrator: None,
                 subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
                 chat_web: true,
                 chat_instructions: None,

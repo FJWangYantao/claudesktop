@@ -754,7 +754,6 @@ pub const LEADING_UI: DefiniteLength = relative(1.4);
 /// Kimi 微调字重阶梯（Variable Font 下可连续过渡）
 pub const WEIGHT_CAPTION: FontWeight = FontWeight(450.);
 pub const WEIGHT_OPTION: FontWeight = FontWeight(475.);
-pub const WEIGHT_STRONG: FontWeight = FontWeight(525.);
 
 // ---------- 字体设置（设置页可调） ----------
 // 字号只有一个开关：根 em 值。gpui 的间距 / 圆角 / 图标 / 尺寸 helper 全是 rem，
