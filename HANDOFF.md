@@ -12,6 +12,7 @@
 
 ## 构建 / 测试
 
+- **发布前同步 `Cargo.toml` 和 `Cargo.lock`**（2026-11-30）。`v0.21.1` 的标签已推送，但锁文件仍记录三个 workspace 包为 `0.21.0`，GitHub Release 在 `cargo build --release -p claudesktop --locked` 失败，未生成草稿。提交两处版本变更后，先用 `--locked` 验证，再打发布标签。
 - **并行工作区共用 `D:/t3` 时核对依赖产物**（2026-11-29）。隔离副本的 Clippy 曾读到其他工作区编出的 `QuestionAnswer` 枚举，报源文件里不存在的分支。更新隔离副本 `crates/core/src/lib.rs` 的修改时间强制重编，Clippy 和工作区测试通过。
 - **侧栏无头交互需要先绘制命中区**（2026-11-29）。隐藏窗口发 `WM_MOUSEMOVE`、按下、拖动或松手后，用 `WM_GPUI_FORCE_UPDATE_WINDOW`（`0x405`）推进离屏绘制。展开后根据新位置点「收起」，避免点到新增行。左右卡片展开、收起、拖动落位和重启保序的截图在 `.claudesktop/bench/sidebar-cards-20261129/`。
 - **Codex 沙箱的临时 HTML 可能跨调用不可见**（2026-11-29）。`am render` 回退到带 `#!sandbox` 的 `Temp` 后，下一次命令找不到产物。用 `--no-open -o` 直接写入项目忽略的 `.claudesktop/answer-me-with-html/`，再用产物路径交付。
