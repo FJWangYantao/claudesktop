@@ -451,9 +451,19 @@ impl AcpSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    #[default]
+    Ask,
+    Background,
+    Exit,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub close_action: CloseAction,
     /// None = 从没选过：配好了自研内核就用它，否则 ACP
     pub kernel: Option<KernelChoice>,
     pub builtin: BuiltinSettings,
@@ -648,6 +658,7 @@ pub fn is_deepseek_endpoint(p: &ProviderProfile) -> bool {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            close_action: CloseAction::Ask,
             kernel: None,
             builtin: BuiltinSettings::default(),
             acp: AcpSettings::default(),
@@ -1847,6 +1858,17 @@ mod tests {
             ]
         );
         assert_eq!(b.profiles[0].menu_models(), vec!["mag-a", "shared"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn close_action_defaults_to_ask_and_roundtrips() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.close_action, CloseAction::Ask);
+        for action in [CloseAction::Ask, CloseAction::Background, CloseAction::Exit] {
+            let settings = Settings { close_action: action, ..Default::default() };
+            let json = serde_json::to_string(&settings).unwrap();
+            assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().close_action, action);
+        }
     }
 
     /// 配色：旧设置文件读出默认的 Kimi，写盘回读一致。

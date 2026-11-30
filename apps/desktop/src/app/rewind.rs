@@ -1,7 +1,7 @@
 //! 检查点回退：用户消息下方的「回退」，回到这条消息之前（撤回之后的对话、还原 agent 改过的文件）。
 //!
 //! - 浮层打开时算一次预览（[`RewindPreview`]：读日志、比对磁盘），关上时丢掉；点了哪种回退就照预览执行。
-//! - 文件快照、还原计划、冲突判断在 `claudesktop_core::checkpoint`；日志只追加，回退记一条 `Record::Rewind`。
+//! - 文件快照、还原计划、冲突判断在 `claudesktop_core::checkpoint`；回退只在日志追加一条记录。
 //! - 对话只在内核支持时回退（自研内核按日志重建上下文）；ACP agent 只能还原文件。
 //!
 //! 设计见仓库根目录「设计说明-检查点与回退.md」。
@@ -131,15 +131,12 @@ impl ChatApp {
             return preview;
         };
         // 对话里的第 turn 条用户消息要和日志里的对得上，否则宁可不做
-        let logged = checkpoint::user_index(&records, turn).and_then(|i| match &records[i] {
-            Record::User { text, .. } => Some(text.as_str()),
-            _ => None,
-        });
+        let logged = checkpoint::user_index(&records, turn).and_then(|i| records[i].user_message());
         if logged != Some(preview.prompt.as_str()) {
             preview.error = Some("对话和保存的记录对不上，回退不了");
             return preview;
         }
-        let users = records.iter().filter(|r| matches!(r, Record::User { .. })).count();
+        let users = records.iter().filter(|r| r.user_message().is_some()).count();
         preview.rounds = users - turn;
         preview.files = checkpoint::restore_plan(&records, turn)
             .into_iter()
@@ -213,7 +210,7 @@ impl ChatApp {
                 self.persist(active, record);
             }
         }
-        let rewind = Record::Rewind {
+        let rewind = Record::RewindMessage {
             turn: p.turn,
             conversation,
             files: restored.len(),
@@ -222,6 +219,14 @@ impl ChatApp {
         self.persist(active, rewind);
 
         if conversation {
+            if self.sessions[active].kernel == KernelChoice::Builtin {
+                self.persist(
+                    active,
+                    Record::Event {
+                        event: claudesktop_core::KernelEvent::GoalChanged { goal: None },
+                    },
+                );
+            }
             // 这条消息（连同图片）放回输入框，对话截到它之前，内核的上下文跟着换
             let images = match &self.sessions[active].transcript[item] {
                 ChatItem::User { images, .. } => images.clone(),

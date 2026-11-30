@@ -198,7 +198,7 @@ pub enum Record {
     /// 一段思考想了多久（思考收尾时记下；重放时挂到它前面最近的思考块上）
     Thought { elapsed_ms: u64 },
     /// 内核改了一个文件（检查点）：改之前 / 之后的内容存成 blob（[`SessionStore::save_blob`]），
-    /// 这里只记哈希，None = 文件不存在。它前面最近的一条 `User` 就是它所属的那一轮
+    /// 这里只记哈希，None = 文件不存在。它前面最近的一条用户消息就是它所属的那一轮
     FileChanged {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,10 +210,11 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reverted: Option<Vec<crate::review::HunkRange>>,
     },
-    /// 回退到第 `turn` 条用户消息（从 0 数，按当时的有效记录）之前。`conversation` 为真时
-    /// 从那条消息起的记录作废（见 [`effective`]）；`files` 是还原了几个文件，`prompt` 是那条消息
-    /// （重放时显示成一行备注）
+    /// 旧版回退记录。`turn` 从 0 数，只算有效的 `User` 记录。
     Rewind { turn: usize, conversation: bool, files: usize, prompt: String },
+    /// 回到第 `turn` 条有效用户消息之前（从 0 数，包含已注入的插话）。
+    /// `conversation` 为真时从该消息起作废，`files` 和 `prompt` 用于重放时显示备注。
+    RewindMessage { turn: usize, conversation: bool, files: usize, prompt: String },
     /// 内核把 `tool_search` 加载的工具额外声明给了模型（见「方案-内核提速.md」阶段 2）。
     /// `names` 是加载后额外声明的工具名；续接时内核照着它把这份名单还回去，
     /// 免得模型手里的工具和日志里记的对不上。不产生消息，也不进上下文。
@@ -227,6 +228,25 @@ impl Record {
     /// 用户消息（不带附件、发出去的就是原文）。
     pub fn user(text: impl Into<String>) -> Self {
         Self::User { text: text.into(), images: Vec::new(), sent: None }
+    }
+
+    /// 正文里显示的用户消息原文，含已注入的插话。
+    pub fn user_message(&self) -> Option<&str> {
+        match self {
+            Self::User { text, .. }
+            | Self::Event { event: KernelEvent::SteerInjected { text } } => Some(text),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rewind_target(&self) -> Option<RewindTarget> {
+        match self {
+            Self::Rewind { turn, conversation: true, .. } => Some(RewindTarget::Ordinary(*turn)),
+            Self::RewindMessage { turn, conversation: true, .. } => {
+                Some(RewindTarget::Message(*turn))
+            }
+            _ => None,
+        }
     }
 
     /// 用户消息实际发给内核的文字（命令展开后的全文，没展开过就是原文）；不是用户消息时为 None。
@@ -246,6 +266,9 @@ impl Record {
                 | KernelEvent::SteerInjected { .. }
                 | KernelEvent::BackgroundResumed { .. }
                 | KernelEvent::SubagentResumed { .. }
+                | KernelEvent::GoalChanged { .. }
+                | KernelEvent::GoalResumed { .. }
+                | KernelEvent::GoalEvidenceUpdated { .. }
                 | KernelEvent::BackgroundExited { .. }
                 | KernelEvent::ToolCallStarted { .. }
                 | KernelEvent::ToolCallUpdated { .. }
@@ -587,26 +610,61 @@ pub fn into_effective(mut records: Vec<Record>) -> Vec<Record> {
     records
 }
 
+pub(crate) enum RewindTarget {
+    Ordinary(usize),
+    Message(usize),
+}
+
+/// 按正文顺序跟踪用户消息，同时保留旧回退所需的普通发送序号。
+#[derive(Default)]
+pub(crate) struct UserMessages<T> {
+    entries: Vec<T>,
+    ordinary: Vec<usize>,
+}
+
+impl<T> UserMessages<T> {
+    pub(crate) fn entries(&self) -> &[T] {
+        &self.entries
+    }
+
+    pub(crate) fn push(&mut self, record: &Record, entry: T) {
+        if matches!(record, Record::User { .. }) {
+            self.ordinary.push(self.entries.len());
+        }
+        self.entries.push(entry);
+    }
+
+    /// 丢掉目标消息及其之后的消息，返回目标对应的条目。
+    pub(crate) fn rewind(&mut self, target: RewindTarget) -> Option<T> {
+        let cut = match target {
+            RewindTarget::Ordinary(turn) => *self.ordinary.get(turn)?,
+            RewindTarget::Message(turn) => turn,
+        };
+        if cut >= self.entries.len() {
+            return None;
+        }
+        self.ordinary.truncate(self.ordinary.partition_point(|&index| index < cut));
+        self.entries.truncate(cut + 1);
+        self.entries.pop()
+    }
+}
+
 fn effective_ranges(records: &[Record]) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut turns = Vec::new();
+    let mut turns = UserMessages::default();
     let mut start = 0;
     for (index, record) in records.iter().enumerate() {
-        match record {
-            Record::User { .. } => turns.push(index),
-            Record::Rewind { turn, conversation: true, .. } => {
-                let Some(&cut) = turns.get(*turn) else { continue };
-                turns.truncate(*turn);
-                ranges.truncate(ranges.partition_point(|range| range.start < cut));
-                if let Some(last) = ranges.last_mut() {
-                    last.end = last.end.min(cut);
-                }
-                if start < cut {
-                    ranges.push(start..cut);
-                }
-                start = index;
+        if record.user_message().is_some() {
+            turns.push(record, index);
+        } else if let Some(cut) = record.rewind_target().and_then(|target| turns.rewind(target)) {
+            ranges.truncate(ranges.partition_point(|range| range.start < cut));
+            if let Some(last) = ranges.last_mut() {
+                last.end = last.end.min(cut);
             }
-            _ => {}
+            if start < cut {
+                ranges.push(start..cut);
+            }
+            start = index;
         }
     }
     ranges.push(start..records.len());
@@ -763,6 +821,7 @@ mod tests {
     #[test]
     fn child_session_events_are_worth_keeping() {
         let created = KernelEvent::ChildSessionCreated {
+            worktree: None,
             child_session_id: "s/c1".into(),
             call_id: "c1".into(),
             title: "查一下".into(),
@@ -776,6 +835,7 @@ mod tests {
         assert!(Record::worth_keeping(&KernelEvent::ChildSessionPrompted {
             child_session_id: "s/c1".into(),
             prompt: "再看".into(),
+            model: String::new(),
         }));
         assert!(Record::worth_keeping(&KernelEvent::ChildSessionClosed {
             child_session_id: "s/c1".into(),
@@ -920,6 +980,53 @@ mod tests {
         assert_eq!(records, expected);
         let Record::User { images, .. } = &records[1] else { unreachable!() };
         assert_eq!(images[0].as_ptr(), image_ptr);
+    }
+
+    #[test]
+    fn folds_legacy_and_message_rewinds_with_steers() {
+        let steer =
+            |text: &str| Record::Event { event: KernelEvent::SteerInjected { text: text.into() } };
+        let legacy: Record = serde_json::from_str(
+            r#"{"t":"rewind","turn":1,"conversation":true,"files":0,"prompt":"旧第二问"}"#,
+        )
+        .unwrap();
+        let rewind = |turn, conversation| Record::RewindMessage {
+            turn,
+            conversation,
+            files: 0,
+            prompt: "插话".into(),
+        };
+        let mut records = vec![
+            Record::user("第一问"),
+            chunk("保留的回答"),
+            steer("第一处插话"),
+            chunk("保留的插话回复"),
+            Record::user("旧第二问"),
+            steer("旧第二处插话"),
+            legacy,
+            Record::user("新第二问"),
+            steer("新第二处插话"),
+            chunk("撤回的回答"),
+            rewind(3, false),
+            rewind(3, true),
+        ];
+        let expected = [0, 1, 2, 3, 6, 7, 11].map(|index| &records[index]);
+        assert_eq!(iter_effective(&records).collect::<Vec<_>>(), expected);
+        let folded = into_effective(records.clone());
+        assert_eq!(iter_effective(&folded).collect::<Vec<_>>(), expected);
+
+        // 再切到更早的插话时，中间几次回退的备注也一起丢掉。
+        records.push(rewind(1, true));
+        records.push(Record::user("换个问法"));
+        let legacy_after =
+            Record::Rewind { turn: 1, conversation: true, files: 0, prompt: "换个问法".into() };
+        records.push(legacy_after.clone());
+        let folded = into_effective(records);
+        assert_eq!(
+            folded,
+            [Record::user("第一问"), chunk("保留的回答"), rewind(1, true), legacy_after]
+        );
+        assert_eq!(into_effective(folded.clone()), folded);
     }
 
     #[test]

@@ -21,6 +21,7 @@ impl Inner {
         call: &ToolCall,
         flag: &Arc<AtomicBool>,
         routed: bool,
+        declared: &[ToolSpec],
     ) -> ToolOutput {
         // 聊天会话：不在名单里的工具一律回错误结果（模型照着续接前的文字瞎编、
         // 或者别家模型幻觉都会走到这里），不进 authorize
@@ -64,7 +65,7 @@ impl Inner {
                     "子任务里没有这个工具",
                 );
             }
-            return self.search_tools(session, &call.function.arguments, routed);
+            return self.search_tools(session, &call.function.arguments, routed, declared);
         }
         // 记忆不出网、不用授权：直接写 memory.json（见 memory 模块）。但它是写文件，
         // Plan 模式（只读）不给（工具列表里也没有，这里挡住模型硬调的）
@@ -120,19 +121,24 @@ impl Inner {
     ///
     /// 返回里必须说清楚「这一步已经发完了，下一轮才能调」：模型拿到工具结果时这一步的
     /// 请求已经发出去了，它在同一步里再调刚搜到的工具只会报「不在名单里」。
-    fn search_tools(&self, session: &str, arguments: &str, routed: bool) -> ToolOutput {
+    fn search_tools(
+        &self,
+        session: &str,
+        arguments: &str,
+        routed: bool,
+        declared: &[ToolSpec],
+    ) -> ToolOutput {
         let query = match tools::parse_tool_search(arguments) {
             Ok(query) => query,
             Err(message) => return ToolOutput::fail(message, "参数无效"),
         };
-        let candidates = self.tool_candidates(session, routed);
+        let candidates = self.tool_candidates(session, routed, declared);
         let found = tools::search(&query, &candidates);
         if found.is_empty() {
             return ToolOutput::ok(
                 format!(
                     "No tool matches \"{query}\". Try different words (a tool name or what you want \
-                     to do), or do it with the tools you already have. Tools already loaded in this \
-                     session are not listed again."
+                     to do). Tools already available in this request are omitted from search."
                 ),
                 format!("没找到「{query}」"),
             );
@@ -143,18 +149,20 @@ impl Inner {
             let Some(state) = sessions.get_mut(session) else {
                 return ToolOutput::fail("This session is gone.", "会话已结束");
             };
-            state.step_seq += 1;
-            let step = state.step_seq;
-            for name in &found {
+            let previous_count = state.loaded_tools.len();
+            // 给最匹配的结果最新的序号，让它优先进入下一次请求。
+            state.step_seq += found.len() as u64;
+            for (rank, name) in found.iter().enumerate() {
                 if !state.loaded_tools.contains(name) {
                     state.loaded_tools.push(name.clone());
                 }
-                // 刚搜出来的排最前：预算不够时先保它们
-                state.tool_last_step.insert(name.clone(), step);
+                state.tool_last_step.insert(name.clone(), state.step_seq - rank as u64);
             }
-            state.loaded_tools.clone()
+            (state.loaded_tools.len() != previous_count).then(|| state.loaded_tools.clone())
         };
-        self.emit(Some(session), KernelEvent::ToolsLoaded { names });
+        if let Some(names) = names {
+            self.emit(Some(session), KernelEvent::ToolsLoaded { names });
+        }
         let lines: Vec<String> = found
             .iter()
             .map(|name| match candidates.iter().find(|(candidate, _)| candidate == name) {
@@ -164,9 +172,8 @@ impl Inner {
             .collect();
         ToolOutput::ok(
             format!(
-                "Found {} tool(s):\n{}\n\nThey are available from your NEXT request onwards. This \
-                 request is already sent, so do not call them in this same step — say what you are \
-                 going to do with them, and call them in the next round.",
+                "Found {} tool(s):\n{}\n\nThese tools get priority in your NEXT request. Call them \
+                 once they appear in your tools. If one is still missing, search for its exact name.",
                 found.len(),
                 lines.join("\n")
             ),
@@ -176,8 +183,13 @@ impl Inner {
 
     /// `tool_search` 的候选语料：这个会话「能拿但还没声明」的工具（名字, 说明）。
     ///
-    /// 语料就是工具定义本身（和 `run_steps` 里那份一致），不另维护一份描述；已加载的不再给。
-    fn tool_candidates(&self, session: &str, routed: bool) -> Vec<(String, String)> {
+    /// 搜索排除当前请求声明的工具，已加载但因预算未声明的可以再次搜到。
+    fn tool_candidates(
+        &self,
+        session: &str,
+        routed: bool,
+        declared: &[ToolSpec],
+    ) -> Vec<(String, String)> {
         let (disabled, plugin_scope) = {
             let sessions = self.sessions.lock().unwrap();
             sessions
@@ -209,11 +221,12 @@ impl Inner {
                 ));
             }
         }
-        let loaded = self.loaded_tools(session);
+        let declared: std::collections::HashSet<_> =
+            declared.iter().map(|spec| subagent::spec_name(spec)).collect();
         candidates
             .into_iter()
             .filter(|(name, _)| tools::exposure(name) == tools::Exposure::Deferred)
-            .filter(|(name, _)| !loaded.contains(name))
+            .filter(|(name, _)| !declared.contains(name.as_str()))
             .collect()
     }
 
@@ -434,6 +447,7 @@ impl Inner {
         calls: &[ToolCall],
         flag: &Arc<AtomicBool>,
         routed: bool,
+        declared: &[ToolSpec],
     ) -> Option<Vec<ToolOutput>> {
         let mut outputs = Vec::with_capacity(calls.len());
         let mut rest = calls;
@@ -447,7 +461,7 @@ impl Inner {
                 .count()
                 .min(PARALLEL_TOOLS);
             if n < 2 {
-                let output = self.run_tool(session, cwd, &rest[0], flag, routed);
+                let output = self.run_tool(session, cwd, &rest[0], flag, routed, declared);
                 let halt = output.stop_turn;
                 outputs.push(output);
                 rest = &rest[1..];
@@ -613,36 +627,50 @@ impl Inner {
         }
         // 后台任务记在这个会话名下（事件里按会话分组）
         bgtasks::set_current(self.kernel_id, session);
-        if let Action::ShellBackground { command, cwd, on_complete: Some(instruction) } = action {
-            if self.is_subagent(session) {
-                return ToolOutput::fail(
-                    "Automatic follow-up requires a main session.",
-                    "子会话不支持自动续办",
-                );
-            }
-            let origin = self.sessions.lock().unwrap().get(session).and_then(|s| s.turn.clone());
-            let Some(origin) = origin.filter(|_| !stopped()) else {
-                return ToolOutput::fail("cancelled", "已中断");
+        if let Action::ShellBackground { command, cwd, on_complete } = action {
+            let followup = if let Some(instruction) = on_complete {
+                if self.is_subagent(session) {
+                    return ToolOutput::fail(
+                        "Automatic follow-up requires a main session.",
+                        "子会话不支持自动续办",
+                    );
+                }
+                let origin =
+                    self.sessions.lock().unwrap().get(session).and_then(|s| s.turn.clone());
+                let Some(origin) = origin.filter(|_| !stopped()) else {
+                    return ToolOutput::fail("cancelled", "已中断");
+                };
+                Some(bgtasks::Followup { instruction: instruction.clone(), origin })
+            } else {
+                None
             };
             return tools::start_background(
                 command,
                 cwd,
-                Some(bgtasks::Followup { instruction: instruction.clone(), origin }),
+                followup,
+                self.capture_goal_command(session, command, cwd),
                 stopped,
             );
         }
-        let output = action.run(
-            stopped,
-            &|output| {
-                let id = call_id.to_string();
-                self.emit(Some(session), KernelEvent::ToolCallProgress { id, output });
-            },
-            keep,
-        );
+        let progress = |output| {
+            let id = call_id.to_string();
+            self.emit(Some(session), KernelEvent::ToolCallProgress { id, output });
+        };
+        if let Action::Shell { command, cwd, timeout } = action {
+            let evidence = self.capture_goal_command(session, command, cwd);
+            let (output, exit_code) =
+                tools::run_shell_with_status(command, cwd, *timeout, stopped, &progress);
+            if let Some(evidence) = evidence {
+                evidence.finish(exit_code);
+            }
+            return output;
+        }
+        let output = action.run(stopped, &progress, keep);
         if let (Some(path), Some(before)) = (target, before)
             && let Some(after) = checkpoint::read_snapshot(&path)
             && before != after
         {
+            self.record_goal_file_change(session, &path);
             let path = path.to_string_lossy().into_owned();
             self.emit(Some(session), KernelEvent::FileChanged { path, before, after });
         }
@@ -738,7 +766,14 @@ impl Inner {
                             Action::Mcp { server, tool, arguments, .. } => {
                                 self.mcp.call(server, tool, arguments.clone(), &stopped)
                             }
-                            Action::Task { description, prompt, agent, wait } => self.run_task(
+                            Action::Task {
+                                description,
+                                prompt,
+                                agent,
+                                todo_id,
+                                isolation,
+                                wait,
+                            } => self.run_task(
                                 session,
                                 cwd,
                                 subagent::RunSpec {
@@ -747,6 +782,13 @@ impl Inner {
                                     agent: agent.as_deref(),
                                     prompt,
                                     context: None,
+                                    todo_id: todo_id.as_deref(),
+                                    workspace: match isolation {
+                                        Some(subagent::Isolation::Worktree) => {
+                                            subagent::WorkspaceRequest::New
+                                        }
+                                        None => subagent::WorkspaceRequest::Shared,
+                                    },
                                     wait: *wait,
                                 },
                                 flag,
@@ -822,6 +864,10 @@ impl Inner {
         output
     }
 
+    fn child_model(&self, role_model: Option<&str>, parent_model: &str) -> String {
+        role_model.or(self.subagent_model.as_deref()).unwrap_or(parent_model).to_owned()
+    }
+
     /// 子任务后台执行，工具回执带回子会话 ID。
     pub(super) fn run_task(
         &self,
@@ -830,7 +876,16 @@ impl Inner {
         spec: subagent::RunSpec<'_>,
         parent_flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
-        let subagent::RunSpec { task: call_id, description, agent, prompt, context, wait } = spec;
+        let subagent::RunSpec {
+            task: call_id,
+            description,
+            agent,
+            prompt,
+            context,
+            todo_id,
+            workspace,
+            wait,
+        } = spec;
         let name = agent.unwrap_or(subagent::GENERAL);
         let scope = {
             let sessions = self.sessions.lock().unwrap();
@@ -844,9 +899,35 @@ impl Inner {
                 "没有这个角色",
             );
         };
+        if !matches!(workspace, subagent::WorkspaceRequest::Shared)
+            && (self.mode(session) == MODE_PLAN
+                || !["write_file", "edit_file", "shell", "shell_background"]
+                    .iter()
+                    .any(|tool| subagent::allows(&agent, tool)))
+        {
+            return ToolOutput::fail(
+                "Worktree isolation is available for writing tasks outside Plan mode.",
+                "当前模式或角色不能创建独立工作树",
+            );
+        }
+        let mut worktree = match subagent::PreparedWorktree::prepare(workspace, cwd) {
+            Ok(worktree) => worktree,
+            Err(message) => return ToolOutput::fail(message, "准备子任务工作树失败"),
+        };
         let child = format!("{session}/{call_id}");
-        let request =
+        let mut request =
             context.map_or_else(|| prompt.to_owned(), |context| context.follow_up(prompt));
+        if let Some(tree) = &worktree {
+            request.push_str(&format!(
+                "\n\nWork in your Git worktree at {} on branch {}. Its original baseline is commit {}. \
+                 Keep all edits, Git operations and build output in this tree. Leave the parent \
+                 working directory and its branch untouched, and report the changes for review.",
+                tree.path.display(), tree.meta.branch, tree.meta.base,
+            ));
+            if tree.parent_dirty {
+                request.push_str(" The parent's uncommitted files are outside your baseline.");
+            }
+        }
         let (flag, round) = {
             let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
@@ -860,9 +941,30 @@ impl Inner {
                 {
                     return ToolOutput::fail("cancelled", "已中断");
                 }
+                if let Some(id) = todo_id
+                    && !parent.todos.iter().any(|entry| entry.id.as_deref() == Some(id))
+                {
+                    return ToolOutput::fail(
+                        format!(
+                            "No todo with ID `{id}` in the current list. Set it with todo_write first."
+                        ),
+                        "找不到对应待办",
+                    );
+                }
                 // 配额就在插会话的这把锁里查：同一轮并行的 `task` 不会一起挤过
                 if parent.subagents.contains_key(call_id) {
                     return ToolOutput::fail("This task ID already exists.", "子任务 ID 已存在");
+                }
+                if let Some(tree) = &worktree
+                    && parent.subagents.values().any(|run| {
+                        run.running
+                            && run.worktree.as_ref().is_some_and(|(path, _)| path == &tree.path)
+                    })
+                {
+                    return ToolOutput::fail(
+                        "A subagent is already using this worktree.",
+                        "该工作树正在使用",
+                    );
                 }
                 let active =
                     parent.subagents.values().filter(|run| run.running && !run.closed).count();
@@ -878,17 +980,15 @@ impl Inner {
                 }
                 let flag = Arc::new(AtomicBool::new(false));
                 let state = SessionState {
-                    cwd: parent.cwd.clone(),
+                    cwd: worktree
+                        .as_ref()
+                        .map_or_else(|| parent.cwd.clone(), |tree| tree.path.clone()),
                     // 跟着主会话走：`chat_web_of` / `is_chat` 按子会话自己的 ID 查这两项
                     // （聊天里没有 task 工具，目前开不出聊天的子会话，免得以后漏掉）
                     kind: parent.kind,
                     web: parent.web,
                     // 角色写了模型 → 设置里的子任务模型 → 跟主会话
-                    model: agent
-                        .model
-                        .clone()
-                        .or_else(|| self.subagent_model.clone())
-                        .unwrap_or_else(|| parent.model.clone()),
+                    model: self.child_model(agent.model.as_deref(), &parent.model),
                     // 子任务跟主会话的档位走（用户中途换档也跟上）
                     thinking: parent.thinking,
                     history: vec![ChatMessage::new("user", request)],
@@ -906,6 +1006,9 @@ impl Inner {
                     tools_tokens: 0,
                     turn: Some(flag.clone()),
                     waiting_goal: None,
+                    active_goal: None,
+                    goal_progress: None,
+                    goal_evidence: Default::default(),
                     accepts_subagent_input: true,
                     turns: parent.turns,
                     agent: Some(agent.clone()),
@@ -933,7 +1036,10 @@ impl Inner {
                 (state, flag)
             };
             let model = state.model.clone();
+            let child_cwd = state.cwd.clone();
             let mut run = subagent::RunRecord::new(agent.name.clone(), prompt.to_owned());
+            run.todo_id = todo_id.map(str::to_owned);
+            run.worktree = worktree.as_ref().map(|tree| (tree.path.clone(), tree.meta.clone()));
             let round = run.manage(child.clone());
             run.origin = Some(parent_flag.clone());
             sessions.get_mut(session).unwrap().subagents.insert(call_id.to_owned(), run);
@@ -945,6 +1051,7 @@ impl Inner {
                     task: call_id.to_owned(),
                     agent: agent.name.clone(),
                     prompt: prompt.to_owned(),
+                    todo_id: todo_id.map(str::to_owned),
                 },
             );
             // 一等托管子会话：界面据此建一个只读 Session，父卡片也能跳到它
@@ -960,13 +1067,15 @@ impl Inner {
                     },
                     agent: agent.name.clone(),
                     prompt: prompt.to_owned(),
-                    cwd: cwd.to_path_buf(),
+                    cwd: child_cwd,
                     model,
                     async_run: true,
+                    worktree: worktree.as_ref().map(|tree| tree.meta.clone()),
                 },
             );
             (flag, round)
         };
+        self.track_goal_child(session, parent_flag, call_id);
         // 立刻把子会话 ID 交回主会话，线程跑完自己发终态。
         {
             let Some(inner) = self.me() else {
@@ -980,7 +1089,19 @@ impl Inner {
                 });
             match spawned {
                 Ok(_) => {
-                    let content = format!("Started subagent `{child}` in the background. ");
+                    let mut content = format!("Started subagent `{child}` in the background. ");
+                    if let Some(tree) = &mut worktree {
+                        tree.keep();
+                        content.push_str(&format!(
+                            "Worktree: {} (branch {}, base {}). ",
+                            tree.path.display(),
+                            tree.meta.branch,
+                            tree.meta.base,
+                        ));
+                        if tree.parent_dirty {
+                            content.push_str("Parent uncommitted changes remain in the parent. ");
+                        }
+                    }
                     if wait {
                         subagent::wait_output(
                             content + "Its report will wake this conversation automatically.",
@@ -1043,6 +1164,19 @@ impl Inner {
         follow_up: Option<String>,
     ) {
         if let Some(prompt) = follow_up {
+            let worktree = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(parent)
+                .and_then(|state| state.subagents.get(call_id))
+                .and_then(|run| run.worktree.clone());
+            if let Some((path, meta)) = worktree
+                && let Err(message) = subagent::PreparedWorktree::verify(&path, &meta)
+            {
+                self.finish_child(parent, child, call_id, flag, Steps::Failed(message));
+                return;
+            }
             if let Err(err) = self.wake_history(child) {
                 self.finish_child(parent, child, call_id, flag, Steps::Failed(err.to_string()));
                 return;
@@ -1238,7 +1372,19 @@ impl Inner {
                         "子会话还在跑",
                     );
                 }
-                Some(_) => {}
+                Some(run) => {
+                    if let Some((root, _)) = &run.worktree
+                        && sessions[session].subagents.values().any(|other| {
+                            other.running
+                                && other.worktree.as_ref().is_some_and(|(path, _)| path == root)
+                        })
+                    {
+                        return ToolOutput::fail(
+                            "A subagent is already using this worktree.",
+                            "该工作树正在使用",
+                        );
+                    }
+                }
             }
             // 续发也要占一个「同时运行」的名额
             let active = sessions
@@ -1257,9 +1403,15 @@ impl Inner {
                     "同时运行的子会话已达上限",
                 );
             }
+            let parent_model = sessions[session].model.clone();
             let Some(state) = sessions.get_mut(&child) else {
                 return ToolOutput::fail(format!("Subagent `{child}` is closed."), "子会话已关闭");
             };
+            let model = self.child_model(
+                state.agent.as_ref().and_then(|agent| agent.model.as_deref()),
+                &parent_model,
+            );
+            state.model.clone_from(&model);
             let flag = Arc::new(AtomicBool::new(false));
             state.turn = Some(flag.clone());
             state.turns += 1;
@@ -1274,10 +1426,12 @@ impl Inner {
                 KernelEvent::ChildSessionPrompted {
                     child_session_id: child.clone(),
                     prompt: prompt.to_owned(),
+                    model,
                 },
             );
             (flag, round)
         };
+        self.track_goal_child(session, parent_flag, &call);
         let Some(inner) = self.me() else {
             return ToolOutput::fail("cancelled", "已中断");
         };

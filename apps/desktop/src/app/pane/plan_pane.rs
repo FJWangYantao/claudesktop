@@ -78,19 +78,11 @@ impl ChatApp {
     /// 最近一条计划（内核 `TodoWrite` 写的那一版）；没有就是空。
     /// `transcript` 里存的就是 `ChatItem`，从后往前找第一条 `Plan`。
     pub(crate) fn plan_rows(&self) -> Vec<crate::model::PlanRow> {
-        self.session()
-            .transcript
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                crate::model::ChatItem::Plan(rows) if !rows.is_empty() => Some(rows.to_vec()),
-                _ => None,
-            })
-            .unwrap_or_default()
+        self.session().latest_plan_rows().to_vec()
     }
 
     /// 计划 Pane 的正文。
-    pub(crate) fn render_plan_tab(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_plan_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.plan_rows();
         if rows.is_empty() {
             return empty_note("这个会话还没有计划：让它先把步骤列出来").into_any_element();
@@ -123,7 +115,7 @@ impl ChatApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(Self::render_plan(&rows, false)),
+                    .child(self.render_plan(&rows, false, "plan-pane-links".into(), cx)),
             )
             .into_any_element()
     }

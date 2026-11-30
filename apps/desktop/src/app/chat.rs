@@ -8,6 +8,7 @@ use super::body_cache::{AgentBodyView, BodyKind, CodeCopy};
 use super::menu::{MenuList, diff_stat, menu_item, menu_panel};
 use super::motion::{self, Reveal};
 use super::rewind::file_name;
+use super::subagent_view::{TaskStatus, task_title};
 use super::widgets::Surface;
 use crate::model::*;
 use crate::session::{
@@ -1855,7 +1856,13 @@ impl ChatApp {
 
     /// 对话里的计划：一轮进行中时它钉在输入框上方，这里只留一行进度（`compact`）；
     /// 结束后在这里完整显示最终状态。
-    pub(super) fn render_plan(rows: &[PlanRow], compact: bool) -> Div {
+    pub(super) fn render_plan(
+        &self,
+        rows: &[PlanRow],
+        compact: bool,
+        scope: ElementId,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if compact {
             let (done, total, current) = plan_progress(rows);
             return step_line(Icon::new(IconAll::ListTodo).size_3p5().text_color(rgb(INK_SOFT)))
@@ -1879,7 +1886,42 @@ impl ChatApp {
             .border_color(rgb(LINE))
             .bg(rgb(CARD))
             .child(plan_header(rows).text_color(rgb(INK_SOFT)).pb_0p5())
-            .children(rows.iter().map(plan_row))
+            .children(rows.iter().map(|row| self.render_plan_row(row, &scope, cx)))
+    }
+
+    fn render_plan_row(&self, row: &PlanRow, scope: &ElementId, cx: &mut Context<Self>) -> Div {
+        let session = self.session();
+        let mut children: Vec<_> = session.todo_subagents(row).collect();
+        if children.is_empty() {
+            return plan_row(row);
+        }
+        children.sort_unstable_by_key(|(task, _)| *task);
+        let scope = std::sync::Arc::new(scope.clone());
+        let links = children.into_iter().filter_map(|(task, run)| {
+            let card = session.subagent_card(task)?;
+            let title = task_title(card, &run.agent);
+            let status = TaskStatus::new(card, Some(run));
+            let state = match status {
+                TaskStatus::Completed => "查看报告",
+                TaskStatus::Failed if !card.result.is_empty() => card.result.as_ref(),
+                _ => status.label(),
+            };
+            let label: SharedString = format!("{title} · {state}").into();
+            let tip = label.clone();
+            let task = task.to_owned();
+            let id = ElementId::NamedChild(scope.clone(), task.clone().into());
+            Some(
+                Self::message_action(id, IconAll::FileText, label, cx)
+                    .min_w_0()
+                    .max_w_full()
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_task(task.clone(), cx))),
+            )
+        });
+        div()
+            .v_flex()
+            .child(plan_row(row))
+            .child(div().v_flex().items_start().min_w_0().pl(STEP_INDENT).children(links))
     }
 
     /// 概览卡中的步骤最多两行，完整文本在计划 Pane 中查看。
@@ -1891,7 +1933,8 @@ impl ChatApp {
     /// 窗口跟着正在做的那一项走；点标题收成一行（只显示进度和当前项）。
     pub(super) fn render_pinned_plan(&self, cx: &mut Context<Self>) -> Option<Div> {
         let s = self.session();
-        let ChatItem::Plan(rows) = &s.transcript[s.pinned_plan()?] else {
+        let plan = s.pinned_plan()?;
+        let ChatItem::Plan(rows) = &s.transcript[plan] else {
             return None;
         };
         if rows.is_empty() {
@@ -1899,8 +1942,10 @@ impl ChatApp {
         }
         let folded = s.plan_folded;
         let (_, total, current) = plan_progress(rows);
+        let has_subagents = rows.iter().any(|row| s.todo_subagents(row).next().is_some());
         let header = plan_header(rows)
             .id("pinned-plan")
+            .flex_1()
             .text_color(rgb(INK_SOFT))
             .cursor_pointer()
             .hover(|d| d.text_color(rgb(INK)))
@@ -1923,7 +1968,15 @@ impl ChatApp {
             .border_color(rgb(LINE))
             .bg(rgb(CARD))
             .shadow(raised_shadow())
-            .child(header);
+            .child(div().h_flex().gap_2().child(header).when(has_subagents, |d| {
+                d.child(
+                    Self::message_action("pinned-plan-reports", IconAll::FileText, "子任务", cx)
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_pane(super::pane::PaneKind::Plan, window, cx);
+                        })),
+                )
+            }));
         if folded {
             card = card.children(current.map(plan_row));
         } else {
@@ -2396,7 +2449,9 @@ impl ChatApp {
             ChatItem::Question { questions, answer, .. } => {
                 Self::render_question(idx, questions, answer)
             }
-            ChatItem::Plan(rows) => Self::render_plan(rows, layout.compact),
+            ChatItem::Plan(rows) => {
+                self.render_plan(rows, layout.compact, ("plan-links", idx).into(), cx)
+            }
             ChatItem::Agent(text) => self.render_agent(idx, None, text, window, cx),
             ChatItem::Failed { message, kind } => self.render_failed(idx, message, *kind, cx),
             ChatItem::Compaction { state, open, .. } => {
@@ -2414,8 +2469,9 @@ impl ChatApp {
 
     /// 后台任务回执行：等宽命令 + 退出码 + 耗时，右端标「自动续办 / 已结束」。
     fn render_background_receipt(idx: usize, receipt: &BackgroundReceipt) -> Div {
-        if receipt.subagent_count.is_some() {
-            return step_line(Icon::new(IconAll::Check).size_3p5().text_color(rgb(INK_SOFT)))
+        if receipt.subagent_count.is_some() || receipt.goal_resumed {
+            let icon = if receipt.goal_resumed { IconAll::Play } else { IconAll::Check };
+            return step_line(Icon::new(icon).size_3p5().text_color(rgb(INK_SOFT)))
                 .pt_1()
                 .border_t_1()
                 .border_color(rgb(LINE))
@@ -2704,6 +2760,8 @@ pub(super) fn render_jump_button(
         .justify_center()
         .items_center()
         .cursor_pointer()
+        // 浮在列表上时独占点击，滚轮仍交给列表。
+        .block_mouse_except_scroll()
         .hover(|d| d.bg(rgb(HOVER)))
         .tooltip(move |window, cx| {
             Tooltip::new(if unseen { "有新内容，回到底部" } else { "回到底部" }).build(window, cx)

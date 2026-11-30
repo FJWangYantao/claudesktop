@@ -45,16 +45,16 @@ impl Session {
         let mut reverted_now: HashMap<String, bool> = HashMap::new();
         // 回退过的轮次不显示（日志只追加，读的时候折算）
         for record in claudesktop_core::into_effective(records) {
+            if record.user_message().is_some() {
+                s.review_pending = false;
+                reverted_now.clear();
+            }
             match record {
-                Record::User { text, images, .. } => {
-                    s.review_pending = false;
-                    reverted_now.clear();
-                    s.transcript.push(ChatItem::User {
-                        text: text.into(),
-                        images: images.iter().map(PathBuf::from).collect(),
-                        files: Default::default(),
-                    })
-                }
+                Record::User { text, images, .. } => s.transcript.push(ChatItem::User {
+                    text: text.into(),
+                    images: images.iter().map(PathBuf::from).collect(),
+                    files: Default::default(),
+                }),
                 Record::Event { event } => {
                     s.apply_event(event, None);
                 }
@@ -166,7 +166,8 @@ impl Session {
                         *slot = Some(answer);
                     }
                 }
-                Record::Rewind { conversation, files, prompt, .. } => {
+                Record::Rewind { conversation, files, prompt, .. }
+                | Record::RewindMessage { conversation, files, prompt, .. } => {
                     s.note(rewind_note(conversation, files, &prompt))
                 }
                 // 检查点只在回退 / 审查时用，界面上不显示
@@ -188,6 +189,7 @@ impl Session {
         // 上次退出时还在进行的东西一律收尾
         s.finish_thinking();
         s.replaying = false;
+        s.goal_recovery = s.goal.is_some();
         let mut unfinished = s.busy;
         for item in s.transcript.iter_mut() {
             match item {
@@ -213,7 +215,7 @@ impl Session {
         s.interrupt_running_tools();
         s.merge_permissions();
         // 关应用时这一轮还在跑：补一张卡片说清楚，并给「继续」（不然只剩几行「已中断」，不知道下一步）
-        if unfinished {
+        if unfinished && !s.goal_recovery {
             s.transcript.push(ChatItem::Failed {
                 message: SharedString::default(),
                 kind: FailureKind::Unfinished,
@@ -357,6 +359,9 @@ impl Session {
             self.animated_group = None;
         }
         self.plan_folded = false;
+        self.goal = None;
+        self.goal_recovery = false;
+        self.pending_goal_resume = false;
         // 上下文变短了，用量等下一轮第一步请求完内核再报
         self.context_tokens = 0;
         self.context_breakdown = None;
@@ -465,6 +470,8 @@ impl Session {
         self.resuming = false;
         self.ready = false;
         self.autoprompt = None;
+        self.pending_goal_resume = false;
+        self.goal_recovery = self.goal.is_some();
         self.restored = self.has_user_message();
         // 当前模式随新内核会话重新交回去：用户选的（或新对话默认的）模式不该因为重连丢掉
         self.pending_mode = self.modes.get(self.permission_mode).map(|m| m.id.clone());
@@ -496,6 +503,8 @@ impl Session {
         self.ready = false;
         // 内核已经没了：待发的首条消息 / 续接标记都不能留着，否则控制接口的等待者会一直等
         self.autoprompt = None;
+        self.pending_goal_resume = false;
+        self.goal_recovery = self.goal.is_some();
         self.resuming = false;
         self.cancel_pending_permissions(kernel);
         self.interrupt_running_tools();
@@ -520,6 +529,7 @@ impl Session {
             duration_secs,
             resumed,
             subagent_count: None,
+            goal_resumed: false,
         }));
     }
 
@@ -530,6 +540,19 @@ impl Session {
         event: KernelEvent,
         kernel: Option<&Arc<dyn Kernel>>,
     ) -> Option<claudesktop_core::UserPrompt> {
+        // 目标检查点只更新恢复卡片，不能打断正文合批或重试倒计时。
+        let event = match event {
+            KernelEvent::GoalChanged { goal } => {
+                if self.goal.as_ref().map(|goal| &goal.id) != goal.as_ref().map(|goal| &goal.id) {
+                    self.goal_recovery = false;
+                    self.pending_goal_resume = false;
+                }
+                self.goal = goal;
+                return None;
+            }
+            KernelEvent::GoalEvidenceUpdated { .. } => return None,
+            event => event,
+        };
         let rows_before = self.transcript.len();
         let turn_ended = matches!(event, KernelEvent::TurnEnded { .. });
         // 后台起标题不是「来了新内容」：不算进 `content_seq`，否则用户停在吸附带里会被
@@ -651,10 +674,11 @@ impl Session {
                 self.turn_streamed.push(&text);
                 self.buffer_chunk(text, true);
             }
-            KernelEvent::SubagentStarted { task, agent, prompt } => {
+            KernelEvent::SubagentStarted { task, agent, prompt, todo_id } => {
                 let run = self.subagent(&task);
                 run.agent = agent.into();
                 run.prompt = prompt.into();
+                run.todo_id = todo_id;
                 run.bump_content();
                 if self.next_subagent_view.as_deref() == Some(&task) {
                     self.viewing_task = self.next_subagent_view.take();
@@ -948,10 +972,12 @@ impl Session {
                 }
             }
             KernelEvent::PlanReplaced { entries } => {
+                self.plan_revision += 1;
                 self.finish_thinking();
                 let rows: Vec<PlanRow> = entries
                     .into_iter()
                     .map(|e| PlanRow {
+                        id: e.id,
                         status: PlanStatus::parse(&e.status),
                         text: e.content.into(),
                     })
@@ -1071,6 +1097,21 @@ impl Session {
                     duration_secs: 0,
                     resumed: true,
                     subagent_count: Some(count),
+                    goal_resumed: false,
+                }));
+            }
+            KernelEvent::GoalResumed { .. } => {
+                self.goal_recovery = false;
+                self.pending_goal_resume = false;
+                self.finish_thinking();
+                self.transcript.push(ChatItem::BackgroundResume(crate::model::BackgroundReceipt {
+                    id: SharedString::default(),
+                    command: SharedString::default(),
+                    exit_code: None,
+                    duration_secs: 0,
+                    resumed: true,
+                    subagent_count: None,
+                    goal_resumed: true,
                 }));
             }
             KernelEvent::BackgroundExited { id, command, exit_code, duration_secs } => {
@@ -1104,6 +1145,8 @@ impl Session {
             | KernelEvent::ToolsLoaded { .. }
             | KernelEvent::McpStatus { .. }
             | KernelEvent::BackgroundTasks { .. }
+            | KernelEvent::GoalChanged { .. }
+            | KernelEvent::GoalEvidenceUpdated { .. }
             | KernelEvent::MemoryChanged { .. }
             | KernelEvent::MemorySuggested { .. } => {}
             KernelEvent::AuthRequired { methods, message, .. } => {
@@ -1301,7 +1344,7 @@ impl Session {
                     // 第一项一加进来就算在做
                     let status =
                         if rows.is_empty() { PlanStatus::InProgress } else { PlanStatus::Pending };
-                    rows.push(PlanRow { text: (*row).into(), status });
+                    rows.push(PlanRow { id: None, text: (*row).into(), status });
                 }
             }
             MockAction::PlanRowDone(i) => {

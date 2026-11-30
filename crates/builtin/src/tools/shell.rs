@@ -40,10 +40,11 @@ pub(crate) fn start_background(
     command: &str,
     cwd: &Path,
     followup: Option<crate::bgtasks::Followup>,
+    evidence: Option<crate::orchestrator::CommandEvidenceCapture>,
     stopped: &dyn Fn() -> bool,
 ) -> ToolOutput {
     let waiting = followup.is_some();
-    match crate::bgtasks::start(command, cwd, followup, stopped) {
+    match crate::bgtasks::start(command, cwd, followup, evidence, stopped) {
         Ok(id) if waiting => ToolOutput {
             wait_background: true,
             ..ToolOutput::ok(
@@ -174,7 +175,7 @@ pub fn run_command(command: &str, cwd: &Path, timeout: Duration) -> ToolOutput {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd
     };
-    run_shell_in(cmd, cwd, timeout, &|| false, &|_| {}, cfg!(unix))
+    run_shell_in(cmd, cwd, timeout, &|| false, &|_| {}, cfg!(unix)).0
 }
 
 /// 结束整个进程组（`own_group` = 子进程是用 `process_group(0)` 起的组长）。
@@ -199,17 +200,27 @@ pub(super) fn run_shell(
     should_stop: &dyn Fn() -> bool,
     progress: &dyn Fn(String),
 ) -> ToolOutput {
+    run_shell_with_status(command, cwd, timeout, should_stop, progress).0
+}
+
+pub(crate) fn run_shell_with_status(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+    should_stop: &dyn Fn() -> bool,
+    progress: &dyn Fn(String),
+) -> (ToolOutput, Option<i32>) {
     run_shell_in(shell_command(command), cwd, timeout, should_stop, progress, false)
 }
 
-pub(super) fn run_shell_in(
+fn run_shell_in(
     mut cmd: Command,
     cwd: &Path,
     timeout: Duration,
     should_stop: &dyn Fn() -> bool,
     progress: &dyn Fn(String),
     own_group: bool,
-) -> ToolOutput {
+) -> (ToolOutput, Option<i32>) {
     let mut child = match cmd
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -218,7 +229,12 @@ pub(super) fn run_shell_in(
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return ToolOutput::fail(format!("Failed to start shell: {e}"), "无法启动 shell"),
+        Err(e) => {
+            return (
+                ToolOutput::fail(format!("Failed to start shell: {e}"), "无法启动 shell"),
+                None,
+            );
+        }
     };
     // 边读边攒：后台进程继承了管道时读不到 EOF，退出后最多再等一会儿就取已读到的部分
     let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
@@ -305,14 +321,14 @@ pub(super) fn run_shell_in(
     let code = status.and_then(|s| s.code());
     if let Some(why) = interrupted {
         let _ = write!(out, "\n[command {why} after {}s]", started.elapsed().as_secs());
-        return ToolOutput::fail(
-            clip_output(out),
-            if why == "cancelled" { "已中断" } else { "超时" },
+        return (
+            ToolOutput::fail(clip_output(out), if why == "cancelled" { "已中断" } else { "超时" }),
+            None,
         );
     }
     let first_line =
         |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-    match code {
+    let output = match code {
         Some(0) => {
             let summary = first_line(&stdout);
             if out.is_empty() {
@@ -336,5 +352,6 @@ pub(super) fn run_shell_in(
                 },
             )
         }
-    }
+    };
+    (output, code)
 }

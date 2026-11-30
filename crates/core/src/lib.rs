@@ -52,12 +52,25 @@ use std::sync::Arc;
 /// 计划条目的 UI 投影（协议无关）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanEntryView {
+    /// 自研内核给可关联子任务的待办保留的标识。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// 条目内容（人类可读）
     pub content: String,
     /// 优先级（high / medium / low）
     pub priority: String,
     /// 状态（pending / in_progress / completed）
     pub status: String,
+}
+
+/// 可从会话日志恢复的目标进度。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalProgress {
+    pub id: String,
+    pub objective: String,
+    pub remaining: usize,
+    pub child_tasks: Vec<String>,
+    pub waiting_background: bool,
 }
 
 /// agent 上报的会话模式（ACP `modes`）。含义由 agent 决定：
@@ -381,9 +394,17 @@ pub enum KernelEvent {
         auth_methods: Vec<AuthMethodView>,
     },
     /// 创建会话需要登录；方法由 agent 在 initialize 时上报
-    AuthRequired { token: u64, methods: Vec<AuthMethodView>, message: String },
+    AuthRequired {
+        token: u64,
+        methods: Vec<AuthMethodView>,
+        message: String,
+    },
     /// 一次登录流程结束；成功才自动重试此前失败的会话
-    AuthCompleted { method_id: String, success: bool, message: String },
+    AuthCompleted {
+        method_id: String,
+        success: bool,
+        message: String,
+    },
     /// 一个会话创建完成（`session/new` 响应到达）；事件的 `session` 即其 ID
     Started {
         /// 创建会话时调用方给的令牌，用来把响应对回发起方
@@ -403,14 +424,22 @@ pub enum KernelEvent {
         resumed: bool,
     },
     /// agent 回复的流式文本块（追加渲染）
-    AgentMessageChunk { text: String },
+    AgentMessageChunk {
+        text: String,
+    },
     /// agent 思考过程的流式文本块
-    AgentThoughtChunk { text: String },
+    AgentThoughtChunk {
+        text: String,
+    },
     /// 用户消息回显块（部分 agent 会流式回显用户输入）
-    UserMessageChunk { text: String },
+    UserMessageChunk {
+        text: String,
+    },
     /// 运行中的一轮收到了插话，已在步间作为新的用户消息追加进上下文
     /// （见 [`Kernel::steer`]）。界面把它落成一行真实用户消息。
-    SteerInjected { text: String },
+    SteerInjected {
+        text: String,
+    },
     /// 本轮由后台结果唤起；上下文不是用户指令。后面的展示字段是界面留痕用的
     /// （旧日志里没有，全部带默认值）
     BackgroundResumed {
@@ -429,7 +458,20 @@ pub enum KernelEvent {
     /// 子任务报告或等待超时已可领取。只唤醒宿主，不进日志。
     SubagentWaitReady,
     /// 后台子任务唤起主会话。上下文是任务数据，不代表用户授权。
-    SubagentResumed { context: String, count: usize },
+    SubagentResumed {
+        context: String,
+        count: usize,
+    },
+    GoalChanged {
+        goal: Option<GoalProgress>,
+    },
+    GoalResumed {
+        context: String,
+    },
+    GoalEvidenceUpdated {
+        goal_id: String,
+        evidence: serde_json::Value,
+    },
     /// 一条普通后台命令自己退出了（没有待续办）：只在对话里留一道轻回执，
     /// 不进重建的上下文，也不切开当前用户轮次
     BackgroundExited {
@@ -457,7 +499,13 @@ pub enum KernelEvent {
     },
     /// 子 agent（自研内核的 `task` 工具）开始干活：派它的 task 调用 ID、角色名、交给它的任务说明
     /// （界面在子任务详情页显示；不进主会话的上下文）
-    SubagentStarted { task: String, agent: String, prompt: String },
+    SubagentStarted {
+        task: String,
+        agent: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        todo_id: Option<String>,
+    },
     /// 子 agent 的回复 / 思考文本块（`thought` 为真是思考）；同上，只给子任务详情页
     SubagentChunk {
         task: String,
@@ -466,11 +514,23 @@ pub enum KernelEvent {
         thought: bool,
     },
     /// 用户给正在执行的子任务追加的指令。
-    SubagentInstruction { task: String, text: String },
+    SubagentInstruction {
+        task: String,
+        text: String,
+    },
     /// ACP 子会话可以再次工作，活动状态与单次运行的终态分开同步。
-    SubagentActivityChanged { task: String, activity: SubagentActivity },
+    SubagentActivityChanged {
+        task: String,
+        activity: SubagentActivity,
+    },
     /// ACP 会话间消息按消息 ID 更新，流式块追加到同一条消息。
-    SubagentMessage { task: String, message: String, from_parent: bool, text: String, append: bool },
+    SubagentMessage {
+        task: String,
+        message: String,
+        from_parent: bool,
+        text: String,
+        append: bool,
+    },
     /// 子任务本次执行的结束原因；报告可为空或为已收到的部分结果。
     SubagentFinished {
         task: String,
@@ -505,9 +565,16 @@ pub enum KernelEvent {
         /// 是否异步后台运行（false = 同步阻塞，true = 异步）
         #[serde(default)]
         async_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<WorktreeMeta>,
     },
     /// 父会话 agent 向已有托管子会话追加了一轮指令（多轮协作）
-    ChildSessionPrompted { child_session_id: String, prompt: String },
+    ChildSessionPrompted {
+        child_session_id: String,
+        prompt: String,
+        #[serde(default)]
+        model: String,
+    },
     /// 托管子会话结束（完成 / 失败 / 取消 / 被父会话关闭）：界面据此自动归档子会话
     ChildSessionClosed {
         child_session_id: String,
@@ -536,14 +603,25 @@ pub enum KernelEvent {
     },
     /// 运行中的工具到目前为止的输出（预览，见 [`output_tail_preview`]）：只给界面看，不进日志，
     /// 跑完后由带最终输出的 `ToolCallUpdated` 替换
-    ToolCallProgress { id: String, output: String },
+    ToolCallProgress {
+        id: String,
+        output: String,
+    },
     /// 工具调用涉及的文件改动（可能在执行前作为预览发出，同一路径再次发出时替换）
-    ToolCallDiff { id: String, diff: DiffView },
+    ToolCallDiff {
+        id: String,
+        diff: DiffView,
+    },
     /// ACP 工具的结构化展示内容（文本、资源说明、终端占位）；和 `raw_output` 分开保存，
     /// 后到的原始输出不会覆盖它。`content` 字段每次全量替换。
-    ToolCallContent { id: String, output: String },
+    ToolCallContent {
+        id: String,
+        output: String,
+    },
     /// 计划整体替换（ACP 语义：每次都是全量列表）
-    PlanReplaced { entries: Vec<PlanEntryView> },
+    PlanReplaced {
+        entries: Vec<PlanEntryView>,
+    },
     /// 权限请求已按策略自动应答（`auto_approve` 开启时：allow_once 优先）
     PermissionAuto {
         title: String,
@@ -578,11 +656,19 @@ pub enum KernelEvent {
         questions: Vec<QuestionView>,
     },
     /// 客户端代执行的 fs 读请求结果
-    FsRead { path: String, ok: bool },
+    FsRead {
+        path: String,
+        ok: bool,
+    },
     /// 客户端代执行的 fs 写请求结果
-    FsWrite { path: String, ok: bool },
+    FsWrite {
+        path: String,
+        ok: bool,
+    },
     /// 一轮对话结束（`session/prompt` 响应到达）
-    TurnEnded { stop_reason: String },
+    TurnEnded {
+        stop_reason: String,
+    },
     /// 本轮 token 用量（provider 报告时才有）。自研内核每走完一步工具循环就报一次，
     /// 跑着的时候就能看到用量和上下文在涨；ACP agent 通常只在轮末报
     UsageUpdated {
@@ -602,22 +688,39 @@ pub enum KernelEvent {
         task: Option<String>,
     },
     /// agent 的完整配置项变化（模型、思考档位及其他选项）；只更新会话状态，不进模型历史
-    ConfigOptionsChanged { options: Vec<ConfigOptionView> },
+    ConfigOptionsChanged {
+        options: Vec<ConfigOptionView>,
+    },
     /// agent 从另一侧改变了权限模式；只同步选择，不回发 set_mode
-    CurrentModeChanged { mode_id: String },
+    CurrentModeChanged {
+        mode_id: String,
+    },
     /// agent 可执行的斜杠命令 / Skills 全量替换
-    AvailableCommandsChanged { commands: Vec<AvailableCommandView> },
+    AvailableCommandsChanged {
+        commands: Vec<AvailableCommandView>,
+    },
     /// ACP 的上下文占用与累计费用；不能累加进本轮 token
-    ContextUsageUpdated { usage: ContextUsageView },
+    ContextUsageUpdated {
+        usage: ContextUsageView,
+    },
     /// 上下文的五类拆分（自研内核每步请求后报一次；ACP 不报）。
     /// 不进日志：重放的历史会话先用总量画单色，下一轮再来五类
-    ContextBreakdownUpdated { breakdown: ContextBreakdown },
+    ContextBreakdownUpdated {
+        breakdown: ContextBreakdown,
+    },
     /// ACP 按 ID 更新的压缩实体（摘要和错误总是当前完整状态）
-    CompactionUpdated { compaction: CompactionView },
+    CompactionUpdated {
+        compaction: CompactionView,
+    },
     /// 创建会话失败（`session/new` 报错）；连接仍然可用
-    SessionFailed { token: u64, message: String },
+    SessionFailed {
+        token: u64,
+        message: String,
+    },
     /// 本轮提示失败（如未登录、模型报错）；连接仍然可用
-    PromptFailed { message: String },
+    PromptFailed {
+        message: String,
+    },
     /// 端点返回瞬态错误（限流 / 5xx），内核等 `delay_ms` 后自动第 `attempt` 次重试；
     /// 本轮还在进行，界面据此显示倒计时
     Retrying {
@@ -639,25 +742,42 @@ pub enum KernelEvent {
         context_tokens: u64,
     },
     /// 压缩失败；自动压缩时这一轮照常继续
-    CompactFailed { message: String },
+    CompactFailed {
+        message: String,
+    },
     /// 内核致命错误（连接断开、初始化失败等，内核不再可用）
     Fatal(String),
     /// 内核改了一个文件：改之前 / 之后的完整内容（None = 文件不存在）。
     /// 给 UI 存检查点用（见 [`checkpoint`]）；内容可能很大，不原样进日志，由 UI 转成 `Record::FileChanged`
-    FileChanged { path: String, before: Option<String>, after: Option<String> },
+    FileChanged {
+        path: String,
+        before: Option<String>,
+        after: Option<String>,
+    },
     /// 内核给这一轮的工具清单动了：`names` 是通过 `tool_search` 额外声明给模型的工具
     /// （见「方案-内核提速.md」阶段 2）。不进对话流，由 UI 转成 `Record::ToolLoadout`，
     /// 续接时内核照着它把名单还回去。
-    ToolsLoaded { names: Vec<String> },
+    ToolsLoaded {
+        names: Vec<String>,
+    },
     /// 工具把图片带回来了（`read_file` 读到的图、MCP 的多模态结果）：界面在工具行里画缩略图。
     /// 内容是 base64，可能很大，**不进日志**（续接后缩略图不再有，图还在磁盘上）。
-    ToolCallImages { id: String, images: Vec<PromptImage> },
+    ToolCallImages {
+        id: String,
+        images: Vec<PromptImage>,
+    },
     /// MCP 服务器的连接状态（连接级事件，配置变了 / 某个服务器状态变了就整份重发）
-    McpStatus { servers: Vec<McpServerView> },
+    McpStatus {
+        servers: Vec<McpServerView>,
+    },
     /// 内核用模型给会话起了个新标题（第一轮结束后）；界面更新侧栏，失败不发
-    TitleGenerated { title: String },
+    TitleGenerated {
+        title: String,
+    },
     /// 后台命令的状态变了（启动 / 结束 / 被停掉）：整份任务列表（最近的在前）
-    BackgroundTasks { tasks: Vec<BackgroundTaskView> },
+    BackgroundTasks {
+        tasks: Vec<BackgroundTaskView>,
+    },
     /// 记忆里多了一条 / 更新了一条（界面刷新计数，不进对话流）
     MemoryChanged {
         /// `project` 或 `global`（见 `memory::Scope::name`）
@@ -667,7 +787,9 @@ pub enum KernelEvent {
     },
     /// 一轮结束后提炼出的「候选」记忆：只进设置页顶部「待确认」，用户点「收下」才落盘。
     /// 不进对话流、不进日志（误记的代价比漏记大：设计说明第四节）
-    MemorySuggested { candidates: Vec<MemoryCandidateView> },
+    MemorySuggested {
+        candidates: Vec<MemoryCandidateView>,
+    },
 }
 
 /// 一条待确认的记忆（`KernelEvent::MemorySuggested`）。
@@ -836,6 +958,9 @@ impl KernelEvent {
             Self::BackgroundResumed { .. } => "background_resumed",
             Self::SubagentWaitReady => "subagent_wait_ready",
             Self::SubagentResumed { .. } => "subagent_resumed",
+            Self::GoalChanged { .. } => "goal_changed",
+            Self::GoalResumed { .. } => "goal_resumed",
+            Self::GoalEvidenceUpdated { .. } => "goal_evidence_updated",
             Self::BackgroundExited { .. } => "background_exited",
             Self::SteerInjected { .. } => "steer_injected",
             Self::ToolCallStarted { .. } => "tool_call_started",
@@ -1165,6 +1290,10 @@ pub trait Kernel: Send + Sync {
         _objective: String,
     ) -> anyhow::Result<()> {
         anyhow::bail!("当前内核不支持 /goal")
+    }
+
+    fn resume_goal(&self, _session: &str) -> anyhow::Result<()> {
+        anyhow::bail!("当前内核不支持恢复目标")
     }
     /// 请求取消某会话的当前轮（尽力而为）。
     fn cancel(&self, session: &str) -> anyhow::Result<()>;

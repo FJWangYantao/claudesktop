@@ -209,6 +209,8 @@ impl Action {
                     description: a.description.trim().to_string(),
                     prompt: a.prompt,
                     agent: a.subagent_type.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+                    todo_id: a.todo_id.map(|id| id.trim().to_owned()),
+                    isolation: a.isolation,
                     wait: a.wait.unwrap_or(true),
                 }
             }
@@ -261,6 +263,7 @@ impl Action {
 
     pub fn access(&self) -> Access {
         match self {
+            Self::Task { isolation: Some(_), .. } => Access::Exec,
             // 子任务本身不用授权：它里面的每个调用照常问
             Self::Read { .. }
             | Self::List { .. }
@@ -323,6 +326,9 @@ impl Action {
                 }
             }
             Self::TaskClose { child } => format!("Close {child}"),
+            Self::Task { description, isolation: Some(_), .. } => {
+                format!("Task {description}（独立 worktree）")
+            }
             Self::Task { description, agent, .. } => match agent {
                 Some(agent) if agent != crate::subagent::GENERAL => {
                     format!("Task {description}（{agent}）")
@@ -475,7 +481,7 @@ impl Action {
                 run_shell(command, cwd, *timeout, should_stop, progress)
             }
             Self::ShellBackground { command, cwd, .. } => {
-                start_background(command, cwd, None, should_stop)
+                start_background(command, cwd, None, None, should_stop)
             }
             Self::ShellFollowup { id, instruction } => {
                 match crate::bgtasks::update_followup(id, instruction) {

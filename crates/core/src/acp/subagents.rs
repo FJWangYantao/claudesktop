@@ -114,6 +114,7 @@ impl Subagents {
         }
         if new || !update.description.is_undefined() {
             events.push(KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: child.task.clone(),
                 agent: String::new(),
                 prompt: match &update.description {

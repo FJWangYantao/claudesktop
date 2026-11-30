@@ -140,6 +140,10 @@ fn main() {
                 let t_window_open = t0.elapsed();
                 cx.new(|cx| {
                     let app = ChatApp::new(window, cx);
+                    #[cfg(windows)]
+                    if !quiet {
+                        ChatApp::install_close_handler(window, cx);
+                    }
                     let t_app_new = t0.elapsed();
                     if bench {
                         eprintln!(
@@ -245,6 +249,8 @@ fn main() {
                             // = dock | dock-open | menu（只在 headless-screenshot 构建里有效）
                             let open = std::env::var("CLAUDESKTOP_OPEN").unwrap_or_default();
                             match open.as_str() {
+                                #[cfg(all(windows, feature = "headless-screenshot"))]
+                                "close-window" => { ChatApp::open_close_prompt(cx.entity(), window, cx); }
                                 "settings" => app.open_settings(window, cx),
                                 "model-menu" => app.open_settings_at(4, window, cx),
                                 #[cfg(feature = "headless-screenshot")]

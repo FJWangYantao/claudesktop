@@ -175,7 +175,7 @@ fn goal_reviews_and_routes_tools_on_the_original_session() {
         happy_stream("未经验证的候选结果"),
         tool_calls(&[
             ("read-proof", "read_file", serde_json::json!({"path":"proof.txt"})),
-            ("attempt-delegation", "task", serde_json::json!({"prompt":"不应派发"})),
+            ("discover", "tool_search", serde_json::json!({"query":"subagent"})),
         ]),
         happy_stream("标记已在文件中得到验证"),
     ]);
@@ -216,6 +216,7 @@ fn goal_reviews_and_routes_tools_on_the_original_session() {
     let tools = tool_names(&body(&exec_requests, 0));
     assert!(tools.contains(&"read_file".into()));
     assert!(!tools.iter().any(|name| name == "task"));
+    assert!(tool_names(&body(&exec_requests, 2)).contains(&"task".into()));
     assert!(body(&exec_requests, 1).to_string().contains("读取 proof.txt"));
     assert!(
         tool_contents(&body(&exec_requests, 2))
@@ -225,6 +226,66 @@ fn goal_reviews_and_routes_tools_on_the_original_session() {
     let review = body(&plan_requests, 2).to_string();
     assert!(review.contains("EVIDENCE-ORCHESTRATOR-77"));
     assert!(review.contains("标记已在文件中得到验证"));
+}
+
+#[test]
+fn goal_review_retains_early_checks_and_marks_them_stale_after_file_changes() {
+    let dir = workdir("goal-evidence");
+    std::fs::write(dir.join("proof.txt"), "before").unwrap();
+    let early_command = "echo early-check-marker";
+    let latest_command = "echo final-check-marker";
+    let (plan_url, plan_requests) = serve(vec![
+        happy_stream("核对文件内容"),
+        happy_stream(r#"{"status":"continue","message":"请重新验证改过的文件"}"#),
+        happy_stream(r#"{"status":"complete"}"#),
+    ]);
+    let reads: Vec<_> = (0..50)
+        .map(|i| (format!("read-{i}"), "read_file", serde_json::json!({"path":"proof.txt"})))
+        .collect();
+    let calls: Vec<_> =
+        reads.iter().map(|(id, tool, args)| (id.as_str(), *tool, args.clone())).collect();
+    let (exec_url, _) = serve(vec![
+        tool_call("early", "shell", serde_json::json!({"command":early_command})),
+        tool_call("edit", "write_file", serde_json::json!({"path":"proof.txt","content":"after"})),
+        tool_calls(&calls),
+        happy_stream("文件已经核对"),
+        tool_call("late", "shell", serde_json::json!({"command":latest_command})),
+        happy_stream("在最终文件上重新验证"),
+    ]);
+    let mut config = goal_config("http://127.0.0.1:1/v1".into(), dir);
+    config.orchestrator = Some(OrchestratorConfig {
+        planner: model_route(plan_url, "planning-model", Protocol::OpenAiCompat),
+        executor: model_route(exec_url, "executing-model", Protocol::OpenAiCompat),
+    });
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("修改并核对文件"), "修改并核对文件".into()).unwrap();
+    for n in 1..=3 {
+        let (id, _) = h.permission(n);
+        h.kernel.resolve_permission(id, Some("allow_once".into())).unwrap();
+    }
+    h.wait("goal verified", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"));
+    let review = |index| -> serde_json::Value {
+        serde_json::from_str(
+            body(&plan_requests, index)["messages"][1]["content"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let first = review(1);
+    assert!(!first["recent_transcript"].as_str().unwrap().contains(early_command));
+    let evidence = &first["goal_evidence"];
+    let old = &evidence["command_results"][0];
+    assert_eq!(old["command"], early_command);
+    assert_eq!(old["exit_code"], 0);
+    assert_eq!(old["observed_edit_during_or_after"], true);
+    assert_eq!(old["parent_workspace"], true);
+    assert!(evidence["observed_file_changes"][0]["path"].as_str().unwrap().ends_with("proof.txt"));
+    let second = review(2);
+    let current = &second["goal_evidence"]["command_results"][0];
+    assert_eq!(current["command"], latest_command);
+    assert_eq!(current["exit_code"], 0);
+    assert_eq!(current["observed_edit_during_or_after"], false);
+    h.kernel.shutdown();
 }
 
 #[test]
@@ -351,6 +412,12 @@ fn goal_resumes_after_all_its_background_commands_finish() {
     assert_eq!(h.text(false), "两项检查均完成");
     let resumed = body(&requests, 4).to_string();
     assert!(resumed.contains("proof-one") && resumed.contains("proof-two"));
+    let request = body(&requests, 4);
+    let review: serde_json::Value =
+        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let commands = review["goal_evidence"]["command_results"].as_array().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert!(commands.iter().all(|command| command["exit_code"] == 0));
     assert!(!h.kernel.resume_background(&sid).unwrap());
     h.kernel.shutdown();
 }
@@ -1051,6 +1118,54 @@ fn tool_search_loads_a_deferred_tool_for_the_next_request() {
     );
     // 工具行不占位（它只改下一轮的工具清单）
     assert_eq!(h.count(|e| matches!(e, KernelEvent::ToolCallStarted { id, .. } if id == "s1")), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_search_recovers_a_previously_loaded_task_evicted_by_the_budget() {
+    let dir = workdir("tool-search-evicted-task");
+    let config_path = mock_mcp_config(&dir);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["mcpServers"]["mock"]["env"] = serde_json::json!({ "MOCK_MCP_SCHEMA_TOOLS": "1" });
+    std::fs::write(&config_path, config.to_string()).unwrap();
+
+    let large_tool = "mcp__mock__schema_0000";
+    let search = |id, query| tool_call(id, "tool_search", serde_json::json!({ "query": query }));
+    let (base, bodies) = serve(vec![
+        search("s1", "task"),
+        search("s2", large_tool),
+        search("s3", "task"),
+        search("s4", "task"),
+        happy_stream("已找到派发工具"),
+    ]);
+    let h = Harness::with_mcp(base, dir.clone(), config_path);
+    h.wait_mcp_ready();
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("找到子任务工具")).unwrap();
+    h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    assert!(tool_names(&body(&bodies, 1)).iter().any(|name| name == "task"));
+    let evicted = tool_names(&body(&bodies, 2));
+    assert!(evicted.iter().any(|name| name == large_tool), "{evicted:?}");
+    assert!(!evicted.iter().any(|name| name == "task"), "{evicted:?}");
+
+    let restored = body(&bodies, 3);
+    assert!(tool_names(&restored).iter().any(|name| name == "task"));
+    assert!(
+        restored["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("\n- task:")
+    );
+
+    let repeated = body(&bodies, 4);
+    assert!(
+        !repeated["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("\n- task:")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3420,8 +3535,10 @@ fn task_runs_a_subagent_and_returns_its_report() {
         r.session.as_deref().is_none_or(|s| s == sid || s.starts_with(&child_prefix))
     }));
     assert_eq!(
-        h.count(|e| matches!(e, KernelEvent::SubagentStarted { task, agent, prompt }
-            if task == "t1" && agent == "scout" && prompt == "Find the secret in notes.txt")),
+        h.count(
+            |e| matches!(e, KernelEvent::SubagentStarted { task, agent, prompt, todo_id: None }
+            if task == "t1" && agent == "scout" && prompt == "Find the secret in notes.txt")
+        ),
         1
     );
     let sub_text: String = h
@@ -4024,6 +4141,426 @@ fn gated_report(reply: Reply) -> (std::sync::mpsc::Sender<()>, Reply) {
 }
 
 #[test]
+fn parallel_subagent_worktrees_keep_parent_and_sibling_edits_separate() {
+    use claudesktop_core::git;
+    use std::process::Command;
+
+    // 单独进程设置数据路径，避免同一测试进程里其他内核收到环境变量的改动。
+    const TEST: &str = "parallel_subagent_worktrees_keep_parent_and_sibling_edits_separate";
+    const FIXTURE: &str = "CLAUDESKTOP_TEST_SUBAGENT_WORKTREE_ROOT";
+    let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = workdir("subagent-worktree");
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(FIXTURE, &root)
+            .env("CLAUDESKTOP_DATA_DIR", root.join("data"))
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    };
+    let dir = root.join("repo");
+    std::fs::create_dir(&dir).unwrap();
+    git::git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+    std::fs::write(dir.join("same.txt"), "baseline").unwrap();
+    git::git(&dir, &["add", "same.txt"]).unwrap();
+    git::git(
+        &dir,
+        &["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base"],
+    )
+    .unwrap();
+    std::fs::write(dir.join("same.txt"), "parent edits").unwrap();
+
+    let write = |id, content| {
+        tool_call(id, "write_file", serde_json::json!({"path":"same.txt","content":content}))
+    };
+    let (first, first_reply) = gated_report(write("write-a", "first edit"));
+    let (second, second_reply) = gated_report(write("write-b", "second edit"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call("search", "tool_search", serde_json::json!({"query":"subagent"})),
+            tool_calls(&[
+                (
+                    "a",
+                    "task",
+                    serde_json::json!({"description":"A","prompt":"Edit file A","isolation":"worktree","wait":false}),
+                ),
+                (
+                    "b",
+                    "task",
+                    serde_json::json!({"description":"B","prompt":"Edit file B","isolation":"worktree","wait":false}),
+                ),
+            ]),
+            happy_stream("已派发"),
+            tool_call(
+                "send",
+                "task_send",
+                serde_json::json!({"child_id":"a","prompt":"Continue editing"}),
+            ),
+            happy_stream("已核对"),
+        ],
+        vec![
+            first_reply,
+            second_reply,
+            happy_stream("完成"),
+            happy_stream("完成"),
+            write("write-again", "follow-up edit"),
+            happy_stream("已更新"),
+        ],
+    );
+    let h = Harness::with_cwd(base, dir.clone());
+    let sid = h.start();
+    h.kernel.set_mode(&sid, "acceptEdits").unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("分开修改同一个文件")).unwrap();
+    for n in 1..=2 {
+        let (request, _) = h.permission(n);
+        h.kernel.resolve_permission(request, Some("allow_once".into())).unwrap();
+    }
+    h.wait_n("both isolated children created", 2, |event| {
+        matches!(event, KernelEvent::ChildSessionCreated { worktree: Some(_), .. })
+    });
+    let trees: HashMap<_, _> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.event {
+            KernelEvent::ChildSessionCreated { call_id, cwd, worktree: Some(meta), .. } => {
+                Some((call_id.clone(), (cwd.clone(), meta.clone())))
+            }
+            _ => None,
+        })
+        .collect();
+    for (path, _) in trees.values() {
+        assert_eq!(std::fs::read_to_string(path.join("same.txt")).unwrap(), "baseline");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body.contains("You are a subagent"))
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline, "两个隔离的子任务请求未到齐");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    first.send(()).unwrap();
+    second.send(()).unwrap();
+    h.wait_n("both reports available", 2, |event| {
+        matches!(event, KernelEvent::ChildSessionClosed { outcome: SubagentOutcome::Completed, .. })
+    });
+    h.wait("main turn ended", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    let (a, _) = &trees["a"];
+    let (b, _) = &trees["b"];
+    let sibling_edit = std::fs::read_to_string(b.join("same.txt")).unwrap();
+    let mut edits = [std::fs::read_to_string(a.join("same.txt")).unwrap(), sibling_edit.clone()];
+    edits.sort();
+    assert_eq!(edits, ["first edit", "second edit"]);
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("继续 A")).unwrap();
+    h.resume_subagents_until_end(&sid, 2);
+    assert_eq!(std::fs::read_to_string(a.join("same.txt")).unwrap(), "follow-up edit");
+    assert_eq!(std::fs::read_to_string(b.join("same.txt")).unwrap(), sibling_edit);
+    assert_eq!(std::fs::read_to_string(dir.join("same.txt")).unwrap(), "parent edits");
+    assert!(h.events.lock().unwrap().iter().all(|event| {
+        event.session.as_deref() != Some(sid.as_str())
+            || !matches!(event.event, KernelEvent::FileChanged { .. })
+    }));
+    h.kernel.close_session(&sid);
+    assert!(a.is_dir() && b.is_dir());
+    h.kernel.shutdown();
+}
+
+#[test]
+fn subagent_reports_keep_their_todo_ids_after_reorder_and_reopen() {
+    let a = serde_json::json!({"id":"verify-a","content":"核对甲","status":"in_progress"});
+    let b = serde_json::json!({"id":"verify-b","content":"核对乙","status":"in_progress"});
+    let replies = ["第一条请求的报告", "第二条请求的报告"];
+    let (first, first_reply) = gated_report(happy_stream(replies[0]));
+    let (second, second_reply) = gated_report(happy_stream(replies[1]));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call("plan", "todo_write", serde_json::json!({"todos":[&a,&b]})),
+            tool_call("discover", "tool_search", serde_json::json!({"query":"subagent"})),
+            tool_calls(&[
+                (
+                    "agent-a",
+                    "task",
+                    serde_json::json!({"description":"核对甲","prompt":"Inspect sample alpha","todo_id":"verify-a","wait":false}),
+                ),
+                (
+                    "agent-b",
+                    "task",
+                    serde_json::json!({"description":"核对乙","prompt":"Inspect sample beta","todo_id":"verify-b","wait":false}),
+                ),
+            ]),
+            tool_call("reorder", "todo_write", serde_json::json!({"todos":[&b,&a]})),
+            happy_stream("已派发核对"),
+            happy_stream("复核结果已收到"),
+        ],
+        vec![first_reply, second_reply, happy_stream("重新核对甲")],
+    );
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("并行核对两份样本")).unwrap();
+    h.wait("plan reordered", |e| {
+        matches!(e, KernelEvent::PlanReplaced { entries }
+            if entries.len() == 2 && entries[0].id.as_deref() == Some("verify-b")
+                && entries[1].id.as_deref() == Some("verify-a")
+                && entries.iter().all(|entry| entry.status == "in_progress")
+        )
+    });
+    h.wait("original turn ended", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    // 子线程到达 HTTP 服务的顺序不固定。按实际请求找到闸门，先放行乙，再放行甲。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let beta_index = loop {
+        {
+            let arrivals = arrivals.lock().unwrap();
+            let mut children =
+                arrivals.iter().filter(|(_, body)| body.contains("You are a subagent"));
+            if let (Some((_, first)), Some((_, _))) = (children.next(), children.next()) {
+                break usize::from(!first.contains("Inspect sample beta"));
+            }
+        }
+        assert!(Instant::now() < deadline, "两条子任务请求未到齐");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut gates = [Some(first), Some(second)];
+    for (task, index) in [("agent-b", beta_index), ("agent-a", 1 - beta_index)] {
+        gates[index].take().unwrap().send(()).unwrap();
+        h.wait("linked child finished", |e| {
+            matches!(e, KernelEvent::SubagentFinished {
+            task: id, outcome: SubagentOutcome::Completed, report: Some(report), ..
+        } if id == task && report == replies[index])
+        });
+    }
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::PlanReplaced { .. })), 2);
+
+    h.wait_n("both child rounds ended", 2, |e| matches!(e, KernelEvent::ChildSessionClosed { .. }));
+    let mut records = vec![Record::user("并行核对两份样本")];
+    records.extend(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry.session.as_deref() == Some(sid.as_str())
+                    && Record::worth_keeping(&entry.event)
+            })
+            .map(|entry| Record::Event { event: entry.event.clone() }),
+    );
+    let saved = serde_json::to_vec(&records).unwrap();
+    let records: Vec<Record> = serde_json::from_slice(&saved).unwrap();
+    for (task, todo) in [("agent-a", "verify-a"), ("agent-b", "verify-b")] {
+        assert!(records.iter().any(|record| matches!(record, Record::Event {
+            event: KernelEvent::SubagentStarted { task: id, todo_id: Some(todo_id), .. }
+        } if id == task && todo_id == todo)));
+    }
+
+    h.kernel.close_session(&sid);
+    h.kernel.resume_session(2, &sid, SessionSpec::default(), &records).unwrap();
+    let resumed = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::Started { token: 2, session_id, resumed: true, .. } => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let retry = h.kernel.request_subagent(&resumed, "agent-a", SubagentRequest::Retry).unwrap();
+    let SubagentDispatch::Started { task } = retry else { panic!("重试未派发") };
+    h.wait("retry linked to the same todo", |e| {
+        matches!(e, KernelEvent::SubagentStarted {
+        task: id, todo_id: Some(todo_id), ..
+    } if id == &task && todo_id == "verify-a")
+    });
+    h.resume_subagents_until_end(&resumed, 2);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn goal_reopens_with_one_completed_report_and_waits_for_explicit_resume() {
+    let verification = "echo saved-workspace-check";
+    let (first, ready) = gated_report(happy_stream("SAVED-REPORT"));
+    let (_second, pending) = gated_report(happy_stream("LATE-REPORT"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            happy_stream("并行检查两项"),
+            tool_call("check", "shell", serde_json::json!({"command":verification})),
+            tool_calls(&[
+                ("a", "task", serde_json::json!({"description":"检查甲","prompt":"Inspect A"})),
+                ("b", "task", serde_json::json!({"description":"检查乙","prompt":"Inspect B"})),
+            ]),
+        ],
+        vec![ready, pending],
+    );
+    let mut config = goal_config(base, empty_dir());
+    config.max_steps = 8;
+    let h = Harness::configured(config);
+    let sid = h.start();
+    let objective = "保留完成的检查";
+    h.kernel.send_goal(&sid, UserPrompt::text(objective), objective.into()).unwrap();
+    let (permission, _) = h.permission(1);
+    h.kernel.resolve_permission(permission, Some("allow_once".into())).unwrap();
+    h.wait("goal parked", |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task"));
+    first.send(()).unwrap();
+    h.wait("first child recorded", |e| matches!(e, KernelEvent::ChildSessionClosed { report: Some(report), .. } if report == "SAVED-REPORT"));
+    let completed = arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, body)| body.contains("You are a subagent"))
+        .map(|(_, body)| if body.contains("Inspect A") { "a" } else { "b" })
+        .unwrap();
+    let interrupted = if completed == "a" { "b" } else { "a" };
+
+    let mut records = vec![Record::user(objective)];
+    records.extend(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry.session.as_deref() == Some(&sid) && Record::worth_keeping(&entry.event)
+            })
+            .map(|entry| Record::Event { event: entry.event.clone() }),
+    );
+    let saved = serde_json::to_vec(&records).unwrap();
+    let records: Vec<Record> = serde_json::from_slice(&saved).unwrap();
+    h.kernel.shutdown();
+
+    let (base, requests) = serve(vec![
+        happy_stream("根据已完成报告向用户询问是否重试"),
+        happy_stream("甲乙两项里还有一项需要用户决定"),
+        happy_stream(r#"{"status":"blocked","message":"请决定是否重试中断的检查"}"#),
+    ]);
+    let reopened = Harness::configured(goal_config(base, empty_dir()));
+    reopened.kernel.resume_session(2, &sid, SessionSpec::default(), &records).unwrap();
+    reopened.wait("reopened", |e| matches!(e, KernelEvent::Started { token: 2, .. }));
+    let session_id = reopened
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::Started { token: 2, session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!reopened.kernel.resume_background(&session_id).unwrap());
+    assert!(requests.lock().unwrap().is_empty());
+    reopened.kernel.resume_goal(&session_id).unwrap();
+    reopened.wait("goal resumed", |e| matches!(e, KernelEvent::GoalResumed { .. }));
+    let context = reopened
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::GoalResumed { context } => Some(context.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let work: serde_json::Value =
+        serde_json::from_str(context.split_once("Saved work:\n").unwrap().1).unwrap();
+    assert_eq!(work["finished_children"][0]["task"], completed);
+    assert_eq!(work["finished_children"][0]["report"], "SAVED-REPORT");
+    assert_eq!(work["interrupted_children"][0]["task"], interrupted);
+    reopened.wait(
+        "retained budget",
+        |e| matches!(e, KernelEvent::GoalChanged { goal: Some(goal) } if goal.remaining == 4),
+    );
+    reopened.wait(
+        "goal blocked",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "goal_blocked"),
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    let review = body(&requests, 2);
+    let input: serde_json::Value =
+        serde_json::from_str(review["messages"][1]["content"].as_str().unwrap()).unwrap();
+    let saved_check = &input["goal_evidence"]["command_results"][0];
+    assert_eq!(saved_check["command"], verification);
+    assert_eq!(saved_check["exit_code"], 0);
+    assert_eq!(saved_check["predates_workspace_reopen"], true);
+    assert!(reopened.kernel.resume_goal(&session_id).is_err());
+    reopened.kernel.shutdown();
+}
+
+#[test]
+fn goal_resumes_with_partial_reports_and_reviews_only_after_both_arrive() {
+    let (first, a) = gated_report(happy_stream("REPORT-A"));
+    let (second, b) = gated_report(happy_stream("REPORT-B"));
+    let (base, requests) = serve_routed(
+        vec![
+            happy_stream("并行检查两项"),
+            tool_call("discover", "tool_search", serde_json::json!({"query":"subagent"})),
+            tool_calls(&[
+                (
+                    "a",
+                    "task",
+                    serde_json::json!({"description":"检查一","prompt":"Inspect A","wait":false}),
+                ),
+                (
+                    "b",
+                    "task",
+                    serde_json::json!({"description":"检查二","prompt":"Inspect B","wait":false}),
+                ),
+            ]),
+            happy_stream("等待并行检查"),
+            happy_stream("根据第一份报告继续"),
+            happy_stream("只有第一份报告"),
+            happy_stream("汇总两份报告"),
+            happy_stream("两项已核对"),
+            happy_stream(r#"{"status":"complete"}"#),
+        ],
+        vec![a, b],
+    );
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("检查两项"), "检查两项".into()).unwrap();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    h.wait_n("goal waiting", 1, parked);
+    first.send(()).unwrap();
+    h.wait("first report ready", |e| matches!(e, KernelEvent::SubagentWaitReady));
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("goal still waiting", 2, parked);
+    assert!(!h.text(false).contains("只有第一份报告"));
+    assert_eq!(
+        h.count(
+            |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn")
+        ),
+        0
+    );
+    second.send(()).unwrap();
+    h.wait_n("second report ready", 2, |e| matches!(e, KernelEvent::SubagentWaitReady));
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait(
+        "reviewed",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    assert!(h.text(false).ends_with("两项已核对"));
+    let review = last_main_request(&requests).to_string();
+    assert!(review.contains("REPORT-A") && review.contains("REPORT-B"));
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+}
+
+#[test]
 fn four_subagents_resume_as_each_report_arrives_and_allow_user_turns() {
     let calls: Vec<_> = ["task-a", "task-b", "task-c", "task-d"]
         .into_iter()
@@ -4479,6 +5016,7 @@ fn finished_subagents_reclaim_history_and_release_capacity() {
     wait_for_snapshots(CHILDREN);
     assert_eq!(h.kernel.history_stats().resident_sessions, 1);
 
+    h.kernel.set_model(&sid, "replacement-model").unwrap();
     h.kernel.send_prompt(&sid, UserPrompt::text("再看看第一份")).unwrap();
     h.resume_subagents_until_end(&sid, 2);
     wait_for_snapshots(CHILDREN);
@@ -4492,8 +5030,9 @@ fn finished_subagents_reclaim_history_and_release_capacity() {
             .1
             .clone()
     };
-    let messages =
-        serde_json::from_str::<serde_json::Value>(&body).unwrap()["messages"].to_string();
+    let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(request["model"], "replacement-model");
+    let messages = request["messages"].to_string();
     assert!(messages.contains("Sample report 1"), "{messages}");
     assert_eq!(messages.matches("Inspect again").count(), 1, "{messages}");
 

@@ -94,7 +94,7 @@ impl ChatApp {
         delta: Pixels,
         precise: bool,
         position: Point<Pixels>,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) {
         let model = &self.settings_form.model_scroll;
         let top = -model.offset().y;
@@ -115,7 +115,6 @@ impl ChatApp {
                 precise || reduced,
             );
         }
-        self.content_view.update(cx, |_, cx| cx.notify());
     }
 
     fn push_page_wheel(
@@ -243,7 +242,10 @@ impl ChatApp {
             self.sessions[self.active].wheel = None;
             self.task_view.clear_motion();
             self.step_settings_wheel(window);
-            return v_flex().size_full().child(self.render_settings(window, cx)).into_any_element();
+            return v_flex()
+                .size_full()
+                .child(self.render_settings(content_view, window, cx))
+                .into_any_element();
         }
         let active = self.active;
         if let Some(message) = self.sessions[active].blocks_error.clone() {

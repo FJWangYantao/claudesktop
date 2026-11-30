@@ -253,17 +253,19 @@ impl super::ChatApp {
                 session.group_dir().as_os_str().len().hash(&mut hasher);
             }
         }
-        // 活跃会话的推进量：都是整数，零分配
+        // 活跃会话的推进量：同轮替换待办时，记录条数可能没有变化。
         let active = self.session();
         active.diff_revision.hash(&mut hasher);
         active.diff_epoch.hash(&mut hasher);
         active.transcript.len().hash(&mut hasher);
+        active.plan_revision.hash(&mut hasher);
         // 子代理的进度（步数和条目数）：按 id 排序后累加，避免 HashMap 顺序抖动
         let mut ids: Vec<&String> = active.subagents.keys().collect();
         ids.sort();
         for id in ids {
             id.len().hash(&mut hasher);
             let run = &active.subagents[id];
+            run.todo_id.hash(&mut hasher);
             run.items.len().hash(&mut hasher);
             run.outcome.map(|status| status as u8).hash(&mut hasher);
             run.activity.map(|status| status as u8).hash(&mut hasher);

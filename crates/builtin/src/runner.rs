@@ -41,14 +41,13 @@ pub(crate) fn run_pending_prompt(
         inner.emit(Some(&session), KernelEvent::Notice(warning));
     }
     if inner.prompt_hooks(&session, &flag) {
-        let goal = objective.map(|objective| Goal { objective, remaining: inner.max_steps });
-        if goal.is_some()
-            && let Some(state) = inner.sessions.lock().unwrap().get_mut(&session)
-            && !flag.load(Ordering::SeqCst)
-            && let Some((origin, _)) = state.waiting_goal.take()
-        {
-            origin.store(true, Ordering::SeqCst);
-        }
+        let goal = match objective {
+            Some(objective) => {
+                let Some(goal) = inner.start_goal(&session, &flag, objective) else { return };
+                Some(goal)
+            }
+            None => None,
+        };
         run_turn(inner, session, flag, goal);
     }
 }
@@ -65,22 +64,19 @@ pub(super) fn run_background(
     flag: Arc<AtomicBool>,
     resume: BackgroundResume,
 ) {
-    let (event, origin) = match resume {
+    let event = match resume {
         BackgroundResume::Command(req) => {
             // 在工作线程发领取后的快照，允许宿主在完成通知的回调里同步领取。
             bgtasks::notify_kernel(Some(inner.kernel_id));
-            (
-                KernelEvent::BackgroundResumed {
-                    id: req.id,
-                    context: req.context,
-                    command: req.command,
-                    exit_code: req.exit_code,
-                    duration_secs: req.duration_secs,
-                },
-                Some(req.origin),
-            )
+            KernelEvent::BackgroundResumed {
+                id: req.id,
+                context: req.context,
+                command: req.command,
+                exit_code: req.exit_code,
+                duration_secs: req.duration_secs,
+            }
         }
-        BackgroundResume::Subagents(req) => (req.event(), None),
+        BackgroundResume::Subagents(req) => req.event(),
     };
     let (KernelEvent::BackgroundResumed { context, .. }
     | KernelEvent::SubagentResumed { context, .. }) = &event
@@ -103,16 +99,44 @@ pub(super) fn run_background(
         return;
     }
     inner.emit(Some(&session), event);
-    let goal = origin.and_then(|origin| {
-        let mut sessions = inner.sessions.lock().unwrap();
-        let state = sessions.get_mut(&session)?;
-        if state.waiting_goal.as_ref().is_some_and(|(waiting, _)| Arc::ptr_eq(waiting, &origin)) {
-            state.waiting_goal.take().map(|(_, goal)| goal)
-        } else {
-            None
-        }
+    let goal = inner.sessions.lock().unwrap().get_mut(&session).and_then(|state| {
+        state.waiting_goal.take_if(|(origin, _)| Arc::ptr_eq(origin, &flag)).map(|(_, goal)| goal)
     });
+    if goal.is_some() {
+        let waiting = bgtasks::has_followup(inner.kernel_id, &session, &flag);
+        inner.checkpoint_goal(&session, &flag, None, Some(waiting));
+    }
     run_turn(inner, session, flag, goal);
+}
+
+pub(super) fn run_recovered_goal(
+    inner: Arc<Inner>,
+    session: String,
+    flag: Arc<AtomicBool>,
+    goal: Goal,
+    context: String,
+) {
+    if let Err(error) = inner.wake_history(&session) {
+        if let Some(state) = inner.sessions.lock().unwrap().get_mut(&session)
+            && state.active_goal.as_ref().is_some_and(|active| Arc::ptr_eq(active, &flag))
+        {
+            state.active_goal = None;
+        }
+        if inner.finish(&session, &flag) {
+            inner.emit(
+                Some(&session),
+                KernelEvent::PromptFailed { message: format!("恢复目标失败：{error:#}") },
+            );
+        }
+        return;
+    }
+    if !inner.commit(&session, &flag, vec![ChatMessage::new("user", context.clone())]) {
+        return;
+    }
+    inner.reset_denials(&session);
+    inner.emit(Some(&session), KernelEvent::GoalResumed { context });
+    inner.mark_goal_evidence_reopened(&session);
+    run_turn(inner, session, flag, Some(goal));
 }
 
 pub(crate) fn run_compact(
@@ -167,8 +191,8 @@ impl Drop for HistoryActivityGuard {
 
 /// 目标和剩余请求预算。命令等待期间随发起轮保存，结果回来后继续消耗同一份预算。
 pub(super) struct Goal {
-    objective: String,
-    remaining: usize,
+    pub(super) objective: String,
+    pub(super) remaining: usize,
 }
 
 /// 跑工具循环，当场报用量；收尾后再跑钩子、标题和记忆。
@@ -176,6 +200,9 @@ fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>, mut goal:
     let stop = match run_steps_with_goal(&inner, &session, &flag, goal.as_mut()) {
         Steps::Stopped => return, // cancel() 已经报告过 TurnEnded
         Steps::Failed(message) => {
+            if goal.is_some() {
+                inner.clear_goal(&session, &flag);
+            }
             // 和从日志重建的历史一致（见 history::rebuild）：失败也占一条 assistant 消息，
             // 用户点「重试」重发时不会出现两条连着的用户消息（Anthropic 要求交替）
             inner.commit(
@@ -195,12 +222,16 @@ fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>, mut goal:
         return;
     }
     let _activity = HistoryActivityGuard { inner: inner.clone(), session: session.clone() };
+    let is_goal = goal.is_some();
     if stop == "waiting_for_task"
         && let Some(goal) = goal
         && let Some(state) = inner.sessions.lock().unwrap().get_mut(&session)
         && !flag.load(Ordering::SeqCst)
     {
         state.waiting_goal = Some((flag.clone(), goal));
+    }
+    if is_goal && stop != "waiting_for_task" {
+        inner.clear_goal(&session, &flag);
     }
     if !inner.finish(&session, &flag) {
         return;
@@ -317,6 +348,7 @@ fn run_steps_with_goal(
         None => (None, &mut normal_budget),
     };
     let routing = Routing::new(inner, session, objective);
+    let restrict_subagents = routing.is_some() && objective.is_none();
     let executor = routing.as_ref().and_then(|route| route.executor);
     let mut guidance = None;
     if let Some(route) = &routing {
@@ -327,6 +359,9 @@ fn run_steps_with_goal(
             ));
         }
         *remaining -= 1;
+        if objective.is_some() {
+            inner.checkpoint_goal(session, flag, Some(*remaining), None);
+        }
         match route.plan(inner, session, objective, &stopped) {
             _ if stopped() => return Steps::Stopped,
             Ok(plan) => guidance = Some(work_guidance(objective, &plan)),
@@ -355,6 +390,9 @@ fn run_steps_with_goal(
             break;
         }
         *remaining -= 1;
+        if objective.is_some() {
+            inner.checkpoint_goal(session, flag, Some(*remaining), None);
+        }
         // 插话的安全点：上一步的 assistant(tool_calls) 和它的全部 tool 结果都已经进历史，
         // 下一轮请求还没发。插在这里不会破坏 assistant → tool 的消息配对（见 `Kernel::steer`）。
         // 第 0 步不收：用户消息刚由 `prepare_prompt` 提交，紧跟着再来一条会变成连续两条 user
@@ -403,7 +441,7 @@ fn run_steps_with_goal(
             just_compacted = false;
         }
         let Some(Snapshot { mut messages, mode, cwd, model, agent }) =
-            inner.snapshot(session, routing.is_some())
+            inner.snapshot(session, restrict_subagents)
         else {
             return Steps::Stopped;
         };
@@ -490,11 +528,11 @@ fn run_steps_with_goal(
                 specs.retain(|spec| include(subagent::spec_name(spec)));
             }
             specs.extend(inner.mcp.specs_for(mode != MODE_PLAN, &disabled, include));
-            if agent.is_none() && routing.is_none() && include(subagent::TASK) {
+            if agent.is_none() && !restrict_subagents && include(subagent::TASK) {
                 specs.push(subagent::spec(&inner.agents(plugin_scope.as_deref())).into());
             }
             // 托管子会话的续发 / 等待 / 关闭：同样只在主会话里声明（子会话一律不给）
-            if agent.is_none() && routing.is_none() {
+            if agent.is_none() && !restrict_subagents {
                 for spec in subagent::child_specs() {
                     if include(subagent::spec_name(&spec)) {
                         specs.push(spec.into());
@@ -656,7 +694,7 @@ fn run_steps_with_goal(
             // 界面：每个调用都报一行工具，状态直接是 failed。不走 `start_tool`：截断的参数不该被
             // 解析（`Action::parse` 可能成功），也不该发 diff 预览
             for (call, content) in outcome.tool_calls.iter().zip(&contents) {
-                if routing.is_some() && !orchestrator::allows(&call.function.name) {
+                if restrict_subagents && !orchestrator::allows(&call.function.name) {
                     continue;
                 }
                 inner.emit(
@@ -706,7 +744,10 @@ fn run_steps_with_goal(
                 if inner.has_steer(session) && *remaining > 0 {
                     continue;
                 }
-                if goal_waiting {
+                if goal_waiting
+                    || inner.await_goal_children(session, flag)
+                    || bgtasks::has_followup(inner.kernel_id, session, flag)
+                {
                     stop = "waiting_for_task".into();
                     break;
                 }
@@ -718,6 +759,7 @@ fn run_steps_with_goal(
                     break;
                 }
                 *remaining -= 1;
+                inner.checkpoint_goal(session, flag, Some(*remaining), None);
                 let verdict = route.review(inner, session, objective, &text, &stopped);
                 if stopped() {
                     return Steps::Stopped;
@@ -794,7 +836,7 @@ fn run_steps_with_goal(
         // 同一步的多个调用执行完（连续的只读调用并行）；assistant 消息和全部结果一起写进历史，
         // 保证 tool_calls 后面总跟着对应的 tool 消息
         let Some(mut outputs) =
-            inner.run_tools(session, &cwd, &outcome.tool_calls, flag, routing.is_some())
+            inner.run_tools(session, &cwd, &outcome.tool_calls, flag, restrict_subagents, &specs)
         else {
             return Steps::Stopped;
         };
@@ -802,6 +844,9 @@ fn run_steps_with_goal(
         let child_waits: Vec<_> =
             outputs.iter_mut().filter_map(|o| o.subagent_wait.take()).collect();
         let waiting = !child_waits.is_empty() || outputs.iter().any(|o| o.wait_background);
+        if objective.is_some() && outputs.iter().any(|o| o.wait_background) {
+            inner.checkpoint_goal(session, flag, None, Some(true));
+        }
         goal_waiting |= objective.is_some() && waiting;
         let halt = outcome
             .tool_calls

@@ -199,7 +199,7 @@ tools          # 调试与接入工具（截图脚本、mock agent、mock MCP �
 | [tools/shot.ps1](./tools/shot.ps1) | 抓窗口截图，改完 UI 后自检渲染（默认 PrintWindow，不抢焦点、不动光标） |
 | [tools/mock-acp-agent.mjs](./tools/mock-acp-agent.mjs) | mock ACP agent，跑内核事件链测试 |
 | [tools/mock-mcp-server.mjs](./tools/mock-mcp-server.mjs) | mock MCP 服务器（`--http` / `--sse` 起远程模式） |
-| [tools/make-icon.mjs](./tools/make-icon.mjs) | 生成 exe 图标和历史「小陶」素材；当前界面暂不使用品牌 Logo（历史形象定义在 [tools/xiaotao.mjs](./tools/xiaotao.mjs)，需要 `resvg` 命令行） |
+| [tools/make-icon.mjs](./tools/make-icon.mjs) | 从[草莓探头像素原稿](./apps/desktop/resources/claudesktop.png)生成 Windows 多尺寸图标（需要 Python 和 Pillow） |
 
 内嵌字体（Inter / Newsreader / JetBrains Mono）均为 SIL OFL，来源见
 [apps/desktop/assets/fonts/README.md](./apps/desktop/assets/fonts/README.md)。

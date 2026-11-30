@@ -1189,6 +1189,8 @@ pub enum LoadingEffectKind {
     Spinner,
     Pulse,
     Shimmer,
+    // claudesktop patch: 子代理双块沿反方向转动，副块更小（着色器中的 kind == 3）。
+    SubagentSpinner = 3,
 }
 
 impl From<LoadingEffect> for Primitive {

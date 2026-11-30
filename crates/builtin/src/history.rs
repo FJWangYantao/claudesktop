@@ -95,6 +95,8 @@ pub struct Rebuilt {
     pub loaded_tools: Vec<String>,
     /// 本会话已派发的子任务；新日志单独记录了最终报告。
     pub subagents: std::collections::HashMap<String, crate::subagent::RunRecord>,
+    pub(super) goal_progress: Option<claudesktop_core::GoalProgress>,
+    pub(super) goal_evidence: crate::orchestrator::GoalEvidence,
 }
 
 /// 日志 → 对话历史。
@@ -108,6 +110,8 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
     let mut questions: std::collections::HashMap<u64, Vec<QuestionView>> = Default::default();
     let mut assistant = Assistant::default();
     let mut subagents = std::collections::HashMap::new();
+    let mut goal_progress: Option<claudesktop_core::GoalProgress> = None;
+    let mut goal_evidence = crate::orchestrator::GoalEvidence::default();
     // 旧日志没有终态事件。可用对应成功摘要核对最后一段子会话正文。
     let mut legacy_reports = std::collections::HashMap::<String, String>::new();
     // 有进行中的一轮（最后一条用户消息之后还没结束）
@@ -124,24 +128,42 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
             }
             Record::Event { event } => match event {
                 KernelEvent::BackgroundResumed { context, .. }
-                | KernelEvent::SubagentResumed { context, .. } => {
+                | KernelEvent::SubagentResumed { context, .. }
+                | KernelEvent::GoalResumed { context } => {
                     messages.extend(assistant.take());
                     questions.clear();
                     messages.push(ChatMessage::new("user", context.clone()));
                     in_turn = true;
                 }
+                KernelEvent::GoalChanged { goal } => {
+                    if goal.as_ref().map(|goal| &goal.id)
+                        != goal_progress.as_ref().map(|goal| &goal.id)
+                    {
+                        goal_evidence = Default::default();
+                    }
+                    goal_progress.clone_from(goal);
+                }
+                KernelEvent::GoalEvidenceUpdated { goal_id, evidence } => {
+                    if goal_progress.as_ref().is_some_and(|goal| &goal.id == goal_id)
+                        && let Ok(updated) = serde_json::from_value::<
+                            crate::orchestrator::GoalEvidence,
+                        >(evidence.clone())
+                        && updated.revision() > goal_evidence.revision()
+                    {
+                        goal_evidence = updated;
+                    }
+                }
                 // 普通后台任务的退出回执：只是界面留痕，不进重建的上下文，
                 // 也不改变这一轮的位置（模型当时并没有被唤起）
                 KernelEvent::BackgroundExited { .. } => {}
                 KernelEvent::AgentMessageChunk { text } => assistant.text(text),
-                KernelEvent::SubagentStarted { task, agent, prompt } => {
+                KernelEvent::SubagentStarted { task, agent, prompt, todo_id } => {
                     if let Some(tool) = assistant.tool(task) {
                         tool.subagent = true;
                     }
-                    subagents.insert(
-                        task.clone(),
-                        crate::subagent::RunRecord::new(agent.clone(), prompt.clone()),
-                    );
+                    let mut run = crate::subagent::RunRecord::new(agent.clone(), prompt.clone());
+                    run.todo_id.clone_from(todo_id);
+                    subagents.insert(task.clone(), run);
                 }
                 KernelEvent::SubagentInstruction { task, text } => {
                     if let Some(run) = subagents.get_mut(task) {
@@ -174,15 +196,24 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
                 }
                 // 托管子会话的生命周期事件（新日志）：语义和上面的 `Subagent*` 一样，
                 // 老日志里没有这两条时照旧走 `SubagentStarted` / `SubagentFinished`
-                KernelEvent::ChildSessionCreated { call_id, agent, prompt, .. } => {
+                KernelEvent::ChildSessionCreated {
+                    call_id, agent, prompt, cwd, worktree, ..
+                } => {
                     if let Some(tool) = assistant.tool(call_id) {
                         tool.subagent = true;
                     }
-                    subagents.entry(call_id.clone()).or_insert_with(|| {
+                    let run = subagents.entry(call_id.clone()).or_insert_with(|| {
                         crate::subagent::RunRecord::new(agent.clone(), prompt.clone())
                     });
+                    run.worktree = worktree.as_ref().map(|meta| (cwd.clone(), meta.clone()));
                 }
-                KernelEvent::ChildSessionPrompted { .. } => {}
+                KernelEvent::ChildSessionPrompted { child_session_id, .. } => {
+                    if let Some((_, task)) = crate::subagent::split_id(child_session_id)
+                        && let Some(run) = subagents.get_mut(task)
+                    {
+                        run.finished = false;
+                    }
+                }
                 KernelEvent::ChildSessionClosed { call_id, outcome, reason, report, .. } => {
                     legacy_reports.remove(call_id);
                     if let Some(run) = subagents.get_mut(call_id) {
@@ -336,7 +367,8 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
             | Record::Turn { .. }
             | Record::Thought { .. }
             | Record::FileChanged { .. }
-            | Record::Rewind { .. } => {}
+            | Record::Rewind { .. }
+            | Record::RewindMessage { .. } => {}
             // 工具加载状态不产生消息，只交回给内核（续接时模型手里的工具要和日志一致）
             Record::ToolLoadout { names } => {
                 for name in names {
@@ -349,7 +381,16 @@ pub fn rebuild(records: &[Record]) -> Rebuilt {
     }
     messages.extend(assistant.take());
     crate::trim_user_inputs(&mut user_inputs);
-    Rebuilt { summary, messages: trim(messages), user_inputs, todos, loaded_tools, subagents }
+    Rebuilt {
+        summary,
+        messages: trim(messages),
+        user_inputs,
+        todos,
+        loaded_tools,
+        subagents,
+        goal_progress,
+        goal_evidence,
+    }
 }
 
 /// 超出上限时从最早的轮次丢，并保证从一条用户消息开始。
@@ -441,6 +482,28 @@ mod tests {
         assert_eq!(rebuilt.user_inputs.len(), 1);
         let texts: Vec<String> = rebuilt.messages.iter().filter_map(|m| m.text()).collect();
         assert_eq!(texts, vec!["起个服务", "已启动"]);
+    }
+
+    #[test]
+    fn rebuild_omits_rewound_steer_from_context_and_user_inputs() {
+        let records = [
+            Record::user("第一问"),
+            ev(KernelEvent::AgentMessageChunk { text: "保留的回答".into() }),
+            ev(KernelEvent::SteerInjected { text: "要撤回的插话".into() }),
+            ev(KernelEvent::AgentMessageChunk { text: "要撤回的答案".into() }),
+            Record::RewindMessage {
+                turn: 1,
+                conversation: true,
+                files: 0,
+                prompt: "要撤回的插话".into(),
+            },
+            Record::user("改个问法"),
+        ];
+        let rebuilt = rebuild(&records);
+        let texts: Vec<_> = rebuilt.messages.iter().filter_map(|m| m.text()).collect();
+        assert_eq!(texts, ["第一问", "保留的回答", "改个问法"]);
+        assert!(matches!(rebuilt.user_inputs.as_slice(),
+            [UserInput::Message(first), UserInput::Message(next)] if first == "第一问" && next == "改个问法"));
     }
 
     #[test]
@@ -550,6 +613,7 @@ mod tests {
                 entries: items
                     .iter()
                     .map(|(c, s)| PlanEntryView {
+                        id: None,
                         content: (*c).into(),
                         priority: "medium".into(),
                         status: (*s).into(),
@@ -639,6 +703,7 @@ mod tests {
             Record::user("找一下"),
             started("t1", "Task 找秘密", None),
             ev(KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: "t1".into(),
                 agent: "general-purpose".into(),
                 prompt: "Find it".into(),

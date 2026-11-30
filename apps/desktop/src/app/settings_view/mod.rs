@@ -662,6 +662,7 @@ impl ChatApp {
 
     pub(super) fn render_settings(
         &self,
+        content_view: EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -761,11 +762,16 @@ impl ChatApp {
                     }
                     let precise = event.delta.precise()
                         || std::env::var_os("CLAUDESKTOP_WHEEL").is_some_and(|v| v == "direct");
-                    app.update(cx, |this, cx| {
-                        this.settings_wheel_by(-dy, precise, event.position, cx)
-                    })
-                    .ok();
-                    cx.stop_propagation();
+                    if app
+                        .update(cx, |this, cx| {
+                            this.settings_wheel_by(-dy, precise, event.position, cx)
+                        })
+                        .is_ok()
+                    {
+                        // 恢复布局后，当前设置页可能由新建的内容区绘制。
+                        cx.notify(content_view);
+                        cx.stop_propagation();
+                    }
                 });
             },
         )

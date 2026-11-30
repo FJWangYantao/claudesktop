@@ -302,6 +302,8 @@ impl PlanStatus {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub text: SharedString,
     pub status: PlanStatus,
 }
@@ -584,12 +586,17 @@ pub struct BackgroundReceipt {
     /// 有值时是子任务报告续办，沿用同一条轮次分隔线。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_count: Option<usize>,
+    /// 用户确认继续上次未做完的目标，也开启一个新轮次。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_resumed: bool,
 }
 
 impl BackgroundReceipt {
     /// 命令行为空（旧日志）时的兜底标题。
     pub fn label(&self) -> SharedString {
-        if let Some(count) = self.subagent_count {
+        if self.goal_resumed {
+            "已继续目标".into()
+        } else if let Some(count) = self.subagent_count {
             format!("{count} 个子任务结果").into()
         } else if self.command.trim().is_empty() {
             format!("后台任务 {}", self.id).into()
@@ -1210,16 +1217,22 @@ impl ChatItem {
             Self::Plan(rows) => {
                 5u8.hash(&mut h);
                 for r in rows {
-                    (r.text.len(), r.status).hash(&mut h);
+                    (&r.id, r.text.len(), r.status).hash(&mut h);
                 }
             }
             Self::Agent(t) => (6u8, t.len()).hash(&mut h),
             Self::Note(t) => (7u8, t.len()).hash(&mut h),
             // 回执行：命令 / 退出码 / 是不是续办决定这一行长什么样
-            Self::BackgroundResume(r) => {
-                (12u8, r.command.len(), r.exit_code, r.resumed, r.id.len(), r.subagent_count)
-                    .hash(&mut h)
-            }
+            Self::BackgroundResume(r) => (
+                12u8,
+                r.command.len(),
+                r.exit_code,
+                r.resumed,
+                r.id.len(),
+                r.subagent_count,
+                r.goal_resumed,
+            )
+                .hash(&mut h),
             Self::Failed { message, kind } => (9u8, message.len(), kind).hash(&mut h),
             Self::Compaction { state, open, .. } => {
                 let (phase, len) = match state {
@@ -1968,7 +1981,9 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, s)| PlanRow {
-                text: format!("第{i}步").into(), status: PlanStatus::parse(s)
+                id: None,
+                text: format!("第{i}步").into(),
+                status: PlanStatus::parse(s),
             })
             .collect();
         let (done, total, current) = plan_progress(&rows);

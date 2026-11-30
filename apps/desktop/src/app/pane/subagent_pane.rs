@@ -76,7 +76,7 @@ pub(super) fn sidebar_subagents<'a>(
 
 pub(super) fn sidebar_task_status(status: TaskStatus) -> Div {
     let icon = match status {
-        TaskStatus::Running => motion::spinner().into_any_element(),
+        TaskStatus::Running => motion::subagent_spinner().into_any_element(),
         TaskStatus::Waiting => motion::waiting_dot().into_any_element(),
         _ => {
             let (icon, color) = match status {

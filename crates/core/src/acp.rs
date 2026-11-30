@@ -1444,6 +1444,7 @@ fn map_notification(sink: &EventSink, notification: &SessionNotification, shared
                 .entries
                 .iter()
                 .map(|entry| PlanEntryView {
+                    id: None,
                     content: entry.content.clone(),
                     priority: wire_name(&entry.priority),
                     status: wire_name(&entry.status),

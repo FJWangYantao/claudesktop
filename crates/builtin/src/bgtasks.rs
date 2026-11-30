@@ -61,6 +61,16 @@ struct Task {
     /// `shell_output` 上次读到哪（从开头算的绝对字节数，含已丢掉的部分）
     cursor: Mutex<usize>,
     followup: Mutex<Option<Followup>>,
+    evidence: Mutex<Option<crate::orchestrator::CommandEvidenceCapture>>,
+}
+
+impl Task {
+    fn record_evidence(&self, code: Option<i32>) {
+        let evidence = self.evidence.lock().unwrap().take();
+        if let Some(evidence) = evidence {
+            evidence.finish(code);
+        }
+    }
 }
 
 /// 输出缓冲：只留最近的 [`OUTPUT_MAX_BYTES`]，`dropped` 记前面丢了多少，
@@ -258,6 +268,7 @@ pub fn start(
     command: &str,
     cwd: &std::path::Path,
     followup: Option<Followup>,
+    evidence: Option<crate::orchestrator::CommandEvidenceCapture>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     if stopped() {
@@ -324,6 +335,7 @@ pub fn start(
         state: state.clone(),
         cursor: Mutex::new(0),
         followup: Mutex::new(followup),
+        evidence: Mutex::new(evidence),
     });
     // 回收线程要攥着任务本身（发回执用）：`tasks` 表里那份是同一个 Arc
     let watch = task;
@@ -373,6 +385,7 @@ pub fn start(
                 Ok(Some(status)) => {
                     // 父进程可能先于管道 EOF 退出；子孙继承管道时也要有界返回。
                     let _ = readers.recv_timeout(Duration::from_millis(1500));
+                    watch.record_evidence(status.code());
                     let was_running = {
                         let mut state = state.lock().unwrap();
                         // 被 `stop` 结束的已经记成 Exited(None)，不再改（回执由 `stop` 发）
@@ -389,6 +402,7 @@ pub fn start(
                     break;
                 }
                 Err(_) => {
+                    watch.record_evidence(None);
                     let was_running = {
                         let mut state = state.lock().unwrap();
                         let was = *state == State::Running;
@@ -464,6 +478,7 @@ pub fn stop(id: &str) -> Result<String, String> {
     let mut child = task.child.lock().unwrap();
     crate::tools::kill_tree(&mut child);
     drop(child);
+    task.record_evidence(None);
     // 回收线程可能已经抢先把状态记成 Exited 并发了回执：那时这里不再覆盖、也不重复发
     let was_running = {
         let mut state = task.state.lock().unwrap();
@@ -610,6 +625,19 @@ pub fn update_followup(id: &str, instruction: &str) -> Result<&'static str, Stri
         followup.instruction = instruction.to_string();
         Ok("已更新续办")
     }
+}
+
+pub fn has_followup(kernel: u64, session: &str, origin: &Arc<AtomicBool>) -> bool {
+    table().tasks.lock().unwrap().values().any(|task| {
+        task.kernel == kernel
+            && task.session == session
+            && task
+                .followup
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|followup| followup.active() && Arc::ptr_eq(origin, &followup.origin))
+    })
 }
 
 pub fn forget_followups(kernel: u64, session: &str, origin: Option<&Arc<AtomicBool>>) {

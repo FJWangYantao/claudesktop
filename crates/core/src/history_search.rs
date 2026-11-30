@@ -7,7 +7,7 @@
 //! 逐个读文件要几十到几百毫秒，不能占 UI 线程。
 
 use crate::KernelEvent;
-use crate::store::{Record, iter_log};
+use crate::store::{Record, UserMessages, iter_log};
 use std::{borrow::Borrow, path::Path};
 
 /// 一个会话最多列几条、整次搜索最多列几条
@@ -74,25 +74,27 @@ fn collect_hits(
 ) -> usize {
     let limit = PER_SESSION.min(MAX_HITS.saturating_sub(hits.len()));
     let mut found: Vec<(usize, HistoryHit)> = Vec::with_capacity(limit);
-    let mut prompts = Vec::new();
+    let mut prompts = UserMessages::default();
     for record in records {
-        let (text, from_user) = match record.borrow() {
-            Record::User { text, .. } => {
-                prompts.push(first_line(text));
-                (text, true)
+        let record = record.borrow();
+        let (text, from_user) = if let Some(text) = record.user_message() {
+            prompts.push(record, first_line(text));
+            (text, true)
+        } else if let Record::Event { event: KernelEvent::AgentMessageChunk { text } } = record {
+            (text.as_str(), false)
+        } else {
+            if record.rewind_target().and_then(|target| prompts.rewind(target)).is_some() {
+                let retained_turns = prompts.entries().len();
+                found.truncate(
+                    found.partition_point(|&(user_count, _)| user_count <= retained_turns),
+                );
             }
-            Record::Event { event: KernelEvent::AgentMessageChunk { text } } => (text, false),
-            Record::Rewind { turn, conversation: true, .. } if *turn < prompts.len() => {
-                prompts.truncate(*turn);
-                found.truncate(found.partition_point(|(user_count, _)| user_count <= turn));
-                continue;
-            }
-            _ => continue,
+            continue;
         };
         if found.len() < limit
             && let Some(snippet) = snippet(text, needle_lower)
         {
-            let user_count = prompts.len();
+            let user_count = prompts.entries().len();
             found.push((
                 user_count,
                 HistoryHit {
@@ -100,7 +102,7 @@ fn collect_hits(
                     turn: user_count.saturating_sub(1),
                     from_user,
                     snippet,
-                    prompt: prompts.last().cloned().unwrap_or_default(),
+                    prompt: prompts.entries().last().cloned().unwrap_or_default(),
                 },
             ));
         }
@@ -233,6 +235,40 @@ mod tests {
         let mut hits = Vec::new();
         search_records("s", &records, "needle", &mut hits);
         assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn matches_steers_and_discards_hits_at_the_correct_rewind_boundary() {
+        let steer =
+            |text: &str| Record::Event { event: KernelEvent::SteerInjected { text: text.into() } };
+        let records = [
+            user("第一问"),
+            steer("保留的插话 needle"),
+            agent("保留的插话回复 needle"),
+            user("旧第二问 needle"),
+            Record::Rewind { turn: 1, conversation: true, files: 0, prompt: "旧第二问".into() },
+            user("新第二问"),
+            steer("撤回的插话 needle"),
+            agent("撤回的插话回复 needle"),
+            Record::RewindMessage {
+                turn: 3, conversation: true, files: 0, prompt: "插话".into()
+            },
+            user("插话改为普通发送 needle"),
+        ];
+        let mut hits = Vec::new();
+        search_records("s", &records, "needle", &mut hits);
+        let actual: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.turn, hit.from_user, hit.prompt.as_str(), hit.snippet.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (1, true, "保留的插话 needle", "保留的插话 needle"),
+                (1, false, "保留的插话 needle", "保留的插话回复 needle"),
+                (3, true, "插话改为普通发送 needle", "插话改为普通发送 needle"),
+            ]
+        );
     }
 
     #[test]

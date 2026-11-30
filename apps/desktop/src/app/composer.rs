@@ -889,6 +889,7 @@ impl ChatApp {
             .gap_2()
             // 进行中这一轮的计划钉在最上面（对话往下走它也一直看得见）
             .children(self.render_pinned_plan(cx))
+            .children(self.render_recovered_goal(cx))
             .child(
                 div()
                     .v_flex()
@@ -923,6 +924,110 @@ impl ChatApp {
                             })),
                     ),
             )
+    }
+
+    fn render_recovered_goal(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let session = self.session();
+        let goal = session.goal.as_ref().filter(|_| session.goal_recovery && !session.busy)?;
+        let token = session.token;
+        let interrupted = goal
+            .child_tasks
+            .iter()
+            .filter(|task| session.subagents.get(*task).is_none_or(|run| run.outcome.is_none()))
+            .count();
+        let mut status = div()
+            .h_flex()
+            .flex_wrap()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .text_size(TEXT_META)
+            .text_color(rgb(INK_SOFT))
+            .child(div().whitespace_nowrap().child(format!("剩余 {} 次请求", goal.remaining)));
+        if interrupted > 0 {
+            status = status
+                .child(div().whitespace_nowrap().child(format!("{interrupted} 个子任务已中断")));
+        }
+        if goal.waiting_background {
+            status = status.child(div().whitespace_nowrap().child("后台命令待确认"));
+        }
+        let tasks = (!goal.child_tasks.is_empty()).then(|| {
+            menu_popover(
+                "goal-recovery-tasks",
+                Anchor::BottomLeft,
+                rems(17.),
+                &cx.entity(),
+                &self.menu_focus,
+                MenuChip::new(IconAll::FileText, "子任务"),
+                move |app, handle, popover| {
+                    let mut menu = MenuList::new("goal-task-list", handle, popover)
+                        .without_shortcuts()
+                        .scroll_with_bar(rems(13.));
+                    let session = app.session();
+                    if let Some(goal) = session.goal.as_ref().filter(|_| session.token == token) {
+                        for (i, task) in goal.child_tasks.iter().enumerate() {
+                            let Some(card) = session.subagent_card(task) else { continue };
+                            let run = session.subagents.get(task);
+                            let title = super::subagent_view::task_title(
+                                card,
+                                run.map_or("", |run| run.agent.as_ref()),
+                            );
+                            let status = if run.is_some_and(|run| run.outcome.is_some()) {
+                                super::subagent_view::TaskStatus::new(card, run).label()
+                            } else {
+                                "已中断"
+                            };
+                            let task = task.clone();
+                            menu = menu.pick(
+                                menu_item(
+                                    ("goal-task", i),
+                                    IconAll::FileText,
+                                    title,
+                                    status,
+                                    false,
+                                ),
+                                move |app, cx| app.open_task(task.clone(), cx),
+                            );
+                        }
+                    }
+                    menu
+                },
+            )
+        });
+        let objective: SharedString = goal.objective.clone().into();
+        let title = super::chat::first_line(&objective);
+        let continue_button = Self::text_button("goal-recovery-resume", "继续目标", true)
+            .small()
+            .flex_shrink_0()
+            .loading(session.pending_goal_resume)
+            .disabled(session.pending_goal_resume || session.stopping || session.kernel_rewinding)
+            .on_click(cx.listener(move |app, _, _, cx| app.resume_goal(token, cx)));
+        Some(
+            div()
+                .v_flex()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(CARD))
+                .child(
+                    super::chat::ellipsis_plain("goal-recovery-objective", title)
+                        .text_size(TEXT_BODY)
+                        .text_color(rgb(INK))
+                        .tooltip(move |window, cx| super::chat::text_tip(&objective, window, cx)),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(status)
+                        .children(tasks)
+                        .child(continue_button),
+                ),
+        )
     }
 
     pub(crate) fn authenticate_agent(&mut self, method_id: String, cx: &mut Context<Self>) {

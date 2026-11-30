@@ -17,6 +17,7 @@ use claudesktop_core::plugin::{self, AgentDef};
 use claudesktop_core::{KernelEvent, SubagentOutcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -46,7 +47,9 @@ pub const DELEGATION: &str = "Do the searching yourself when you already know th
     surveying usages before a refactor): an `explore` subagent keeps that searching out of your \
     context. Launch several in one step when the questions are independent. By default, task \
     yields the conversation and resumes you with the reports. Set wait: false to continue \
-    independent work first, then use task_wait to yield when you need the reports.";
+    independent work first, then use task_wait to yield when you need the reports. For parallel \
+    code changes from committed Git HEAD, set isolation: worktree on each writing task so their \
+    edits can be reviewed separately.";
 /// 工具行摘要最多几个字
 const SUMMARY_CHARS: usize = 80;
 
@@ -54,6 +57,8 @@ const SUMMARY_CHARS: usize = 80;
 pub(super) struct RunRecord {
     pub agent: String,
     pub prompt: String,
+    pub todo_id: Option<String>,
+    pub worktree: Option<(PathBuf, claudesktop_core::WorktreeMeta)>,
     pub instructions: Vec<String>,
     pub finished: bool,
     pub report: Option<String>,
@@ -131,6 +136,10 @@ pub(super) struct WaitingBatch {
 }
 
 impl WaitingBatch {
+    pub fn belongs_to(&self, origin: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.origin, origin)
+    }
+
     pub fn ready(&self) -> bool {
         let now = Instant::now();
         self.waits.iter().any(|wait| {
@@ -164,6 +173,15 @@ impl WaitingBatch {
                 }
             }
         }
+    }
+
+    pub fn delivers(&self, origin: &Arc<AtomicBool>, now: Instant, ready: &[ReadyRound]) -> bool {
+        self.belongs_to(origin)
+            && self.waits.iter().any(|wait| {
+                wait.rounds
+                    .iter()
+                    .any(|round| ReadyRound::delivered(ready, round, wait.deadline, now))
+            })
     }
 
     pub fn remove_delivered(&mut self, now: Instant, ready: &[ReadyRound]) -> bool {
@@ -251,6 +269,29 @@ impl Resume {
 }
 
 impl super::Inner {
+    /// 验收前收齐本目标派出的报告，包括执行模型用 wait:false 启动的任务。
+    pub(super) fn await_goal_children(&self, session: &str, flag: &Arc<AtomicBool>) -> bool {
+        let rounds = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(parent) = sessions.get(session) else { return false };
+            let waits = parent.subagent_waits.iter().any(|batch| batch.belongs_to(flag));
+            let rounds: Vec<_> = parent
+                .subagents
+                .values()
+                .filter(|run| run.origin.as_ref().is_some_and(|origin| Arc::ptr_eq(origin, flag)))
+                .filter_map(|run| run.round.as_ref())
+                .filter(|round| !round.reported.load(Ordering::Relaxed))
+                .cloned()
+                .collect();
+            if rounds.is_empty() {
+                return waits;
+            }
+            rounds
+        };
+        self.wait_for_subagents(session, flag, vec![WaitRequest { rounds, deadline: None }]);
+        true
+    }
+
     pub(super) fn wait_for_subagents(
         &self,
         session: &str,
@@ -270,6 +311,7 @@ impl super::Inner {
                     !state
                         .subagent_waits
                         .iter()
+                        .filter(|batch| batch.belongs_to(flag))
                         .flat_map(|batch| {
                             batch
                                 .waits
@@ -370,8 +412,8 @@ impl super::Inner {
             let stopped_round = |origin: &Arc<_>| {
                 closing || flag.as_ref().is_none_or(|current| Arc::ptr_eq(origin, current))
             };
-            if (closing || flag.is_none())
-                && let Some((origin, _)) = parent.waiting_goal.take()
+            if let Some((origin, _)) =
+                parent.waiting_goal.take_if(|(origin, _)| stopped_round(origin))
             {
                 origin.store(true, Ordering::SeqCst);
             }
@@ -492,9 +534,14 @@ pub(super) fn run_requested(
     for warning in warnings {
         inner.emit(Some(session), KernelEvent::Notice(warning));
     }
-    let Some(cwd) = inner.sessions.lock().unwrap().get(session).map(|state| state.cwd.clone())
-    else {
-        return;
+    let (cwd, todo_id) = {
+        let sessions = inner.sessions.lock().unwrap();
+        let Some(state) = sessions.get(session) else { return };
+        let todo_id = source
+            .todo_id
+            .as_deref()
+            .filter(|id| state.todos.iter().any(|entry| entry.id.as_deref() == Some(*id)));
+        (state.cwd.clone(), todo_id)
     };
     if flag.load(Ordering::SeqCst) {
         return;
@@ -514,10 +561,26 @@ pub(super) fn run_requested(
             parent: None,
         },
     );
+    let workspace = match (&source.worktree, &request) {
+        (Some((_, meta)), SubagentRequest::Retry) => WorkspaceRequest::Restart(meta),
+        (Some((path, meta)), SubagentRequest::FollowUp(_)) => {
+            WorkspaceRequest::Continue(path, meta)
+        }
+        (None, _) => WorkspaceRequest::Shared,
+    };
     let mut output = inner.run_task(
         session,
         &cwd,
-        RunSpec { task, description, agent: Some(&source.agent), prompt, context, wait: true },
+        RunSpec {
+            task,
+            description,
+            agent: Some(&source.agent),
+            prompt,
+            context,
+            todo_id,
+            workspace,
+            wait: true,
+        },
         &flag,
     );
     let wait = output.subagent_wait.take();
@@ -551,6 +614,8 @@ impl RunRecord {
         Self {
             agent,
             prompt,
+            todo_id: None,
+            worktree: None,
             instructions: Vec::new(),
             finished: false,
             report: None,
@@ -607,8 +672,103 @@ pub(super) struct RunSpec<'a> {
     pub agent: Option<&'a str>,
     pub prompt: &'a str,
     pub context: Option<&'a RunRecord>,
+    pub todo_id: Option<&'a str>,
+    pub workspace: WorkspaceRequest<'a>,
     /// 发起后释放主会话等报告，或让主会话接着执行
     pub wait: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    Worktree,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WorkspaceRequest<'a> {
+    Shared,
+    New,
+    Restart(&'a claudesktop_core::WorktreeMeta),
+    Continue(&'a Path, &'a claudesktop_core::WorktreeMeta),
+}
+
+/// 只在子会话成功登记后把工作树交给会话。提前失败时尽力回收新建的干净树。
+pub(super) struct PreparedWorktree {
+    pub path: PathBuf,
+    pub meta: claudesktop_core::WorktreeMeta,
+    pub parent_dirty: bool,
+    remove_if_unused: bool,
+}
+
+impl PreparedWorktree {
+    pub fn prepare(workspace: WorkspaceRequest<'_>, cwd: &Path) -> Result<Option<Self>, String> {
+        use claudesktop_core::{WorktreeMeta, git};
+        let (repo, base, parent_dirty) = match workspace {
+            WorkspaceRequest::Shared => return Ok(None),
+            WorkspaceRequest::New => {
+                let repo = git::repo_root(cwd).ok_or("当前工作目录不在 Git 仓库内")?;
+                let base = git::git_stdout(cwd, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+                let dirty = git::git_stdout(
+                    cwd,
+                    &["status", "--porcelain=v1", "--untracked-files=normal"],
+                )?;
+                (repo, base, !dirty.is_empty())
+            }
+            WorkspaceRequest::Restart(meta) => (meta.repo.clone(), meta.base.clone(), false),
+            WorkspaceRequest::Continue(path, meta) => {
+                Self::verify(path, meta)?;
+                return Ok(Some(Self {
+                    path: path.to_path_buf(),
+                    meta: meta.clone(),
+                    parent_dirty: false,
+                    remove_if_unused: false,
+                }));
+            }
+        };
+        let data = claudesktop_core::default_data_dir().map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&data).map_err(|err| err.to_string())?;
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).map_err(|err| err.to_string())?;
+        let suffix = format!("subagent-{:016x}", u64::from_le_bytes(nonce));
+        let path = git::normalize(&data).join("worktrees").join(&suffix);
+        let branch = format!("claudesktop/{suffix}");
+        git::add_worktree_at(&repo, &path, &branch, &base)?;
+        Ok(Some(Self {
+            path,
+            meta: WorktreeMeta { repo, branch, base },
+            parent_dirty,
+            remove_if_unused: true,
+        }))
+    }
+
+    pub fn keep(&mut self) {
+        self.remove_if_unused = false;
+    }
+
+    pub fn verify(path: &Path, meta: &claudesktop_core::WorktreeMeta) -> Result<(), String> {
+        use claudesktop_core::git;
+        let valid_repo = git::repo_root(path).is_some_and(|repo| git::same_dir(&repo, &meta.repo));
+        let valid_branch = git::git_stdout(path, &["symbolic-ref", "--short", "HEAD"])
+            .is_ok_and(|branch| branch == meta.branch);
+        if valid_repo && valid_branch {
+            Ok(())
+        } else {
+            Err(format!("原 worktree 或分支已移动，请检查 {}", path.display()))
+        }
+    }
+}
+
+impl Drop for PreparedWorktree {
+    fn drop(&mut self) {
+        if self.remove_if_unused {
+            let _ = claudesktop_core::git::dispose_worktree(
+                &self.meta.repo,
+                &self.path,
+                &self.meta.base,
+                &self.meta.branch,
+            );
+        }
+    }
 }
 
 pub(super) fn report_result(
@@ -632,6 +792,8 @@ pub struct TaskArgs {
     pub prompt: String,
     #[serde(default)]
     pub subagent_type: Option<String>,
+    pub todo_id: Option<String>,
+    pub isolation: Option<Isolation>,
     /// true（默认）= 后台等报告并自动续办；false = 主会话继续执行
     #[serde(default)]
     pub wait: Option<bool>,
@@ -743,6 +905,8 @@ pub fn spec(agents: &[AgentDef]) -> Value {
                     "description": { "type": "string", "description": "A short (3-5 word) label for the task, shown to the user" },
                     "prompt": { "type": "string", "description": "The full task for the subagent" },
                     "subagent_type": { "type": "string", "enum": names, "description": format!("Which agent to use (default: {GENERAL})") },
+                    "todo_id": { "type": "string", "description": "Optional ID of an existing todo_write item this subagent is helping with. The report will appear on that item. Verify it before completing the item." },
+                    "isolation": { "type": "string", "enum": ["worktree"], "description": "Optional. Use an independent Git worktree for code changes, especially parallel edits. Starts from your committed HEAD; staged, unstaged and untracked parent changes stay in the parent. The worktree remains available for review and later instructions." },
                     "wait": { "type": "boolean", "description": "Yield the main turn and resume automatically as reports arrive (default true). Set false to keep working first, then collect with task_wait." }
                 },
                 "required": ["description", "prompt"]

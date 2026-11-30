@@ -1237,11 +1237,13 @@ static const float4 TILE_FRAMES[8] = {
     float4(0., FAR_TILE, TILE, TILE), float4(0., 0., TILE, 1.)
 };
 
-float loading_tile_alpha(float2 p, float span, uint step, float eased) {
+float loading_tile_alpha(float2 p, float span, uint step, float eased, float scale) {
     float4 rect = lerp(TILE_FRAMES[step], TILE_FRAMES[(step + 1u) % 8u], eased) * span;
     float2 half_size = rect.zw * 0.5;
-    float radius = min(rect.z, rect.w) * 0.28;
-    float2 q = abs(p - rect.xy - half_size) - half_size + radius;
+    float2 from_center = p - rect.xy - half_size;
+    half_size *= scale;
+    float radius = min(half_size.x, half_size.y) * 0.56;
+    float2 q = abs(from_center) - half_size + radius;
     float distance = length(max(q, 0.)) + min(max(q.x, q.y), 0.) - radius;
     return saturate(0.5 - distance);
 }
@@ -1271,8 +1273,14 @@ float4 loading_effect_fragment(LoadingVertex input): SV_Target {
             float u = 1. - t;
             float eased = t < 0.5 ? 4. * t * t * t : 1. - 4. * u * u * u;
             float2 local = p - center + span * 0.5;
-            float main = loading_tile_alpha(local, span, step, eased);
-            float second = loading_tile_alpha(local, span, (step + 4u) % 8u, eased);
+            // claudesktop patch: 子代理的双块上下镜像，副块围绕自身中心缩小。
+            bool subagent = effect.kind == 3u;
+            if (subagent) {
+                local.y = span - local.y;
+            }
+            float main = loading_tile_alpha(local, span, step, eased, 1.);
+            float second =
+                loading_tile_alpha(local, span, (step + 4u) % 8u, eased, subagent ? 0.75 : 1.);
             color.a *= main + (1. - main) * second * 0.52;
         }
     }

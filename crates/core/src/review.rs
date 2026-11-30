@@ -87,7 +87,7 @@ pub fn turn_review(records: &[Record], turn: usize) -> Vec<FileReview> {
         return Vec::new();
     };
     let mut files: Vec<FileReview> = Vec::new();
-    for record in records[start + 1..].iter().take_while(|r| !matches!(r, Record::User { .. })) {
+    for record in records[start + 1..].iter().take_while(|r| r.user_message().is_none()) {
         let Record::FileChanged { path, before, after, reverted } = record else { continue };
         let i = match files.iter().position(|f| &f.path == path) {
             Some(i) => i,
@@ -123,7 +123,7 @@ pub fn review_note(
     cwd: Option<&Path>,
     load: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let users = records.iter().filter(|r| matches!(r, Record::User { .. })).count();
+    let users = records.iter().filter(|r| r.user_message().is_some()).count();
     let turn = users.checked_sub(1)?;
     let mut lines = Vec::new();
     for f in turn_review(records, turn) {

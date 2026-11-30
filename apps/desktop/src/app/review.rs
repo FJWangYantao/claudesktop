@@ -147,11 +147,8 @@ impl ChatApp {
             return Err(Some("这个会话没有保存记录（演示回放不落盘），审查不了"));
         };
         // 对话里的这一轮要和日志里的对得上，否则宁可不做
-        let logged = checkpoint::user_index(&records, turn).and_then(|i| match &records[i] {
-            Record::User { text, .. } => Some(text.clone()),
-            _ => None,
-        });
-        if logged.is_none() || logged != prompt {
+        let logged = checkpoint::user_index(&records, turn).and_then(|i| records[i].user_message());
+        if logged.is_none() || logged != prompt.as_deref() {
             return Err(Some("对话和保存的记录对不上，审查不了"));
         }
         let (Some(store), Some(id)) =

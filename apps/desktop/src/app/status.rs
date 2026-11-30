@@ -493,7 +493,10 @@ fn live_usage_label(output: u64, u: &TurnUsage) -> Option<(String, Option<String
     if output == 0 {
         return None;
     }
-    let n = usage::compact(output);
+    let n = match output {
+        1_001..1_000_000 => format!("{:.1}k", output as f64 / 1_000.0),
+        _ => usage::compact(output),
+    };
     let text = if u.reported { format!("↓ {n} token") } else { format!("≈ {n} token") };
     let tip = (u.reasoning > 0).then(|| format!("含思考 {} token", usage::compact(u.reasoning)));
     Some((text, tip, if u.reported { INK } else { INK_SOFT }))
@@ -617,6 +620,17 @@ mod tests {
             live_usage_label(15, &TurnUsage::default()),
             Some(("≈ 15 token".into(), None, INK_SOFT))
         );
+        for (output, label) in [
+            (999, "≈ 999 token"),
+            (1_000, "≈ 1,000 token"),
+            (1_001, "≈ 1.0k token"),
+            (1_400, "≈ 1.4k token"),
+        ] {
+            assert_eq!(
+                live_usage_label(output, &TurnUsage::default()),
+                Some((label.into(), None, INK_SOFT))
+            );
+        }
         // 端点报过：准数「↓」+ 实色，之后又流了一点就接着加；思考明细放悬停提示
         let reported = TurnUsage { input: 1200, output: 340, reasoning: 120, reported: true };
         assert_eq!(
@@ -626,6 +640,10 @@ mod tests {
         assert_eq!(
             live_usage_label(420, &reported),
             Some(("↓ 420 token".into(), Some("含思考 120 token".into()), INK))
+        );
+        assert_eq!(
+            live_usage_label(1_601, &reported),
+            Some(("↓ 1.6k token".into(), Some("含思考 120 token".into()), INK))
         );
         // 只认输出，输入不算进去
         let only_input = TurnUsage { input: 5000, output: 0, reasoning: 0, reported: true };

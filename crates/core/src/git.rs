@@ -129,6 +129,17 @@ pub fn base_of(repo: &Path) -> Result<String, String> {
 /// 新建 worktree：从 `repo` 当前 HEAD 拉一个 `branch` 分支检出到 `path`。
 /// 同一主仓库的写操作串行（两个会话同时建 worktree 时 git 会抢 `.git/worktrees` 的锁）。
 pub fn add_worktree(repo: &Path, path: &Path, branch: &str) -> Result<(), String> {
+    add_worktree_at(repo, path, branch, "HEAD")?;
+    // 数据目录在 Windows 上路径偏长：这个仓库内的文件按长路径处理（只写仓库自己的配置）
+    let _ = git(path, &["config", "core.longpaths", "true"]);
+    Ok(())
+}
+
+/// 从指定的提交创建 worktree。用于子任务时将父会话的 HEAD 固定为提交号。
+pub fn add_worktree_at(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<(), String> {
+    if base.starts_with('-') {
+        return Err("无效的 worktree 基线".into());
+    }
     let _guard = lock(repo);
     if path.exists() {
         return Err(format!("{} 已经存在", path.display()));
@@ -136,9 +147,19 @@ pub fn add_worktree(repo: &Path, path: &Path, branch: &str) -> Result<(), String
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("建不了 {}：{e}", parent.display()))?;
     }
-    git(repo, &["worktree", "add", "-b", branch, &path.to_string_lossy(), "HEAD"])?;
-    // 数据目录在 Windows 上路径偏长：这个仓库内的文件按长路径处理（只写仓库自己的配置）
-    let _ = git(path, &["config", "core.longpaths", "true"]);
+    git(
+        repo,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            &path.to_string_lossy(),
+            base,
+        ],
+    )?;
     Ok(())
 }
 
@@ -447,11 +468,11 @@ pub fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
 pub fn working_tree_diff(dir: &Path) -> Option<String> {
     repo_root(dir)?;
     let mut out =
-        git_stdout(dir, &["--no-ext-diff", "diff", "HEAD", "--no-color"]).unwrap_or_else(|_| {
+        git_stdout(dir, &["diff", "--no-ext-diff", "--no-color", "HEAD"]).unwrap_or_else(|_| {
             // 还没有第一个 commit：HEAD 不存在，分开取「工作区 vs 索引」和「索引 vs HEAD」
             let work =
-                git_stdout(dir, &["--no-ext-diff", "diff", "--no-color"]).unwrap_or_default();
-            let staged = git_stdout(dir, &["--no-ext-diff", "diff", "--cached", "--no-color"])
+                git_stdout(dir, &["diff", "--no-ext-diff", "--no-color"]).unwrap_or_default();
+            let staged = git_stdout(dir, &["diff", "--no-ext-diff", "--cached", "--no-color"])
                 .unwrap_or_default();
             format!("{work}{staged}")
         });
@@ -471,7 +492,7 @@ pub fn branch_diff(dir: &Path, base: &str) -> Option<String> {
         return None;
     }
     let range = format!("{base}...HEAD");
-    git_stdout(dir, &["--no-ext-diff", "diff", &range, "--no-color"]).ok()
+    git_stdout(dir, &["diff", "--no-ext-diff", "--no-color", &range]).ok()
 }
 
 /// 未跟踪的文件（相对仓库根的路径）。它们没有 base 版本，只有整份内容。
@@ -651,6 +672,50 @@ mod tests {
         delete_branch(&repo, &branch, false).unwrap();
         assert!(!branch_exists(&repo, &branch));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktrees_from_a_fixed_commit_keep_parallel_edits_separate() {
+        let Some((root, repo)) = repo("isolated-parallel") else {
+            return;
+        };
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "父暂存").unwrap();
+        run(&repo, &["add", "a.txt"]);
+        std::fs::write(repo.join("a.txt"), "父工作区").unwrap();
+        std::fs::write(repo.join("local.txt"), "只在父目录").unwrap();
+
+        let a = root.join("a");
+        let b = root.join("b");
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| add_worktree_at(&repo, &a, "claudesktop/first", &base));
+            let second = scope.spawn(|| add_worktree_at(&repo, &b, "claudesktop/second", &base));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        for tree in [&a, &b] {
+            assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap(), "一");
+            assert!(!tree.join("local.txt").exists());
+        }
+        std::fs::write(a.join("a.txt"), "答案甲").unwrap();
+        std::fs::write(b.join("a.txt"), "答案乙").unwrap();
+        let first = working_tree_diff(&a).unwrap();
+        let second = working_tree_diff(&b).unwrap();
+        assert!(first.contains("+答案甲") && !first.contains("答案乙"));
+        assert!(second.contains("+答案乙") && !second.contains("答案甲"));
+        assert!(commit_all(&b, "记录乙的改动").unwrap());
+        let committed = branch_diff(&b, &base).unwrap();
+        assert!(committed.contains("+答案乙") && !committed.contains("答案甲"));
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "父工作区");
+        assert_eq!(git_stdout(&repo, &["show", ":a.txt"]).unwrap(), "父暂存");
+        assert_eq!(
+            dispose_worktree(&repo, &a, &base, "claudesktop/first"),
+            Disposal::Dirty { files: 1 }
+        );
+        assert!(a.join("a.txt").is_file());
+        remove_worktree(&repo, &a, true).unwrap();
+        remove_worktree(&repo, &b, true).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 主目录不在 base 分支上 / 有没提交的改动：不合并，说清原因

@@ -345,6 +345,23 @@ impl ChatApp {
                     this.toast(Notification::success("路径已复制"), cx);
                 },
             );
+        if app.session().is_agent_managed() {
+            return menu
+                .pick_in(
+                    menu_item("worktree-view-diff", IconAll::FileText, "查看未提交改动", "", false),
+                    |app, window, cx| {
+                        app.set_diff_scope(super::right_panel::DiffScope::WorkingTree, cx);
+                        app.open_pane(super::pane::PaneKind::Diff, window, cx);
+                    },
+                )
+                .pick_in(
+                    menu_item("worktree-view-base", IconAll::GitBranch, "查看基线差异", "", false),
+                    |app, window, cx| {
+                        app.set_diff_scope(super::right_panel::DiffScope::BranchBase, cx);
+                        app.open_pane(super::pane::PaneKind::Diff, window, cx);
+                    },
+                );
+        }
         // 合并回 base：让这个会话的 agent 去跑（它能在 worktree 里解冲突），比在主目录里迁就
         let prompt = format!(
             "把当前分支 {branch} 合并回主目录（{}）的 {base} 分支：先在命令行里 `git fetch` 一下、\
@@ -593,6 +610,10 @@ impl ChatApp {
     /// 干净的连分支一起删；只有没合并的提交时删目录、留分支（提交都在分支上）；
     /// 还有没提交的改动就整个留着。留下了什么用 toast 说清楚，不悄悄堆在数据目录里。
     pub(crate) fn cleanup_worktree_of(&self, s: &Session, cx: &mut Context<Self>) {
+        // 托管子会话可跨轮继续使用同一个工作树。删除历史记录不处置工作树。
+        if s.is_agent_managed() {
+            return;
+        }
         let Some(meta) = s.worktree.clone() else {
             return;
         };

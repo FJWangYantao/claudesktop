@@ -220,6 +220,7 @@ pub struct Session {
     pub turn_summaries: HashMap<usize, TurnSummary>,
     /// 输入框上方的计划收成一行
     pub plan_folded: bool,
+    pub(crate) plan_revision: u64,
     /// 上下文里的 token（最近一次请求结束时内核报告的；0 = 不知道，输入框旁不显示用量）。
     /// 自研内核每走完一步工具循环就更新一次，跑着的时候也跟着涨
     pub context_tokens: u64,
@@ -267,6 +268,10 @@ pub struct Session {
     /// 正在看哪个子任务的详情页（task 调用 ID）；None = 看对话。只在内存里
     pub viewing_task: Option<String>,
     pub pending_subagent: Option<(String, claudesktop_core::SubagentRequest)>,
+    /// 上一个目标的进度用日志恢复，用户确认后才交回内核执行。
+    pub goal: Option<claudesktop_core::GoalProgress>,
+    pub goal_recovery: bool,
+    pub pending_goal_resume: bool,
     pub next_subagent_view: Option<String>,
     /// 最新一轮在审查页里撤回过块：下一条消息发出时附上说明（见 `claudesktop_core::review::review_note`）。
     /// 只是「要不要去读日志」的提示，说明本身从日志现算
@@ -339,6 +344,8 @@ pub struct SubagentRun {
     pub agent: SharedString,
     /// 主 agent 交给它的任务说明（同上，旧日志为空）
     pub prompt: SharedString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_id: Option<String>,
     /// 按发生顺序：`Thinking` / `Agent` / `Tool`
     pub items: Vec<ChatItem>,
     #[serde(default)]
@@ -529,6 +536,28 @@ const STREAM_FLUSH_RAMP: usize = 8 * 1024;
 const STREAM_FLUSH_LONG: usize = 64 * 1024;
 
 impl Session {
+    pub fn latest_plan_rows(&self) -> &[PlanRow] {
+        self.transcript
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ChatItem::Plan(rows) => Some(rows.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn todo_subagents<'a>(
+        &'a self,
+        row: &'a PlanRow,
+    ) -> impl Iterator<Item = (&'a str, &'a SubagentRun)> {
+        row.id.iter().flat_map(|id| {
+            self.subagents.iter().filter_map(move |(task, run)| {
+                (run.todo_id.as_ref() == Some(id)).then_some((task.as_str(), run))
+            })
+        })
+    }
+
     pub fn subagent_card(&self, task: &str) -> Option<&ToolCard> {
         self.transcript.iter().rev().find_map(|item| match item {
             ChatItem::Tool(card) if card.task && card.id.as_deref() == Some(task) => Some(card),
@@ -649,6 +678,7 @@ impl Session {
             animated_group: None,
             turn_summaries: HashMap::new(),
             plan_folded: false,
+            plan_revision: 0,
             context_tokens: 0,
             context_breakdown: None,
             context_files_open: false,
@@ -671,6 +701,9 @@ impl Session {
             subagents: HashMap::new(),
             viewing_task: None,
             pending_subagent: None,
+            goal: None,
+            goal_recovery: false,
+            pending_goal_resume: false,
             next_subagent_view: None,
             review_pending: false,
             changes_open: HashSet::new(),
@@ -1905,6 +1938,9 @@ impl Session {
                     out += "\n";
                 }
                 ChatItem::Note(text) => out += &format!("*{text}*\n\n"),
+                ChatItem::BackgroundResume(receipt) if receipt.goal_resumed => {
+                    out += "*已继续目标*\n\n";
+                }
                 ChatItem::BackgroundResume(receipt) if receipt.subagent_count.is_some() => {
                     out += &format!("*{} · 自动续办*\n\n", receipt.label());
                 }
@@ -2764,7 +2800,7 @@ mod tests {
             images: Vec::new(),
         };
         let tool = ChatItem::Tool(card);
-        let row = PlanRow { status: PlanStatus::Pending, text: "第一步".into() };
+        let row = PlanRow { id: None, status: PlanStatus::Pending, text: "第一步".into() };
         let plan = ChatItem::Plan(vec![row]);
         s.transcript.push(user);
         s.transcript.push(agent);
@@ -2887,6 +2923,67 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn replayed_goal_keeps_reports_and_marks_only_unfinished_children() {
+        let report = "配置已核对";
+        let snapshot = claudesktop_core::GoalProgress {
+            id: "saved-goal".into(),
+            objective: "核对配置与测试环境".into(),
+            remaining: 8,
+            child_tasks: vec!["config".into(), "test".into()],
+            waiting_background: false,
+        };
+        let mut records = vec![
+            Record::user("/goal 核对配置与测试环境"),
+            ev(KernelEvent::GoalChanged { goal: Some(snapshot.clone()) }),
+        ];
+        for task in &snapshot.child_tasks {
+            records.push(ev(KernelEvent::ToolCallStarted {
+                id: task.clone(),
+                title: task.clone(),
+                status: "in_progress".into(),
+                kind: "think".into(),
+                parent: None,
+            }));
+            records.push(ev(KernelEvent::SubagentStarted {
+                task: task.clone(),
+                agent: "explore".into(),
+                prompt: task.clone(),
+                todo_id: None,
+            }));
+        }
+        records.push(ev(KernelEvent::SubagentFinished {
+            task: "config".into(),
+            outcome: claudesktop_core::SubagentOutcome::Completed,
+            reason: "end_turn".into(),
+            report: Some(report.into()),
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+        }));
+        records.push(ev(KernelEvent::TurnEnded { stop_reason: "waiting_for_task".into() }));
+        let mut m = meta();
+        m.agent = "builtin:test".into();
+        let mut session = Session::from_records(1, m.clone(), records.clone(), &Default::default());
+        assert!(session.goal_recovery);
+        assert_eq!(session.goal.as_ref(), Some(&snapshot));
+        assert_eq!(
+            session.subagents["config"].outcome,
+            Some(claudesktop_core::SubagentOutcome::Completed)
+        );
+        assert!(session.subagents["test"].outcome.is_none());
+        assert_eq!(session.subagents["config"].report(), Some(report));
+        assert_eq!(session.user_message_count(), 1);
+
+        session.apply_event(KernelEvent::GoalResumed { context: "resumed".into() }, None);
+        assert!(!session.goal_recovery);
+        assert_eq!(session.user_message_count(), 1);
+        assert!(session.transcript.last().is_some_and(ChatItem::starts_turn));
+        records.push(ev(KernelEvent::GoalChanged { goal: None }));
+        let ended = Session::from_records(1, m, records, &Default::default());
+        assert!(!ended.goal_recovery && ended.goal.is_none());
+    }
+
+    #[core::prelude::v1::test]
     fn managed_child_sessions_restore_origin_and_read_only() {
         let mut m = meta();
         m.origin = Some(claudesktop_core::SessionOrigin {
@@ -2914,6 +3011,7 @@ mod tests {
             Record::user("查样本"),
             Record::Event {
                 event: KernelEvent::SubagentStarted {
+                    todo_id: None,
                     task: "t1".into(),
                     agent: "explore".into(),
                     prompt: "Inspect".into(),
@@ -2929,6 +3027,7 @@ mod tests {
                     cwd: PathBuf::from("."),
                     model: String::new(),
                     async_run: true,
+                    worktree: None,
                 },
             },
             Record::Event {
@@ -2956,6 +3055,92 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn todo_subagent_links_follow_task_ids_after_reordering_and_replay() {
+        use claudesktop_core::{PlanEntryView, SubagentOutcome};
+        let plan = |rows: [&str; 2]| {
+            ev(KernelEvent::PlanReplaced {
+                entries: rows
+                    .into_iter()
+                    .map(|id| PlanEntryView {
+                        id: Some(id.into()),
+                        content: format!("检查 {id}"),
+                        priority: "medium".into(),
+                        status: "in_progress".into(),
+                    })
+                    .collect(),
+            })
+        };
+        let mut records = vec![Record::user("检查前端和内核"), plan(["ui", "kernel"])];
+        for (id, task) in [("ui", "first"), ("kernel", "second")] {
+            let title = format!("检查 {id}");
+            records.extend([
+                ev(KernelEvent::ToolCallStarted {
+                    id: task.into(),
+                    title: format!("Task {title}"),
+                    status: "in_progress".into(),
+                    kind: "subagent".into(),
+                    parent: None,
+                }),
+                ev(KernelEvent::SubagentStarted {
+                    task: task.into(),
+                    agent: "explore".into(),
+                    prompt: title.clone(),
+                    todo_id: Some(id.into()),
+                }),
+                ev(KernelEvent::ChildSessionCreated {
+                    child_session_id: format!("parent/{task}"),
+                    call_id: task.into(),
+                    title: title.clone(),
+                    agent: "explore".into(),
+                    prompt: title,
+                    cwd: PathBuf::from("."),
+                    model: String::new(),
+                    async_run: true,
+                    worktree: None,
+                }),
+            ]);
+        }
+        records.push(plan(["kernel", "ui"]));
+        for (task, outcome, reason, report) in [
+            ("second", SubagentOutcome::Completed, "end_turn", Some("内核报告")),
+            ("first", SubagentOutcome::Failed, "no_final_report", None),
+        ] {
+            records.push(ev(KernelEvent::ChildSessionClosed {
+                child_session_id: format!("parent/{task}"),
+                call_id: task.into(),
+                outcome,
+                reason: reason.into(),
+                report: report.map(str::to_owned),
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            }));
+        }
+        let s = Session::from_records(1, meta(), records, &Default::default());
+        let rows = s
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                ChatItem::Plan(rows) => Some(rows),
+                _ => None,
+            })
+            .expect("重放保留待办");
+        let links = |row| {
+            s.todo_subagents(row)
+                .map(|(task, run)| (task, run.outcome, run.report()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            links(&rows[0]),
+            vec![("second", Some(SubagentOutcome::Completed), Some("内核报告"))]
+        );
+        assert_eq!(links(&rows[1]), vec![("first", Some(SubagentOutcome::Failed), None)]);
+        assert_eq!(s.subagent_card("first").unwrap().result.as_ref(), "子任务没有给出结果");
+        assert!(rows.iter().all(|row| row.status == PlanStatus::InProgress));
+    }
+
+    #[core::prelude::v1::test]
     fn subagent_terminal_receipts_do_not_restart_its_exit_animation() {
         use claudesktop_core::SubagentOutcome;
         let mut session = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
@@ -2980,6 +3165,7 @@ mod tests {
                 cwd: PathBuf::from("."),
                 model: String::new(),
                 async_run: true,
+                worktree: None,
             },
             None,
         );
@@ -3001,6 +3187,7 @@ mod tests {
             KernelEvent::ChildSessionPrompted {
                 child_session_id: child.into(),
                 prompt: "继续".into(),
+                model: String::new(),
             },
             None,
         );
@@ -3917,6 +4104,7 @@ mod tests {
         s.apply_event(started("t2", None), None);
         s.apply_event(
             KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: "t1".into(),
                 agent: "scout".into(),
                 prompt: "找 A".into(),
@@ -3977,6 +4165,7 @@ mod tests {
                 parent: None,
             }),
             ev(KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: "t1".into(),
                 agent: "explore".into(),
                 prompt: "查样本".into(),
@@ -4016,6 +4205,7 @@ mod tests {
         s.apply_event(started(), None);
         s.apply_event(
             KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: task.clone(),
                 agent: String::new(),
                 prompt: "查样本".into(),
@@ -4999,6 +5189,7 @@ mod tests {
             entries: statuses
                 .iter()
                 .map(|st| claudesktop_core::PlanEntryView {
+                    id: None,
                     content: "步骤".into(),
                     priority: "medium".into(),
                     status: (*st).into(),
@@ -5365,6 +5556,44 @@ mod tests {
             s.transcript.last(),
             Some(ChatItem::Note(t)) if t.as_ref() == "已回退到「第二问」之前，还原了 1 个文件"
         ));
+    }
+
+    #[core::prelude::v1::test]
+    fn replay_keeps_only_messages_before_the_rewound_steer() {
+        let records = vec![
+            Record::user("第一问"),
+            ev(KernelEvent::SteerInjected { text: "保留的插话".into() }),
+            ev(KernelEvent::AgentMessageChunk { text: "保留的答案".into() }),
+            ev(KernelEvent::SteerInjected { text: "撤回的插话".into() }),
+            ev(KernelEvent::AgentMessageChunk { text: "撤回的答案".into() }),
+            Record::RewindMessage {
+                turn: 2,
+                conversation: true,
+                files: 0,
+                prompt: "撤回的插话".into(),
+            },
+        ];
+        let s = Session::from_records(1, meta(), records, &Default::default());
+        let users: Vec<_> = s
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::User { text, .. } => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["第一问", "保留的插话"]);
+        let replies: Vec<_> = s
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                ChatItem::Agent(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, ["保留的答案"]);
+        assert!(matches!(s.transcript.last(), Some(ChatItem::Note(text))
+            if text.as_ref() == "已回退到「撤回的插话」之前"));
     }
 
     #[core::prelude::v1::test]
@@ -5987,6 +6216,7 @@ mod tests {
         s.apply_event(
             KernelEvent::PlanReplaced {
                 entries: vec![claudesktop_core::PlanEntryView {
+                    id: None,
                     content: "步骤一".into(),
                     priority: "medium".into(),
                     status: "in_progress".into(),
@@ -6081,6 +6311,7 @@ mod tests {
         );
         s.apply_event(
             KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: "t1".into(),
                 agent: "explore".into(),
                 prompt: "找入口".into(),
@@ -6142,6 +6373,7 @@ mod tests {
             },
             Record::Event {
                 event: KernelEvent::SubagentStarted {
+                    todo_id: None,
                     task: "t1".into(),
                     agent: "explore".into(),
                     prompt: "找入口".into(),

@@ -48,6 +48,8 @@ impl ChatApp {
                 return;
             };
             let _ = handle.update(cx, |_, window, cx| {
+                #[cfg(windows)]
+                super::tray::restore_if_hosted(window);
                 window.activate_window();
                 let _ = app.update(cx, |this, cx| {
                     if let Some(i) = this.sessions.iter().position(|s| s.token == token) {

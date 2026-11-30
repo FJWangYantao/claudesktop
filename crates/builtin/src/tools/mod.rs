@@ -32,7 +32,9 @@ pub(crate) use files::KeepHunks;
 pub(crate) use files::{normalize, resolve};
 pub(crate) use safety::{hard_block, protected_path, reads_only, starts_with_ignore_case};
 pub use shell::run_command;
-pub(crate) use shell::{background_command, kill_tree, shell_rule_matches, start_background};
+pub(crate) use shell::{
+    background_command, kill_tree, run_shell_with_status, shell_rule_matches, start_background,
+};
 
 const READ_FILE: &str = "read_file";
 const LIST_DIR: &str = "list_dir";
@@ -202,6 +204,8 @@ pub enum Action {
         prompt: String,
         /// 角色名；None = 通用
         agent: Option<String>,
+        todo_id: Option<String>,
+        isolation: Option<crate::subagent::Isolation>,
         /// 发起后是否释放主会话等待报告
         wait: bool,
     },
@@ -435,7 +439,9 @@ fn build_specs(writable: bool) -> Vec<Value> {
              (a migration, a feature across files, a long investigation); skip it for anything you can \
              finish in one or two steps. Write the whole list up front, then call it again when the \
              picture changes. Mark items completed as soon as they are done — batching several \
-             completions into one call is fine — and keep at most one item in_progress. Add items you \
+             completions into one call is fine. Assign IDs to items you plan to delegate, keep \
+             those IDs when updating the list, and verify the reports before completing the items. \
+             Add items you \
              discover along the way and remove ones that no longer apply. \
              Always send the complete list (it replaces the previous one); an empty list clears it. \
              Before your final reply, make sure the list matches what was actually done."
@@ -448,6 +454,7 @@ fn build_specs(writable: bool) -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
+                                "id": { "type": "string", "description": "Optional ID to link subagent reports. Preserve it when changing the item. Use an ID you have not used in this conversation for a new item." },
                                 "content": { "type": "string", "description": "What to do, in the user's language" },
                                 "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
                             },
@@ -702,11 +709,9 @@ fn build_specs(writable: bool) -> Vec<Value> {
     // `tool_search` 在两种模式下都给（它不碰文件）：Plan 模式也得能把 `web_fetch` 这类找回来
     tools.push(f(
         TOOL_SEARCH,
-        "Some of your tools are not listed here (memory, subagents, background \
-         commands, web access, MCP servers, and so on). Describe in one sentence what you want to do \
-         and this finds them by name and description; they become callable from your NEXT request \
-         onwards, not in this one. So: search first, finish this request, and call the tool you found \
-         in the next round."
+        "Find tools for your next request, including memory, subagents, background commands, \
+         web access, and MCP tools. Search by what you want to do or give the exact name to \
+         prioritize one tool. Call it once it appears in your tools."
             .to_string(),
         json!({
             "type": "object",
@@ -1148,6 +1153,7 @@ struct TodoArgs {
 
 #[derive(Deserialize)]
 struct TodoItem {
+    id: Option<String>,
     content: String,
     #[serde(default)]
     status: String,
@@ -1160,19 +1166,31 @@ pub fn parse_todos(arguments: &str) -> Result<Vec<PlanEntryView>, String> {
     if args.todos.len() > TODO_MAX {
         return Err(format!("{TODO_WRITE}: at most {TODO_MAX} items"));
     }
-    Ok(args
-        .todos
+    let mut ids = std::collections::HashSet::new();
+    args.todos
         .into_iter()
         .filter(|t| !t.content.trim().is_empty())
-        .map(|t| PlanEntryView {
-            content: t.content.trim().to_string(),
-            priority: "medium".into(),
-            status: match t.status.as_str() {
-                "in_progress" | "completed" => t.status,
-                _ => "pending".into(),
-            },
+        .map(|t| {
+            let id = t.id.map(|id| id.trim().to_owned());
+            if let Some(id) = &id {
+                if id.is_empty() {
+                    return Err(format!("{TODO_WRITE}: an item ID cannot be empty"));
+                }
+                if !ids.insert(id.clone()) {
+                    return Err(format!("{TODO_WRITE}: duplicate item ID `{id}`"));
+                }
+            }
+            Ok(PlanEntryView {
+                id,
+                content: t.content.trim().to_string(),
+                priority: "medium".into(),
+                status: match t.status.as_str() {
+                    "in_progress" | "completed" => t.status,
+                    _ => "pending".into(),
+                },
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// 待办清单的一行摘要（日志重建上下文 / 回给模型的确认用）：`[x] 已完成; [>] 进行中; [ ] 待做`。
@@ -1190,7 +1208,10 @@ fn todo_marked(entries: &[PlanEntryView]) -> Vec<String> {
                 "in_progress" => "[>]",
                 _ => "[ ]",
             };
-            format!("{mark} {}", e.content)
+            match &e.id {
+                Some(id) => format!("{mark} [{id}] {}", e.content),
+                None => format!("{mark} {}", e.content),
+            }
         })
         .collect()
 }
@@ -1300,7 +1321,7 @@ pub fn parse_tool_search(arguments: &str) -> Result<String, String> {
     Ok(query)
 }
 
-/// `tool_search` 的排序：`candidates` 是 (名字, 说明)，按 query 分词后在名字和说明里打分
+/// `tool_search` 的排序：全名匹配优先，其余按 query 分词后在名字和说明里打分
 /// （命中名字 +5、命中说明 +1，大小写不敏感，按非字母数字分词），按分数降序取前
 /// [`SEARCH_MAX`] 个；一条都不命中返回空 vec（调用方回一句「换个说法」）。
 ///
@@ -1317,8 +1338,9 @@ pub fn search(query: &str, candidates: &[(String, String)]) -> Vec<String> {
         .filter(|word| !(word.is_ascii() && word.len() < 2))
         .filter(|word| !SEARCH_STOP_WORDS.contains(&word.as_str()))
         .collect();
-    let mut scored: Vec<(usize, &str)> = Vec::new();
+    let mut scored = Vec::new();
     for (name, description) in candidates {
+        let exact = name.eq_ignore_ascii_case(query);
         let lower_name = name.to_lowercase();
         let lower_description = description.to_lowercase();
         let mut score = 0usize;
@@ -1330,14 +1352,14 @@ pub fn search(query: &str, candidates: &[(String, String)]) -> Vec<String> {
                 score += 1;
             }
         }
-        if score > 0 {
-            scored.push((score, name.as_str()));
+        if exact || score > 0 {
+            scored.push((exact, score, name.as_str()));
         }
     }
     // 稳定排序：同分时保持候选顺序（= specs 里的顺序）
-    scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+    scored.sort_by_key(|&(exact, score, _)| std::cmp::Reverse((exact, score)));
     let mut names: Vec<String> =
-        scored.into_iter().take(SEARCH_MAX).map(|(_, name)| name.to_string()).collect();
+        scored.into_iter().take(SEARCH_MAX).map(|(_, _, name)| name.to_string()).collect();
     // 后台命令的配套工具是一套：搜到其中一个就一起给。只拿到 `shell_background`
     // 的模型不知道怎么读输出，等于没给。它们同属一套，所以不占 [`SEARCH_MAX`] 的名额。
     const SHELL_FAMILY: [&str; 4] = [SHELL_BACKGROUND, SHELL_OUTPUT, SHELL_STOP, SHELL_FOLLOWUP];
@@ -1556,6 +1578,20 @@ mod tests {
         assert!(parse_todos(r#"{"items":[]}"#).unwrap_err().contains("todo_write"));
         // Plan 模式也能用
         assert!(specs(false).iter().any(|t| t["function"]["name"] == TODO_WRITE));
+    }
+
+    #[test]
+    fn todo_ids_are_preserved_and_duplicate_ids_rejected() {
+        let entries =
+            parse_todos(r#"{"todos":[{"id":" verify ","content":"核对","status":"in_progress"}]}"#)
+                .unwrap();
+        assert_eq!(entries[0].id.as_deref(), Some("verify"));
+        assert_eq!(todo_summary(&entries), "[>] [verify] 核对");
+        let error = parse_todos(
+            r#"{"todos":[{"id":"verify","content":"甲"},{"id":" verify ","content":"乙"}]}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("duplicate item ID"));
     }
 
     #[test]

@@ -1020,6 +1020,13 @@ impl Session {
             (tail, false, tail)
         };
         (self.transcript[i].fingerprint(), view, live, layout).hash(&mut h);
+        if !layout.compact
+            && let ChatItem::Plan(rows) = &self.transcript[i]
+        {
+            for row in rows {
+                self.todo_subagents(row).count().hash(&mut h);
+            }
+        }
         // 展开着的工具行会随流式输出长高（折叠态只看有没有输出，见 `ChatItem::fingerprint`）
         if let ChatItem::Tool(c) = &self.transcript[i]
             && (c.expanded || view == ViewMode::Verbose)
@@ -1336,6 +1343,11 @@ impl Session {
             ChatItem::Plan(rows) => {
                 let shown = if layout.compact { 1 } else { rows.len() };
                 h += m.line_row() + body * shown as f32;
+                if !layout.compact {
+                    h += m.small_line()
+                        * rows.iter().map(|row| self.todo_subagents(row).count()).sum::<usize>()
+                            as f32;
+                }
             }
             ChatItem::Failed { .. } => h += rems(5.).to_pixels(m.rem),
             ChatItem::Compaction { state, open, .. } => {

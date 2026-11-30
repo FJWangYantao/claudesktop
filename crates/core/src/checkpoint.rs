@@ -44,12 +44,7 @@ pub struct FileRestore {
 
 /// 第 `turn` 条用户消息（从 0 数）在有效记录里的下标；没有这么多条时为 None。
 pub fn user_index(records: &[Record], turn: usize) -> Option<usize> {
-    records
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| matches!(r, Record::User { .. }))
-        .nth(turn)
-        .map(|(i, _)| i)
+    records.iter().enumerate().filter(|(_, r)| r.user_message().is_some()).nth(turn).map(|(i, _)| i)
 }
 
 /// 回到第 `turn` 条用户消息之前要还原的文件（`records` 是有效记录）：那条消息之后改过的每个文件，
@@ -195,6 +190,26 @@ mod tests {
         // 回到第一条之前：a 原本不存在，还原就是删掉
         assert_eq!(restore_plan(&records, 0)[0].target, None);
         assert!(restore_plan(&records, 5).is_empty());
+    }
+
+    #[test]
+    fn steer_is_a_boundary_for_checkpoints_and_review() {
+        let records = [
+            user("普通消息"),
+            changed("a", None, Some("a1")),
+            Record::Event { event: KernelEvent::SteerInjected { text: "插话".into() } },
+            changed("a", Some("a1"), Some("a2")),
+            user("后续消息"),
+            changed("a", Some("a2"), Some("a3")),
+        ];
+        assert_eq!(user_index(&records, 1), Some(2));
+        assert_eq!(user_index(&records, 2), Some(4));
+        let plan = restore_plan(&records, 1);
+        assert_eq!(plan[0].target.as_deref(), Some("a1"));
+        assert_eq!(plan[0].expected.as_deref(), Some("a3"));
+        assert_eq!(restore_plan(&records, 2)[0].target.as_deref(), Some("a2"));
+        assert_eq!(crate::review::turn_review(&records, 0)[0].head.as_deref(), Some("a1"));
+        assert_eq!(crate::review::turn_review(&records, 1)[0].head.as_deref(), Some("a2"));
     }
 
     #[test]

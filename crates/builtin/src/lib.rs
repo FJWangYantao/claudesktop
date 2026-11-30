@@ -27,6 +27,7 @@ mod context_breakdown;
 mod dispatch;
 mod fetch;
 pub mod gateway;
+mod goal;
 mod hibernate;
 mod history;
 mod instructions;
@@ -419,6 +420,9 @@ struct SessionState {
     turn: Option<Arc<AtomicBool>>,
     /// 目标等后台命令时保留剩余预算，由发起同一批命令的标志领取。
     waiting_goal: Option<(Arc<AtomicBool>, runner::Goal)>,
+    active_goal: Option<Arc<AtomicBool>>,
+    goal_progress: Option<claudesktop_core::GoalProgress>,
+    goal_evidence: orchestrator::GoalEvidence,
     /// 子会话在决定收尾时关掉插话入口，避免刚接受的指令被丢在队列里。
     accepts_subagent_input: bool,
     /// 第几轮（每发一条消息、每次手动压缩加一；子会话沿用主会话的）：用量网关的日志按它把请求归到轮
@@ -513,6 +517,7 @@ struct Inner {
     next_subagent: AtomicU64,
     /// 子任务事件与主轮取消按同一顺序发布。
     subagent_events: Mutex<()>,
+    goal_events: Mutex<()>,
     rules: Mutex<PermissionRules>,
     /// MCP 服务器（所有会话共用）
     mcp: Arc<mcp::McpHub>,
@@ -695,6 +700,14 @@ impl Inner {
                 run.output_tokens = run.output_tokens.saturating_add(*output_tokens);
                 run.reasoning_tokens = run.reasoning_tokens.saturating_add(*reasoning_tokens);
             }
+            let isolated_file_change = match &event {
+                KernelEvent::FileChanged { path, .. } => sessions
+                    .get(parent)
+                    .and_then(|state| state.subagents.get(call))
+                    .and_then(|run| run.worktree.as_ref())
+                    .is_some_and(|(root, _)| Path::new(path).starts_with(root)),
+                _ => false,
+            };
             drop(sessions);
             // 审批 / 提问只给父会话：子会话是只读托管，界面上没有可操作的地方
             let approval = matches!(
@@ -706,7 +719,7 @@ impl Inner {
             if !approval {
                 (self.sink)(RoutedEvent { session: Some(child.to_owned()), event: event.clone() });
             }
-            if let Some(event) = event.for_subagent(call) {
+            if !isolated_file_change && let Some(event) = event.for_subagent(call) {
                 self.emit(Some(parent), event);
             }
             return;
@@ -1596,6 +1609,7 @@ impl BuiltinKernel {
             next_session: AtomicU64::new(1),
             next_subagent: AtomicU64::new(1),
             subagent_events: Mutex::new(()),
+            goal_events: Mutex::new(()),
             rules: Mutex::new(PermissionRules::load(config.rules_path)),
             mcp,
             plugins: Mutex::new(Arc::new(config.plugins)),
@@ -1748,6 +1762,9 @@ impl BuiltinKernel {
             tools_tokens: 0,
             turn: None,
             waiting_goal: None,
+            active_goal: None,
+            goal_progress: history.goal_progress,
+            goal_evidence: history.goal_evidence,
             accepts_subagent_input: false,
             turns: 0,
             agent: None,
@@ -2013,8 +2030,19 @@ impl Kernel for BuiltinKernel {
         self.start_prompt(session, prompt, Some(objective))
     }
 
+    fn resume_goal(&self, session: &str) -> anyhow::Result<()> {
+        self.inner.resume_recovered_goal(session)
+    }
+
     fn cancel(&self, session: &str) -> anyhow::Result<()> {
+        let goal = self.inner.sessions.lock().unwrap().get(session).and_then(|state| {
+            let goal = state.active_goal.as_ref()?;
+            state.turn.as_ref().is_none_or(|turn| Arc::ptr_eq(turn, goal)).then(|| goal.clone())
+        });
         let (cancelled, dropped) = self.inner.cancel_child_runs(session, false);
+        if let Some(flag) = goal {
+            self.inner.clear_goal(session, &flag);
+        }
         if cancelled {
             self.inner
                 .emit(Some(session), KernelEvent::TurnEnded { stop_reason: "cancelled".into() });
@@ -2255,6 +2283,9 @@ impl Kernel for BuiltinKernel {
             .collect();
         bgtasks::forget_followups(self.inner.kernel_id, session, None);
         state.waiting_goal = None;
+        state.active_goal = None;
+        state.goal_progress = None;
+        state.goal_evidence = Default::default();
         state.subagent_waits.clear();
         state.history = rebuilt.messages;
         state.summary = rebuilt.summary;
@@ -2355,9 +2386,14 @@ impl Kernel for BuiltinKernel {
         if state.turn.is_some() {
             return Ok(false);
         }
-        let launch = |state: &mut SessionState, resume| -> anyhow::Result<()> {
+        let goal_origin = state.waiting_goal.as_ref().map(|(origin, _)| origin.clone());
+        let launch = |state: &mut SessionState,
+                      resume,
+                      goal_flag: Option<&Arc<AtomicBool>>|
+         -> anyhow::Result<()> {
             let inner = self.inner.clone();
-            let flag = Arc::new(AtomicBool::new(false));
+            // 目标的各次续办沿用同一标识，剩余的子任务和后台命令才能继续归入该目标。
+            let flag = goal_flag.cloned().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let worker_flag = flag.clone();
             let session = session.to_owned();
             std::thread::Builder::new().name("builtin-background-resume".into()).spawn(
@@ -2376,16 +2412,19 @@ impl Kernel for BuiltinKernel {
         }
         if !ready.is_empty() {
             let resume = subagent::Resume::new(&state.subagent_waits, &ready, now);
-            launch(state, runner::BackgroundResume::Subagents(resume))?;
+            let origin = goal_origin.as_ref().filter(|goal| {
+                state.subagent_waits.iter().any(|batch| batch.delivers(goal, now, &ready))
+            });
+            launch(state, runner::BackgroundResume::Subagents(resume), origin)?;
             for round in &ready {
                 round.mark_reported();
             }
             state.subagent_waits.retain_mut(|batch| !batch.remove_delivered(now, &ready));
             return Ok(true);
         }
-        let goal_origin = state.waiting_goal.as_ref().map(|(origin, _)| origin.clone());
         bgtasks::dispatch_ready(self.inner.kernel_id, session, goal_origin.as_ref(), |req| {
-            launch(state, runner::BackgroundResume::Command(req))
+            let goal_flag = goal_origin.as_ref().filter(|goal| Arc::ptr_eq(goal, &req.origin));
+            launch(state, runner::BackgroundResume::Command(req), goal_flag)
         })
     }
 
@@ -2797,6 +2836,7 @@ mod tests {
         let history =
             vec![ChatMessage::new("user", "完整历史"), ChatMessage::new("assistant", "回答")];
         let todos = vec![PlanEntryView {
+            id: None,
             content: "保留待办".into(),
             priority: "high".into(),
             status: "in_progress".into(),

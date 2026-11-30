@@ -3,12 +3,22 @@
 接新任务前先读这一页；踩到新的坑就往对应小节加一行（是什么现象、为什么、怎么绕开）。
 按主题分节，写完超过一屏就往下归档。
 
+- **Windows 托盘与无头验收**：关闭策略只挂在交互式主窗口，隐藏验收实例继续用 `WM_CLOSE` 结束。托管先注册图标再隐藏；点系统通知要先显示隐藏的 HWND，GPUI 的 `activate_window` 只会主动还原最小化窗口。关闭弹窗可用截图构建配 `CLAUDESKTOP_OPEN=close-window` 离屏验收。
+
+- 主会话换模型后，`task_send` 续发旧子会话也要按角色、子任务设置、当前主模型的顺序重新选模，并将本轮模型传给桌面端。休眠续发的回归测试核对实际请求里的模型和上一轮报告。
+
 - **右侧子代理卡取活跃状态**（2026-11-29）。`Session::subagents` 同时存历史报告，不能按表里的条目数显示。托管子会话同一轮会发 `SubagentFinished` 和 `ChildSessionClosed`，退场时刻只取第一条，续发清空，重放不写。终态行原位淡出再移除，避免 `Reveal` 在终态初帧把图标裁掉。隐藏窗口验收见 `.claudesktop/bench/subagent-sidebar-20261129/overview-lifecycle.png`。
 - **子会话休眠与续发**（2026-11-29）。子会话 ID 含 `/`，快照文件名须换成单个安全组件。先发布报告，再在工作线程卸载上下文。续发先占运行名额，恢复后才追加指令。桌面快照读取期间，把续发指令与后续事件按顺序回放；父会话回放生命周期事件时，不再对同一子会话重复执行续发或归档。 子会话没有自己的 `TurnEnded`，终态处理须刷出合并中的最后一块正文并关闭日志句柄。 回归覆盖同一父会话连续完成 13 个子任务、恢复第一份上下文、关闭后清理快照。隐藏窗口验证四份报告逐次交付、再续发一次、日志顺序及重启后侧栏展开、收起和重看，见 `.claudesktop/bench/subagent-reclaim-20261129-03/`。
 - 后台命令可能先于发起轮结束。完成快照和 `TurnEnded` 都要尝试领取续办，在内核按会话原子消费；后台结果单独标记轮次，否则统计会覆盖用户刚聊完的那一轮。
 - **Windows 清理远端跟踪引用**（2026-11-29）：沙箱内 Git 连不上本机代理时，授权后运行 `git remote prune origin --dry-run` 核对名单。PowerShell 文本管道的 CRLF 会让 `git update-ref --stdin` 报 `extra input`。核对提交仍可从其他引用找到后，直接用 `git remote prune origin`。
 - **清理被工作树占用的已合并分支**（2026-11-29）：工作树有未提交改动时，可在原提交执行 `git switch --detach <原提交>`。核对操作前后的状态与差异一致，再用 `git branch -d`。
 - **移除旧工作树前检查被忽略的文件**（2026-11-29）：普通 `git status` 看不到 `.cargo/config.toml` 和 `.claudesktop/` 等本地数据。用 `git status --short --ignored` 核对，再把需保留的内容归档并逐文件校验。
+
+- Goal 领取部分子任务报告时须沿用同一目标的取消标识与剩余步数，否则第二份报告会变成普通消息，绕开目标验收。回归见 `goal_resumes_with_partial_reports_and_reviews_only_after_both_arrive`。
+- 同轮 `PlanReplaced` 会原位更新待办，对话条数不变。弹出的计划面板按 `plan_revision` 刷新，避免每帧扫描历史。待办重排和报告重放用稳定 ID 关联。无头显示验收见 `.claudesktop/bench/todo-subagent-links/todo-reports.png`。
+- Git 改动面板用 `git diff --no-ext-diff` 关闭外部 diff。把选项放在 `diff` 前会被 Git 拒绝，未提交档会悄悄显示空白。
+- Goal 日志先记录扣减的模型请求预算，再发请求。后台登记只在进程中有效，重开后保留已完成报告和验收记录，等用户点击继续。旧验收记录按目标 ID 和递增版本恢复，跨重启的命令结果提示重新核对。
+- 子任务独立 worktree 从父会话已提交的 HEAD 检出，父目录的暂存、未暂存和未跟踪文件不复制。子任务写出的检查点留在子会话，避免父会话回退误改另一个工作树。
 
 ## 构建 / 测试
 
@@ -191,6 +201,8 @@
 - **短程滚轮动画的节拍验收**（2026-11-27）：`wheel_motion=short` 时三行一格固定为 64px，再用 120ms 曲线推进。144 DPI / 180Hz release 补绘制节拍后，首步约 5.2ms、位移 0.667px，过半 p50 为 60.5ms，收尾 p50 为 115.2ms。该组数据只验证动画步进。脚本和摘要见 `.claudesktop/bench/wheel-latency-20261127/`。
 - **滚轮输入到正文首帧要单独量**（2026-11-28）：人工补 `WM_PAINT` 会掩盖原窗口等帧的时间，隐藏窗口自带的 250ms 绘制也会拉长结果。复现时先确认 exe，再将本机鼠标输入、正文的 `input/step/paint` 与 DXGI 提交对齐。现有 debug 窗口从鼠标输入到下一次提交最慢 317ms，前后两次提交调用均不到 0.1ms。同一 debug exe 的隔离窗口最慢 11ms，正文处理到绘制最慢 10ms。原窗口有提交也无法判断正文是否已动，`CLAUDESKTOP_WHEEL_TRACE` 需在启动时启用。证据在 `.claudesktop/bench/wheel-first-frame-20261128/`。
 - **滚轮验收要覆盖恢复已保存的布局**（2026-11-28）：恢复布局会创建新的 `ContentView`。原滚轮回调通知的是 `ChatApp` 初始持有的内容区，恢复出的正文只能等其他刷新。没有动画帧的时间达到 500ms 后，滚轮余量会过期。修复后，滚轮回调按收到事件的内容区及其会话更新正文。相同保存布局的 Release A/B 中，输入到首绘中位 73.19 → 4.97ms，最慢 234.95 → 7.72ms。修复版连滚 28 格，1792 逻辑像素全部应用。离屏定时器会补画，旧版样本最终也能走完。原始记录在 `.claudesktop/bench/wheel-first-frame-20261128/` 的 `release-restored-*` 与 `release-fixed-restored-*`。
+- **「回到底部」按钮会把点击透给下方卡片**（2026-11-30）：GPUI 普通命中区重叠时，上层和下层都能收到点击。只在圆形按钮上用 `block_mouse_except_scroll()`，保留正文的滚轮处理。隐藏窗口让箭头叠在 t7 卡片上，旧版误开详情，修复版回到主会话末尾。箭头上滚轮和直接点击卡片也已验证，截图见 `.claudesktop/bench/jump-over-card-20261130/comparison.png`。
+- **设置页滚轮也要通知当前内容区**（2026-11-30）：设置页和内层模型清单共用的滚轮入口仍在通知初始 `ContentView`。沿用 `32364b5` 的正文修复，由绘制设置页的实体接收重绘通知。恢复同一份布局做隐藏窗口对照，旧路径两页的输入帧都没移动，修复后首绘前进约 39 逻辑像素，一格走完 60，再反向一格回到顶部。精确输入首绘直接移动 60。结果见 `.claudesktop/bench/settings-wheel-20261130/summary.json`。
 - **滚轮曲线与落定帧**（2026-11-24）：Chromium 在 2024 年移除了 Impulse，156 的鼠标滚轮参考曲线为
   `EASE_IN_OUT + INVERSE_DELTA`。默认一格 96px、200ms，欠量从 120px 增至 480px 时默认段长线性缩至 100ms。
   旧控制点横坐标 `x1 > x2` 会在中慢速连滚时放大速度起伏。固定横坐标 0.42/0.58，继承速度过大时缩短段长以压住 `y1`，
@@ -507,6 +519,8 @@
 
 ## 内核 / 工具
 
+- **延迟工具搜索按当前请求排除已声明工具**（2026-11-30）。旧实现按 `loaded_tools` 排除，约 2,000 token 的预算挤掉 `task` 后搜不回来。排查时对照 `ToolLoadout` 和实际请求的 `tools`。修复后可重新搜回，按匹配顺序优先下发，保持旧会话的加载记录可用。
+
 - **`ask_user` 的 `multi_select` 与自定义回答**（2026-11-29）：工具 schema 每道题可以带 `multi_select: true`，
   用户勾多项、或在「自己说」里手打一句，都作为 `QuestionAnswer::Answers` 正常回给模型（审批走 `ToolOutput::ok`，
   `history::rebuild` 记 `completed`，不再当作中止本轮）。`question_result` 把每题的选中项与手填文本拼成
@@ -558,8 +572,10 @@
   Esc 收回的插话放在普通队列和当前草稿之前，供用户编辑。用回环模拟端点在隐藏窗口验过两个发送入口、流式回复、运行中的
   PowerShell 命令及停止回填，截图见 `.claudesktop/bench/steer-20261130/`。验收夹具直接用启动时的空会话，避免
   `hibernate_bench` 的 `open` 在切会话并回收旧空白会话后沿用旧下标。
-- 插话转正后是 `ChatItem::User`，日志仍是 `SteerInjected`。现有回退按 `Record::User` 找切点，插话及其后的
-  消息可能对不上。要支持逐条回退，须一起处理检查点定位、回退折算和历史搜索，并保留旧回退记录的下标语义。
+- **旧回退和插话使用不同的序号**（2026-11-30）。旧 `Rewind` 只数 `Record::User`，新 `RewindMessage` 同时数
+  `SteerInjected`。两者折算都从实际目标条目截断，历史搜索用同一套序号换算。检查点和最新一轮审查按正文消息定位。
+  隐藏窗口用含旧回退的日志连续回退普通消息和插话，检查回填草稿、重启重放及两次续聊请求。截图和请求记录见
+  `.claudesktop/bench/steer-rewind-20261130/1796012081322101400/`。
 - **思考强度统一进模型菜单，`modes` 可能只是思考档位**（2026-11-26）：ACP agent 有两条通道——
   原生 `config_options[thought_level]`（走 `session/set_config_option`），和把档位塞进 `session.modes`
   的（pi-acp 的 `off / low / … / xhigh`，只能走 `session/set_mode`）。后者由 `is_thinking_modes`

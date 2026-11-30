@@ -162,14 +162,34 @@ impl ChatApp {
                 div().text_size(TEXT_META).text_color(rgb(RED)).child(error.clone()),
             ));
         }
+        #[cfg(windows)]
+        let close_row = setting_row(
+            "关闭主窗口时",
+            seg_control(
+                "close-action",
+                [
+                    (crate::settings::CloseAction::Ask, "每次询问"),
+                    (crate::settings::CloseAction::Background, "后台托管"),
+                    (crate::settings::CloseAction::Exit, "直接退出"),
+                ],
+                self.settings.close_action,
+                |this, action, _, cx| {
+                    this.save_ui_pref(move |s| s.close_action = action, cx);
+                    cx.notify();
+                },
+                cx,
+            ),
+        );
         data_rows.push(self.settings_file_row(cx));
-        div()
+        let page = div()
             .v_flex()
             .gap_4()
             .child(section("外观", None, appearance))
             .child(section("侧栏", None, sidebar))
-            .child(section("提醒", None, reminders))
-            .child(section("数据", None, setting_group(data_rows)))
+            .child(section("提醒", None, reminders));
+        #[cfg(windows)]
+        let page = page.child(section("窗口", None, setting_group([close_row])));
+        page.child(section("数据", None, setting_group(data_rows)))
     }
 
     /// 设置文件在哪：路径 + 「打开文件夹」。

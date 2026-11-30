@@ -50,6 +50,8 @@ mod sidebar_cards;
 mod status;
 mod subagent_view;
 mod suggest;
+#[cfg(windows)]
+mod tray;
 mod usage_view;
 mod widgets;
 mod worktree;
@@ -146,6 +148,7 @@ struct ManagedChildCreated {
     prompt: String,
     cwd: PathBuf,
     model: String,
+    worktree: Option<claudesktop_core::WorktreeMeta>,
 }
 
 pub struct ChatApp {
@@ -2494,11 +2497,12 @@ impl ChatApp {
         let events = std::mem::take(&mut self.sessions[idx].deferred_events);
         let replayed = !events.is_empty();
         for (key, routed) in events {
-            if let KernelEvent::ChildSessionPrompted { child_session_id, prompt } = &routed.event
+            if let KernelEvent::ChildSessionPrompted { child_session_id, prompt, model } =
+                &routed.event
                 && routed.session.as_deref() == Some(child_session_id.as_str())
                 && let Some(idx) = self.session_index(token)
             {
-                self.append_managed_prompt(idx, prompt.clone());
+                self.append_managed_prompt(idx, prompt.clone(), model);
             } else {
                 self.apply_kernel_event(key, routed, true, cx);
             }
@@ -3441,6 +3445,7 @@ impl ChatApp {
             s.restored = true;
             s.autoprompt = None;
             s.pending_subagent = None;
+            s.pending_goal_resume = false;
             s.note(format!("续接会话失败：{err}"));
         }
     }
@@ -3609,6 +3614,43 @@ impl ChatApp {
             Ok(false) => {}
             Err(error) => self.sessions[idx].note(format!("后台续办启动失败：{error}")),
         }
+    }
+
+    /// 恢复目标前先接回历史会话。用户点击一次即可，内核就绪后沿用原预算继续。
+    fn resume_goal(&mut self, token: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.session_index_by_token(token) else { return };
+        let s = &self.sessions[idx];
+        if !s.goal_recovery || s.goal.is_none() || s.busy || s.stopping || s.kernel_rewinding {
+            return;
+        }
+        let kind = s.kernel.clone();
+        self.ensure_kernel(&kind);
+        if self.slot(&kind.key()).is_some_and(|slot| slot.fatal.is_some()) {
+            self.restart_kernel(&kind, cx);
+        }
+        let Some(kernel) = self.session_kernel(idx) else {
+            self.toast(Notification::warning("目标内核未就绪，请检查内核设置"), cx);
+            return;
+        };
+        let s = &mut self.sessions[idx];
+        let Some(id) = s.acp_id.as_deref().filter(|_| s.ready) else {
+            s.pending_goal_resume = true;
+            if s.restored {
+                s.restored = false;
+                s.resuming = true;
+            }
+            self.request_pending_sessions();
+            cx.notify();
+            return;
+        };
+        match kernel.resume_goal(id) {
+            Ok(()) => {
+                s.begin_turn();
+                s.follow_tail();
+            }
+            Err(error) => self.toast(Notification::warning(error.to_string()), cx),
+        }
+        cx.notify();
     }
 
     /// 把排队消息同步进会话元信息：应用退出 / 崩溃后重开，队列还在（见 `SessionMeta::queued`）。
@@ -4668,8 +4710,16 @@ impl ChatApp {
         created: ManagedChildCreated,
         cx: &mut Context<Self>,
     ) {
-        let ManagedChildCreated { child_session_id, call_id, title, agent, prompt, cwd, model } =
-            created;
+        let ManagedChildCreated {
+            child_session_id,
+            call_id,
+            title,
+            agent,
+            prompt,
+            cwd,
+            model,
+            worktree,
+        } = created;
         if self
             .sessions
             .iter()
@@ -4689,6 +4739,7 @@ impl ChatApp {
         // 和磁盘恢复的会话同一套：不向内核 session/new，重放走本地日志
         child.restored = true;
         child.task = false;
+        child.worktree = worktree;
         // 托管子会话从建立起就在跑，侧栏显示运行点
         child.busy = true;
         child.parent_token = Some(self.sessions[parent_idx].token);
@@ -4719,6 +4770,7 @@ impl ChatApp {
         key: &str,
         child_session_id: String,
         prompt: String,
+        model: String,
         cx: &mut Context<Self>,
     ) {
         if !self.sessions[idx].is_agent_managed() {
@@ -4740,14 +4792,14 @@ impl ChatApp {
         let s = &mut self.sessions[idx];
         s.busy = true;
         if s.history_loaded {
-            self.append_managed_prompt(idx, prompt);
+            self.append_managed_prompt(idx, prompt, &model);
         } else {
             // 和后续内核事件一起按顺序应用，避免恢复快照时覆盖新指令。
             s.deferred_events.push((
                 key.to_owned(),
                 RoutedEvent {
                     session: Some(child_session_id.clone()),
-                    event: KernelEvent::ChildSessionPrompted { child_session_id, prompt },
+                    event: KernelEvent::ChildSessionPrompted { child_session_id, prompt, model },
                 },
             ));
             self.ensure_history_loaded(idx, cx);
@@ -4758,7 +4810,10 @@ impl ChatApp {
         cx.notify();
     }
 
-    fn append_managed_prompt(&mut self, idx: usize, prompt: String) {
+    fn append_managed_prompt(&mut self, idx: usize, prompt: String, model: &str) {
+        if !model.is_empty() {
+            self.sessions[idx].model_label = model.to_owned().into();
+        }
         self.sessions[idx].flush_stream();
         self.sessions[idx].transcript.push(crate::model::ChatItem::User {
             text: prompt.as_str().into(),
@@ -4909,6 +4964,7 @@ impl ChatApp {
                     // 建会话失败：别把这条消息攥在手里等一个不会再来的 Started
                     s.autoprompt = None;
                     s.pending_subagent = None;
+                    s.pending_goal_resume = false;
                     s.note(format!("创建会话失败：{message}"));
                 }
             }
@@ -4999,6 +5055,7 @@ impl ChatApp {
                         prompt,
                         cwd,
                         model,
+                        worktree,
                         ..
                     } if !replaying => Some(ManagedChildCreated {
                         child_session_id: child_session_id.clone(),
@@ -5008,6 +5065,7 @@ impl ChatApp {
                         prompt: prompt.clone(),
                         cwd: cwd.clone(),
                         model: model.clone(),
+                        worktree: worktree.clone(),
                     }),
                     _ => None,
                 };
@@ -5024,21 +5082,21 @@ impl ChatApp {
                 }
                 // 子会话续发一轮：取消归档、恢复运行态，并把这条指令记成它的用户气泡
                 let child_prompted = match &event {
-                    KernelEvent::ChildSessionPrompted { child_session_id, prompt }
+                    KernelEvent::ChildSessionPrompted { child_session_id, prompt, model }
                         if !replaying =>
                     {
-                        Some((child_session_id.clone(), prompt.clone()))
+                        Some((child_session_id.clone(), prompt.clone(), model.clone()))
                     }
                     _ => None,
                 };
-                if let Some((child_id, prompt)) = child_prompted
+                if let Some((child_id, prompt, model)) = child_prompted
                     && let Some(child_idx) = parallel_trace::measure("session_lookup", || {
                         self.sessions
                             .iter()
                             .position(|s| s.acp_id.as_deref() == Some(child_id.as_str()))
                     })
                 {
-                    self.resume_managed_child(child_idx, &key, child_id, prompt, cx);
+                    self.resume_managed_child(child_idx, &key, child_id, prompt, model, cx);
                 }
                 // 会话级事件：Started 按令牌认领，其余按 sessionId
                 let idx = parallel_trace::measure("session_lookup", || match &event {
@@ -5205,6 +5263,9 @@ impl ChatApp {
                         self.flush_pending_web(idx, kernel.as_deref());
                         if let Some((task, request)) = self.sessions[idx].pending_subagent.take() {
                             self.request_subagent_action(idx, task, request, cx);
+                        }
+                        if std::mem::take(&mut self.sessions[idx].pending_goal_resume) {
+                            self.resume_goal(self.sessions[idx].token, cx);
                         }
                         if !self.queued_compaction(idx) {
                             self.dispatch_queued(idx, cx);

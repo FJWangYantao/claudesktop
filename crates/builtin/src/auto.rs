@@ -304,7 +304,10 @@ pub fn action_section(title: &str, action: &Action, cwd: &Path) -> String {
         Action::Mcp { server, tool, arguments, .. } => {
             out.push_str(&format!("MCP tool call: {server} / {tool}\narguments:\n{arguments}\n"));
         }
-        Action::Task { description, prompt, .. } => {
+        Action::Task { description, prompt, isolation, .. } => {
+            if isolation.is_some() {
+                out.push_str("create a local Git worktree and branch from committed HEAD\n");
+            }
             out.push_str(&format!("start a subagent, task: {description}\n{prompt}\n"));
         }
         other => out.push_str(&format!("{other:?}\n")),

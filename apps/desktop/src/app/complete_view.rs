@@ -17,7 +17,7 @@
 
 use super::ChatApp;
 use super::chrome::CHROME_H;
-use super::keys::{COLLAPSE_COMPLETION_KEY, CollapseCompletion, ExpandCompletion, SteerSend};
+use super::keys::{CollapseCompletion, ExpandCompletion, SteerSend};
 use crate::complete::{self, Trigger, TriggerKind};
 use crate::model::ViewMode;
 use crate::settings::KernelChoice;
@@ -140,6 +140,16 @@ impl ChatApp {
                 .slash_commands()
                 .into_iter()
                 .filter(|(keyword, item)| {
+                    // 侧栏和会话菜单已有入口；输入关键字时仍能用键盘直接找到。
+                    if trigger.query.trim().is_empty() {
+                        return !matches!(
+                            item.action,
+                            CompletionAction::NewSession
+                                | CompletionAction::Mode(_)
+                                | CompletionAction::View(_)
+                                | CompletionAction::Settings
+                        );
+                    }
                     complete::command_matches(
                         keyword,
                         &format!("{} {}", item.title, item.detail),
@@ -245,7 +255,7 @@ impl ChatApp {
                 item(
                     IconAll::Target,
                     "/goal".into(),
-                    "持续执行并验收目标",
+                    "设定会话目标",
                     false,
                     CompletionAction::Goal,
                 ),
@@ -255,7 +265,7 @@ impl ChatApp {
                 item(
                     IconAll::ListCollapse,
                     "/compact".into(),
-                    "把较早的对话压缩成摘要，腾出上下文",
+                    "压缩对话上下文",
                     false,
                     CompletionAction::Compact,
                 ),
@@ -266,7 +276,7 @@ impl ChatApp {
             item(
                 IconAll::Share,
                 "/export".into(),
-                "把对话导出成 Markdown",
+                "导出为 Markdown",
                 false,
                 CompletionAction::Export,
             ),
@@ -716,18 +726,20 @@ impl ChatApp {
             .text_size(TEXT_META)
             .text_color(rgb(INK_SOFT))
             .child(heading)
-            .child(format!(
-                "{} · Esc / {} 收起",
-                if c.items.len() >= 2 {
-                    "↑↓ 选择 · 回车 / Tab 确认"
-                } else {
-                    "Tab 填入"
-                },
-                Self::key_text(COLLAPSE_COMPLETION_KEY),
-            ));
+            .child(if c.items.len() >= 2 {
+                "↑↓ 选择 · 回车确认 · Esc 收起"
+            } else {
+                "Tab 确认 · Esc 收起"
+            });
         let mut rows = div().id("completion-rows").v_flex().gap_0p5().min_h_0();
         // 条目多了（文件很多、插件命令很多）要能滚：只在限高时才开滚动区
-        if let Some(h) = max_h {
+        let list_h = match c.trigger.kind {
+            TriggerKind::Slash => {
+                Some(max_h.unwrap_or(rems(18.).to_pixels(rem)).min(rems(18.).to_pixels(rem)))
+            }
+            TriggerKind::Mention => max_h,
+        };
+        if let Some(h) = list_h {
             rows = rows
                 .max_h((h - chrome_h).max(rems(3.).to_pixels(rem)))
                 .overflow_y_scroll()

@@ -74,6 +74,15 @@ pub(super) struct JumpAnim {
 
 /// 「进行中」的双块。关闭动画时停在左上、右下两个角。
 pub(super) fn spinner() -> Div {
+    loading_spinner(LoadingEffectKind::Spinner)
+}
+
+/// 子代理沿反方向转动，较淡的一块更小。
+pub(super) fn subagent_spinner() -> Div {
+    loading_spinner(LoadingEffectKind::SubagentSpinner)
+}
+
+fn loading_spinner(kind: LoadingEffectKind) -> Div {
     let animated = !reduced() && cfg!(windows);
     let color = rgb(CORAL);
     div().size_3().flex_shrink_0().child(
@@ -81,15 +90,23 @@ pub(super) fn spinner() -> Div {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 if animated {
-                    window.paint_loading_indicator(bounds, color, LoadingEffectKind::Spinner);
+                    window.paint_loading_indicator(bounds, color, kind);
                 } else {
                     let side = bounds.size.width.min(bounds.size.height);
                     let span = side * 0.92;
                     let tile = span * 0.43;
                     let origin = bounds.center() - point(span, span) * 0.5;
-                    let corner = point(span - tile, span - tile);
-                    for (offset, tint) in
-                        [(corner, with_alpha(color, 0.52)), (point(px(0.), px(0.)), color)]
+                    let corner = span - tile;
+                    let subagent = kind == LoadingEffectKind::SubagentSpinner;
+                    let (main, second, second_tile) = if subagent {
+                        (point(px(0.), corner), point(corner, px(0.)), tile * 0.75)
+                    } else {
+                        (point(px(0.), px(0.)), point(corner, corner), tile)
+                    };
+                    let inset = (tile - second_tile) * 0.5;
+                    let second = second + point(inset, inset);
+                    for (offset, tile, tint) in
+                        [(second, second_tile, with_alpha(color, 0.52)), (main, tile, color)]
                     {
                         let mut quad =
                             fill(Bounds { origin: origin + offset, size: size(tile, tile) }, tint);

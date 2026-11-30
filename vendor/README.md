@@ -67,6 +67,7 @@ gpui-kit 0.7.3 依赖的 gpui 快照（lib 名 `gpui`）。拷自 crates.io 发�
 - **渲染器驱动的加载动效**（`LoadingEffect`、`Window::paint_loading_indicator` /
   `with_loading_shimmer`）。Scene 插入和缓存重放时记录实际可见的动效；Windows 在场景不脏时直接呈现，
   无需下一帧回调或视图失效。滚动平移和裁切随图元重放。
+  `SubagentSpinner` 复用双块的节拍，镜像轨迹并缩小副块。
 - **中文避头尾**（`src/text_system/line_wrapper.rs` 的 `is_cjk_break_forbidden`）：
   收尾标点（`，。、；：？！）」》` …）前不断行，开头标点（`（「《“` …）后不断行，`——` 中间不断开。
   上游在任意两个汉字之间都能断，逗号、右括号会落到行首。

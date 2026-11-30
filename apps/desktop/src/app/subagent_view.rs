@@ -411,7 +411,7 @@ fn hash_val<T: Hash>(value: T) -> u64 {
 }
 
 /// 卡片 / 详情页标题：task 的说明（标题里带的「（角色）」去掉，角色另画成标签）。
-fn task_title(card: &ToolCard, agent: &str) -> SharedString {
+pub(super) fn task_title(card: &ToolCard, agent: &str) -> SharedString {
     let arg = card.arg.trim();
     let arg = (!agent.is_empty())
         .then(|| arg.strip_suffix(&format!("（{agent}）")))
@@ -534,10 +534,10 @@ fn task_status(card: &ToolCard, run: Option<&SubagentRun>) -> &'static str {
     TaskStatus::new(card, run).label()
 }
 
-/// 状态图标：跑着转圈，失败红叉，完成是机器人。
+/// 状态图标：运行中是双块，失败是红叉，完成是叠层。
 fn task_icon(card: &ToolCard, settle: f32) -> AnyElement {
     let icon = match card.phase {
-        ToolPhase::Running => return motion::spinner().into_any_element(),
+        ToolPhase::Running => return motion::subagent_spinner().into_any_element(),
         ToolPhase::Failed => Icon::new(IconAll::CircleX).size_3p5().text_color(rgb(RED)),
         ToolPhase::Done => Icon::new(IconAll::Layers).size_3p5().text_color(rgb(INK_SOFT)),
     };
@@ -1006,7 +1006,7 @@ impl ChatApp {
                             .min_w_0()
                             .text_size(TEXT_SMALL)
                             .text_color(rgb(INK_SOFT))
-                            .when(running, |d| d.child(motion::spinner()))
+                            .when(running, |d| d.child(motion::subagent_spinner()))
                             .child(div().when(failed, |d| d.text_color(rgb(RED))).child(status))
                             .when(steps > 0, |d| {
                                 d.child(
@@ -1255,7 +1255,7 @@ impl ChatApp {
             TaskRow::ProcessIdle => {
                 let label =
                     if run.items.is_empty() { "准备中…" } else { "等模型下一步…" };
-                row.pb_3().child(step_line(motion::spinner()).child(label))
+                row.pb_3().child(step_line(motion::subagent_spinner()).child(label))
             }
             TaskRow::ProcessEmpty => row
                 .pb_3()
@@ -1441,6 +1441,7 @@ impl ChatApp {
         );
         s.apply_event(
             KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: "t-done".into(),
                 agent: EXPLORE.into(),
                 prompt: "梳理主对话虚拟列表 `ListState`、平滑滚轮 `WheelInput`、吸附带状态机与回到底部按钮的协作方式，列出所有可复用的模块和边界条件。".into(),
@@ -1507,6 +1508,7 @@ impl ChatApp {
         );
         s.apply_event(
             KernelEvent::SubagentStarted {
+                todo_id: None,
                 task: "t-run".into(),
                 agent: GENERAL.into(),
                 prompt: "核对子任务每步请求上报的 token 数如何路由回对应卡片。".into(),
