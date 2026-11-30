@@ -387,6 +387,7 @@ impl super::Inner {
             if state.turn.is_some()
                 || state.history_activity != 0
                 || state.subagents.values().any(|run| run.running)
+                || !state.pending_subagents.is_empty()
                 || !matches!(&state.history_storage, super::HistoryStorage::Resident)
                 || super::bgtasks::has_running(self.kernel_id, session)
             {

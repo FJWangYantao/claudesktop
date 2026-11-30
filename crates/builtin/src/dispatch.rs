@@ -766,38 +766,28 @@ impl Inner {
                             Action::Mcp { server, tool, arguments, .. } => {
                                 self.mcp.call(server, tool, arguments.clone(), &stopped)
                             }
-                            Action::Task {
-                                description,
-                                prompt,
-                                agent,
-                                todo_id,
-                                isolation,
-                                wait,
-                            } => self.run_task(
-                                session,
-                                cwd,
-                                subagent::RunSpec {
-                                    task: &id,
-                                    description,
-                                    agent: agent.as_deref(),
-                                    prompt,
-                                    context: None,
-                                    todo_id: todo_id.as_deref(),
-                                    workspace: match isolation {
-                                        Some(subagent::Isolation::Worktree) => {
-                                            subagent::WorkspaceRequest::New
-                                        }
-                                        None => subagent::WorkspaceRequest::Shared,
+                            Action::Task { description, prompt, agent, todo_id, isolation } => self
+                                .run_task(
+                                    session,
+                                    cwd,
+                                    subagent::RunSpec {
+                                        task: &id,
+                                        description,
+                                        agent: agent.as_deref(),
+                                        prompt,
+                                        context: None,
+                                        todo_id: todo_id.as_deref(),
+                                        workspace: match isolation {
+                                            Some(subagent::Isolation::Worktree) => {
+                                                subagent::WorkspaceRequest::New
+                                            }
+                                            None => subagent::WorkspaceRequest::Shared,
+                                        },
                                     },
-                                    wait: *wait,
-                                },
-                                flag,
-                            ),
-                            Action::TaskSend { child, prompt, wait } => {
-                                self.run_task_send(session, child, prompt, *wait, flag)
-                            }
-                            Action::TaskWait { children, timeout_secs } => {
-                                self.run_task_wait(session, children, *timeout_secs, flag)
+                                    flag,
+                                ),
+                            Action::TaskSend { child, prompt } => {
+                                self.run_task_send(session, child, prompt, flag)
                             }
                             Action::TaskClose { child } => self.run_task_close(session, child),
                             _ => self.run_checkpointed(
@@ -884,7 +874,6 @@ impl Inner {
             context,
             todo_id,
             workspace,
-            wait,
         } = spec;
         let name = agent.unwrap_or(subagent::GENERAL);
         let scope = {
@@ -973,7 +962,7 @@ impl Inner {
                     return ToolOutput::fail(
                         format!(
                             "Already {active} subagents are running (limit {limit}). Wait for \
-                             one with task_wait, close one with task_close, or do this yourself."
+                             one to finish, close one with task_close, or do this yourself."
                         ),
                         "同时运行的子会话已达上限",
                     );
@@ -1013,7 +1002,7 @@ impl Inner {
                     turns: parent.turns,
                     agent: Some(agent.clone()),
                     subagents: HashMap::new(),
-                    subagent_waits: Vec::new(),
+                    pending_subagents: Vec::new(),
                     // 项目级停用的 MCP 服务器子会话照样停用
                     mcp_disabled: parent.mcp_disabled.clone(),
                     plugins_enabled: parent.plugins_enabled.clone(),
@@ -1042,7 +1031,11 @@ impl Inner {
             run.worktree = worktree.as_ref().map(|tree| (tree.path.clone(), tree.meta.clone()));
             let round = run.manage(child.clone());
             run.origin = Some(parent_flag.clone());
-            sessions.get_mut(session).unwrap().subagents.insert(call_id.to_owned(), run);
+            let parent = sessions.get_mut(session).unwrap();
+            parent.subagents.insert(call_id.to_owned(), run);
+            parent
+                .pending_subagents
+                .push(subagent::PendingReport::new(round.clone(), parent_flag.clone()));
             sessions.insert(child.clone(), state);
             drop(sessions);
             self.emit(
@@ -1102,18 +1095,11 @@ impl Inner {
                             content.push_str("Parent uncommitted changes remain in the parent. ");
                         }
                     }
-                    if wait {
-                        subagent::wait_output(
-                            content + "Its report will wake this conversation automatically.",
-                            "已派出（后台）",
-                            subagent::WaitRequest::until_done(round),
-                        )
-                    } else {
-                        ToolOutput::ok(
-                            content + "Use task_wait to collect its report when you need it.",
-                            "已派出（后台）",
-                        )
-                    }
+                    ToolOutput::ok(
+                        content
+                            + "Its report will be delivered to this conversation automatically when it finishes.",
+                        "已派出（后台）",
+                    )
                 }
                 Err(err) => {
                     // 线程没起来：子会话状态和运行记录一起撤掉，否则配额白扣一个名额
@@ -1124,13 +1110,14 @@ impl Inner {
                     }
                     sessions.remove(&child);
                     round.complete("spawn_failed".into(), None);
-                    if let Some(parent) = sessions.get_mut(session)
-                        && let Some(run) = parent.subagents.get_mut(call_id)
-                    {
-                        run.running = false;
-                        run.closed = true;
-                        run.finished = true;
-                        run.reason = "spawn_failed".into();
+                    if let Some(parent) = sessions.get_mut(session) {
+                        parent.pending_subagents.retain(|item| !item.is_round(&round));
+                        if let Some(run) = parent.subagents.get_mut(call_id) {
+                            run.running = false;
+                            run.closed = true;
+                            run.finished = true;
+                            run.reason = "spawn_failed".into();
+                        }
                     }
                     drop(sessions);
                     // `ChildSessionCreated` 已经发过：桌面端建了只读会话，补一份终态把它收掉，
@@ -1329,7 +1316,6 @@ impl Inner {
         session: &str,
         child_arg: &str,
         prompt: &str,
-        wait: bool,
         parent_flag: &Arc<AtomicBool>,
     ) -> ToolOutput {
         // 父轮已经停下 / 被取消：别再续发（否则 Prompted 会和取消的 Closed 抢先后）
@@ -1367,7 +1353,7 @@ impl Inner {
                 Some(run) if run.running => {
                     return ToolOutput::fail(
                         format!(
-                            "Subagent `{child}` is still running. Wait for it with task_wait first."
+                            "Subagent `{child}` is still running. Wait for its report before sending more instructions."
                         ),
                         "子会话还在跑",
                     );
@@ -1398,7 +1384,7 @@ impl Inner {
                 return ToolOutput::fail(
                     format!(
                         "Already {active} subagents are running (limit {limit}). Wait for one \
-                         with task_wait first."
+                         to finish first."
                     ),
                     "同时运行的子会话已达上限",
                 );
@@ -1416,10 +1402,14 @@ impl Inner {
             state.turn = Some(flag.clone());
             state.turns += 1;
             state.accepts_subagent_input = true;
-            let run = sessions.get_mut(session).unwrap().subagents.get_mut(&call).unwrap();
+            let parent = sessions.get_mut(session).unwrap();
+            let run = parent.subagents.get_mut(&call).unwrap();
             let round = run.manage(child.clone());
             run.report = None;
             run.origin = Some(parent_flag.clone());
+            parent
+                .pending_subagents
+                .push(subagent::PendingReport::new(round.clone(), parent_flag.clone()));
             drop(sessions);
             self.emit(
                 Some(session),
@@ -1443,15 +1433,11 @@ impl Inner {
         }) {
             Ok(_) => {
                 let content = format!("Sent to subagent `{child}` in the background. ");
-                if wait {
-                    subagent::wait_output(
-                        content + "Its report will wake this conversation automatically.",
-                        "已续发（后台）",
-                        subagent::WaitRequest::until_done(round),
-                    )
-                } else {
-                    ToolOutput::ok(content + "Collect its report with task_wait.", "已续发（后台）")
-                }
+                ToolOutput::ok(
+                    content
+                        + "Its report will be delivered to this conversation automatically when it finishes.",
+                    "已续发（后台）",
+                )
             }
             Err(err) => {
                 // 线程没起来：把续发时改过的状态撤回，子会话回到空闲可续发
@@ -1471,12 +1457,13 @@ impl Inner {
                     .and_then(|parent| parent.subagents.get(&call))
                     .map(|run| (run.input_tokens, run.output_tokens, run.reasoning_tokens))
                     .unwrap_or((0, 0, 0));
-                if let Some(parent) = sessions.get_mut(session)
-                    && let Some(run) = parent.subagents.get_mut(&call)
-                {
-                    run.running = false;
-                    run.finished = true;
-                    run.reason = "spawn_failed".into();
+                if let Some(parent) = sessions.get_mut(session) {
+                    parent.pending_subagents.retain(|item| !item.is_round(&round));
+                    if let Some(run) = parent.subagents.get_mut(&call) {
+                        run.running = false;
+                        run.finished = true;
+                        run.reason = "spawn_failed".into();
+                    }
                 }
                 drop(sessions);
                 // `ChildSessionPrompted` 已经发过（桌面端标成运行中）：补一份终态让它复位
@@ -1499,87 +1486,6 @@ impl Inner {
         }
     }
 
-    /// 把等待登记为续办；零秒只查状态。进程内存里留子任务轮次，不占主会话线程。
-    fn run_task_wait(
-        &self,
-        session: &str,
-        ids: &[String],
-        timeout_secs: Option<u64>,
-        flag: &Arc<AtomicBool>,
-    ) -> ToolOutput {
-        let sessions = self.sessions.lock().unwrap();
-        let Some(parent) = sessions.get(session) else {
-            return ToolOutput::fail("unknown session", "未知会话");
-        };
-        if flag.load(Ordering::SeqCst) {
-            return ToolOutput::fail("cancelled", "已中断");
-        }
-        let mut wanted = std::collections::BTreeSet::new();
-        if ids.is_empty() {
-            wanted.extend(parent.subagents.keys().cloned());
-        } else {
-            for id in ids {
-                match Self::own_child(session, id) {
-                    Ok((_, call)) if parent.subagents.contains_key(&call) => {
-                        wanted.insert(call);
-                    }
-                    _ => {
-                        return ToolOutput::fail(
-                            format!("No subagent `{id}` in this conversation."),
-                            "没有这个子会话",
-                        );
-                    }
-                }
-            }
-        }
-        if wanted.is_empty() {
-            return ToolOutput::ok("No subagents to wait for.", "没有可等的子会话");
-        }
-        let mut rounds = Vec::new();
-        let mut running = false;
-        for task in &wanted {
-            let run = &parent.subagents[task];
-            if let Some(round) = &run.round {
-                let completed = round.result.get().is_some();
-                running |= !completed && (run.running || run.finished);
-                if (completed || run.running || run.finished)
-                    && !round.reported.load(Ordering::Relaxed)
-                {
-                    rounds.push(round.clone());
-                }
-            }
-        }
-        let yielding = running && timeout_secs != Some(0);
-        let body = wanted
-            .iter()
-            .map(|task| {
-                let run = &parent.subagents[task];
-                let child = format!("{session}/{task}");
-                if run.running {
-                    return format!("- {child}: still running");
-                }
-                let status = if run.reason.is_empty() { "finished" } else { &run.reason };
-                if yielding {
-                    format!("- {child} ({status})")
-                } else {
-                    let report = run.report().unwrap_or("(no report)");
-                    format!("- {child} ({status}):\n{report}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if !yielding {
-            return ToolOutput::ok(body, "子会话状态");
-        }
-        subagent::wait_output(
-            format!(
-                "Waiting in the background. Ready reports will wake this conversation.\n{body}"
-            ),
-            "在后台等待子会话",
-            subagent::WaitRequest { rounds, deadline: subagent::wait_deadline(timeout_secs) },
-        )
-    }
-
     /// `task_close`：停掉并释放一个托管子会话（报告留在对话里）。
     fn run_task_close(&self, session: &str, child_arg: &str) -> ToolOutput {
         let (child, call) = match Self::own_child(session, child_arg) {
@@ -1590,9 +1496,13 @@ impl Inner {
             let _events = self.subagent_events.lock().unwrap();
             let mut sessions = self.sessions.lock().unwrap();
             let (already, was_running, report, round, tokens) = {
-                let Some(run) =
-                    sessions.get_mut(session).and_then(|parent| parent.subagents.get_mut(&call))
-                else {
+                let Some(parent) = sessions.get_mut(session) else {
+                    return ToolOutput::fail(
+                        format!("No subagent `{child_arg}` in this conversation."),
+                        "没有这个子会话",
+                    );
+                };
+                let Some(run) = parent.subagents.get_mut(&call) else {
                     return ToolOutput::fail(
                         format!("No subagent `{child_arg}` in this conversation."),
                         "没有这个子会话",
@@ -1605,13 +1515,18 @@ impl Inner {
                     run.finished = true;
                     run.reason = "cancelled".into();
                 }
-                (
+                let round = run.round.clone();
+                let res = (
                     already,
                     was_running,
                     run.report().map(str::to_owned),
-                    run.round.clone(),
+                    round.clone(),
                     (run.input_tokens, run.output_tokens, run.reasoning_tokens),
-                )
+                );
+                if let Some(round) = &round {
+                    parent.pending_subagents.retain(|item| !item.is_round(round));
+                }
+                res
             };
             // 还在跑：先让子线程退场，再把会话状态收掉（终态事件只由这里发一次）
             if let Some(flag) = sessions.get(&child).and_then(|state| state.turn.clone()) {
@@ -1653,7 +1568,6 @@ impl Inner {
             if let Some(round) = round {
                 round.complete("closed".into(), None);
             }
-            self.notify_subagent_ready(session);
         }
         if already {
             ToolOutput::ok(format!("`{child}` was already closed."), "子会话已关闭")

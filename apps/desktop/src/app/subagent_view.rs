@@ -1414,13 +1414,126 @@ impl ChatApp {
         col
     }
 
-    /// 调试钩子：CLAUDESKTOP_OPEN=subagent-card | subagent-page | subagent-page:scrolled
+    /// 调试钩子：CLAUDESKTOP_OPEN=subagent-card | subagent-page | subagent-page:scrolled | subagent-overview
     #[cfg(feature = "headless-screenshot")]
-    pub(crate) fn debug_subagent_preview(&mut self, mode: &str, cx: &mut Context<Self>) {
-        use claudesktop_core::KernelEvent;
+    pub(crate) fn debug_subagent_preview(
+        &mut self,
+        mode: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use claudesktop_core::{KernelEvent, PlanEntryView};
 
         let active = self.active;
         let s = &mut self.sessions[active];
+        if mode == "subagent-overview" {
+            s.title = "并行像素怪兽验收".into();
+            s.transcript.push(ChatItem::User {
+                text: "并行推进 PVZ 关卡子模块并整理右侧栏展示".into(),
+                images: Vec::new(),
+                files: Default::default(),
+            });
+            s.begin_turn();
+            s.apply_event(
+                KernelEvent::PlanReplaced {
+                    entries: vec![
+                        PlanEntryView {
+                            id: Some("u1".into()),
+                            content: "u1 feat/graves-grid: 墓碑/陨石坑宿主系统 + 种植门禁".into(),
+                            priority: "high".into(),
+                            status: "completed".into(),
+                        },
+                        PlanEntryView {
+                            id: Some("u2".into()),
+                            content: "u2 feat/fog-gameplay: 路灯花/三叶草 + 雾的玩法侧".into(),
+                            priority: "high".into(),
+                            status: "in_progress".into(),
+                        },
+                        PlanEntryView {
+                            id: Some("u3".into()),
+                            content: "u3 feat/imitater-seedbar: 模仿者复制层".into(),
+                            priority: "medium".into(),
+                            status: "in_progress".into(),
+                        },
+                        PlanEntryView {
+                            id: Some("u4".into()),
+                            content: "u4 feat/lobbed-umbrella: 抛射僵尸 + 叶子保护伞".into(),
+                            priority: "medium".into(),
+                            status: "in_progress".into(),
+                        },
+                        PlanEntryView {
+                            id: Some("u5".into()),
+                            content: "u5 feat/bgm: 关卡 BGM (mo3 转码探路)".into(),
+                            priority: "low".into(),
+                            status: "pending".into(),
+                        },
+                        PlanEntryView {
+                            id: None,
+                            content: "收报告后按顺序合并、接线、全量测试、推送".into(),
+                            priority: "low".into(),
+                            status: "pending".into(),
+                        },
+                    ],
+                },
+                None,
+            );
+            for (task_id, agent, prompt) in [
+                (
+                    "sub-alpha",
+                    EXPLORE,
+                    "你是 5 个并行 subagent 之一 (u2)，负责 PVZ 雾效玩法与三叶草吹散逻辑",
+                ),
+                (
+                    "sub-beta",
+                    GENERAL,
+                    "你是 5 个并行 subagent 之一 (u3)，负责 PVZ 模仿者变身与卡槽冷却同步",
+                ),
+                (
+                    "sub-gamma",
+                    GENERAL,
+                    "你是 5 个并行 subagent 之一 (u4)，负责 PVZ 投石车僵尸与保护伞格挡",
+                ),
+                (
+                    "sub-delta",
+                    EXPLORE,
+                    "你是 5 个并行 subagent 之一 (u5)，负责 mo3 音频解码与关卡背景音乐切换",
+                ),
+            ] {
+                s.apply_event(
+                    KernelEvent::ToolCallStarted {
+                        id: task_id.into(),
+                        title: prompt.into(),
+                        status: "in_progress".into(),
+                        kind: "subagent".into(),
+                        parent: None,
+                    },
+                    None,
+                );
+                s.apply_event(
+                    KernelEvent::SubagentStarted {
+                        todo_id: None,
+                        task: task_id.into(),
+                        agent: agent.into(),
+                        prompt: prompt.into(),
+                    },
+                    None,
+                );
+            }
+            // 让其中一个处于等待用户确认，展示等待帧（含右上角小黄点 / 歪头）
+            s.apply_event(
+                KernelEvent::PermissionRequest {
+                    id: 1,
+                    title: "运行 cargo test".into(),
+                    tool: Some("sub-delta/bash".into()),
+                    options: vec![],
+                    hunks: None,
+                },
+                None,
+            );
+            self.open_pane(super::pane::PaneKind::Overview, window, cx);
+            cx.notify();
+            return;
+        }
         s.title = "子任务视觉验收".into();
         s.transcript.push(ChatItem::User {
             text: "请并发调研主会话滚动机制、token 统计与子任务详情页架构".into(),

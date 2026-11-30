@@ -531,7 +531,7 @@ fn run_steps_with_goal(
             if agent.is_none() && !restrict_subagents && include(subagent::TASK) {
                 specs.push(subagent::spec(&inner.agents(plugin_scope.as_deref())).into());
             }
-            // 托管子会话的续发 / 等待 / 关闭：同样只在主会话里声明（子会话一律不给）
+            // 托管子会话的续发 / 关闭：同样只在主会话里声明（子会话一律不给）
             if agent.is_none() && !restrict_subagents {
                 for spec in subagent::child_specs() {
                     if include(subagent::spec_name(&spec)) {
@@ -745,7 +745,7 @@ fn run_steps_with_goal(
                     continue;
                 }
                 if goal_waiting
-                    || inner.await_goal_children(session, flag)
+                    || inner.has_pending_subagents(session, flag)
                     || bgtasks::has_followup(inner.kernel_id, session, flag)
                 {
                     stop = "waiting_for_task".into();
@@ -830,21 +830,22 @@ fn run_steps_with_goal(
                 reply.clear();
                 continue;
             }
+            if !child && stop == "end_turn" && inner.has_pending_subagents(session, flag) {
+                stop = "waiting_for_task".into();
+            }
             break;
         }
 
         // 同一步的多个调用执行完（连续的只读调用并行）；assistant 消息和全部结果一起写进历史，
         // 保证 tool_calls 后面总跟着对应的 tool 消息
-        let Some(mut outputs) =
+        let Some(outputs) =
             inner.run_tools(session, &cwd, &outcome.tool_calls, flag, restrict_subagents, &specs)
         else {
             return Steps::Stopped;
         };
         // 用户在提问卡片上选了「自己说」/ 取消：结果写进历史后这一轮就结束
-        let child_waits: Vec<_> =
-            outputs.iter_mut().filter_map(|o| o.subagent_wait.take()).collect();
-        let waiting = !child_waits.is_empty() || outputs.iter().any(|o| o.wait_background);
-        if objective.is_some() && outputs.iter().any(|o| o.wait_background) {
+        let waiting = outputs.iter().any(|o| o.wait_background);
+        if objective.is_some() && waiting {
             inner.checkpoint_goal(session, flag, None, Some(true));
         }
         goal_waiting |= objective.is_some() && waiting;
@@ -897,9 +898,6 @@ fn run_steps_with_goal(
         step.append(&mut image_message);
         if !inner.commit(session, flag, step) {
             return Steps::Stopped;
-        }
-        if !child_waits.is_empty() {
-            inner.wait_for_subagents(session, flag, child_waits);
         }
         // 工具结果还没被端点数过
         inner.measure(session, measured_tokens, unmeasured);

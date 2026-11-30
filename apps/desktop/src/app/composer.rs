@@ -889,7 +889,7 @@ impl ChatApp {
             .gap_2()
             // 进行中这一轮的计划钉在最上面（对话往下走它也一直看得见）
             .children(self.render_pinned_plan(cx))
-            .children(self.render_recovered_goal(cx))
+            .children(self.render_goal_bar(cx))
             .child(
                 div()
                     .v_flex()
@@ -926,34 +926,15 @@ impl ChatApp {
             )
     }
 
-    fn render_recovered_goal(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_goal_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let session = self.session();
-        let goal = session.goal.as_ref().filter(|_| session.goal_recovery && !session.busy)?;
+        let goal = session.goal.as_ref()?;
+        let mode = goal_bar_mode(session, goal);
         let token = session.token;
-        let interrupted = goal
-            .child_tasks
-            .iter()
-            .filter(|task| session.subagents.get(*task).is_none_or(|run| run.outcome.is_none()))
-            .count();
-        let mut status = div()
-            .h_flex()
-            .flex_wrap()
-            .gap_2()
-            .flex_1()
-            .min_w_0()
-            .text_size(TEXT_META)
-            .text_color(rgb(INK_SOFT))
-            .child(div().whitespace_nowrap().child(format!("剩余 {} 次请求", goal.remaining)));
-        if interrupted > 0 {
-            status = status
-                .child(div().whitespace_nowrap().child(format!("{interrupted} 个子任务已中断")));
-        }
-        if goal.waiting_background {
-            status = status.child(div().whitespace_nowrap().child("后台命令待确认"));
-        }
-        let tasks = (!goal.child_tasks.is_empty()).then(|| {
+        let has_tasks = goal.child_tasks.iter().any(|task| session.subagent_card(task).is_some());
+        let tasks = has_tasks.then(|| {
             menu_popover(
-                "goal-recovery-tasks",
+                "goal-tasks",
                 Anchor::BottomLeft,
                 rems(17.),
                 &cx.entity(),
@@ -965,6 +946,7 @@ impl ChatApp {
                         .scroll_with_bar(rems(13.));
                     let session = app.session();
                     if let Some(goal) = session.goal.as_ref().filter(|_| session.token == token) {
+                        let recovered = session.goal_recovery && !session.busy;
                         for (i, task) in goal.child_tasks.iter().enumerate() {
                             let Some(card) = session.subagent_card(task) else { continue };
                             let run = session.subagents.get(task);
@@ -972,11 +954,7 @@ impl ChatApp {
                                 card,
                                 run.map_or("", |run| run.agent.as_ref()),
                             );
-                            let status = if run.is_some_and(|run| run.outcome.is_some()) {
-                                super::subagent_view::TaskStatus::new(card, run).label()
-                            } else {
-                                "已中断"
-                            };
+                            let status = goal_task_status(card, run, recovered);
                             let task = task.clone();
                             menu = menu.pick(
                                 menu_item(
@@ -996,38 +974,166 @@ impl ChatApp {
         });
         let objective: SharedString = goal.objective.clone().into();
         let title = super::chat::first_line(&objective);
-        let continue_button = Self::text_button("goal-recovery-resume", "继续目标", true)
-            .small()
+        let remaining = div()
             .flex_shrink_0()
-            .loading(session.pending_goal_resume)
-            .disabled(session.pending_goal_resume || session.stopping || session.kernel_rewinding)
-            .on_click(cx.listener(move |app, _, _, cx| app.resume_goal(token, cx)));
-        Some(
-            div()
-                .v_flex()
-                .gap_1()
-                .px_3()
-                .py_2()
-                .rounded_xl()
-                .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(CARD))
-                .child(
-                    super::chat::ellipsis_plain("goal-recovery-objective", title)
-                        .text_size(TEXT_BODY)
-                        .text_color(rgb(INK))
-                        .tooltip(move |window, cx| super::chat::text_tip(&objective, window, cx)),
-                )
-                .child(
+            .whitespace_nowrap()
+            .text_size(TEXT_META)
+            .text_color(rgb(INK_SOFT))
+            .font_features(tabular_nums())
+            .child(format!("剩余 {} 次请求", goal.remaining));
+        let card = div()
+            .v_flex()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(CARD))
+            .shadow(raised_shadow());
+        match mode {
+            GoalBarMode::Running => Some(
+                card.child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .child(status)
-                        .children(tasks)
-                        .child(continue_button),
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconAll::Target)
+                                .size_3p5()
+                                .flex_shrink_0()
+                                .text_color(rgb(CORAL)),
+                        )
+                        .child(
+                            super::chat::ellipsis_plain("goal-bar-objective", title)
+                                .flex_1()
+                                .text_size(TEXT_SMALL)
+                                .text_color(rgb(INK))
+                                .tooltip(move |window, cx| {
+                                    super::chat::text_tip(&objective, window, cx)
+                                }),
+                        )
+                        .child(remaining)
+                        .children(tasks),
                 ),
-        )
+            ),
+            GoalBarMode::Waiting { running_tasks, waiting_background } => {
+                let stop_button =
+                    Self::quiet_button("goal-bar-stop", IconAll::Square, Surface::Paper, cx)
+                        .xsmall()
+                        .flex_shrink_0()
+                        .tooltip("停止目标")
+                        .disabled(session.stopping || session.kernel_rewinding)
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.stop_session_at(app.active, cx);
+                        }));
+                Some(
+                    card.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Icon::new(IconAll::Target)
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(CORAL)),
+                            )
+                            .child(
+                                super::chat::ellipsis_plain("goal-bar-objective", title)
+                                    .flex_1()
+                                    .text_size(TEXT_SMALL)
+                                    .text_color(rgb(INK))
+                                    .tooltip(move |window, cx| {
+                                        super::chat::text_tip(&objective, window, cx)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(TEXT_META)
+                                    .text_color(rgb(INK_SOFT))
+                                    .font_features(tabular_nums())
+                                    .child(goal_waiting_status(running_tasks, waiting_background)),
+                            )
+                            .child(remaining)
+                            .children(tasks)
+                            .child(stop_button),
+                    ),
+                )
+            }
+            GoalBarMode::Recovered { interrupted_tasks, waiting_background } => {
+                let mut status = div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(TEXT_META)
+                    .text_color(rgb(INK_SOFT))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_features(tabular_nums())
+                            .child(format!("剩余 {} 次请求", goal.remaining)),
+                    );
+                if interrupted_tasks > 0 {
+                    status = status.child(
+                        div()
+                            .whitespace_nowrap()
+                            .font_features(tabular_nums())
+                            .child(format!("{interrupted_tasks} 个子任务已中断")),
+                    );
+                }
+                if waiting_background {
+                    status = status.child(div().whitespace_nowrap().child("后台命令待确认"));
+                }
+                let continue_button = Self::text_button("goal-bar-resume", "继续目标", true)
+                    .small()
+                    .flex_shrink_0()
+                    .loading(session.pending_goal_resume)
+                    .disabled(
+                        session.pending_goal_resume || session.stopping || session.kernel_rewinding,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| app.resume_goal(token, cx)));
+                Some(
+                    card.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                Icon::new(IconAll::Target)
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(INK_SOFT)),
+                            )
+                            .child(
+                                super::chat::ellipsis_plain("goal-bar-objective", title)
+                                    .flex_1()
+                                    .text_size(TEXT_BODY)
+                                    .text_color(rgb(INK))
+                                    .tooltip(move |window, cx| {
+                                        super::chat::text_tip(&objective, window, cx)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status)
+                            .children(tasks)
+                            .child(continue_button),
+                    ),
+                )
+            }
+        }
     }
 
     pub(crate) fn authenticate_agent(&mut self, method_id: String, cx: &mut Context<Self>) {
@@ -1919,4 +2025,146 @@ fn mode_menu_items(
         );
     }
     menu
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GoalBarMode {
+    Running,
+    Waiting { running_tasks: usize, waiting_background: bool },
+    Recovered { interrupted_tasks: usize, waiting_background: bool },
+}
+
+fn goal_bar_mode(
+    session: &crate::session::Session,
+    goal: &claudesktop_core::GoalProgress,
+) -> GoalBarMode {
+    if session.busy {
+        return GoalBarMode::Running;
+    }
+    let pending_tasks = goal
+        .child_tasks
+        .iter()
+        .filter(|task| session.subagents.get(*task).is_none_or(|run| run.outcome.is_none()))
+        .count();
+    if session.goal_recovery {
+        GoalBarMode::Recovered {
+            interrupted_tasks: pending_tasks,
+            waiting_background: goal.waiting_background,
+        }
+    } else {
+        GoalBarMode::Waiting {
+            running_tasks: pending_tasks,
+            waiting_background: goal.waiting_background,
+        }
+    }
+}
+
+fn goal_waiting_status(running_tasks: usize, waiting_background: bool) -> SharedString {
+    match (running_tasks, waiting_background) {
+        (n, true) if n > 0 => "等待子任务与后台命令".into(),
+        (n, false) if n > 0 => format!("等待 {n} 个子任务").into(),
+        (0, true) => "等待后台命令".into(),
+        _ => "等待续办".into(),
+    }
+}
+
+fn goal_task_status(
+    card: &crate::model::ToolCard,
+    run: Option<&crate::session::SubagentRun>,
+    recovered: bool,
+) -> &'static str {
+    if recovered && run.is_none_or(|run| run.outcome.is_none()) {
+        "已中断"
+    } else {
+        super::subagent_view::TaskStatus::new(card, run).label()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ToolCard, ToolPhase};
+    use crate::session::{Session, SubagentRun};
+    use claudesktop_core::{GoalProgress, SubagentOutcome};
+    use std::path::PathBuf;
+
+    fn goal_fixture() -> GoalProgress {
+        GoalProgress {
+            id: "g1".into(),
+            objective: "核对输入框上方的目标条".into(),
+            remaining: 10,
+            child_tasks: vec!["t-running".into(), "t-done".into()],
+            waiting_background: true,
+        }
+    }
+
+    fn task_card(phase: ToolPhase) -> ToolCard {
+        ToolCard {
+            id: Some("t".into()),
+            kind: "think".into(),
+            name: "子任务".into(),
+            arg: SharedString::default(),
+            result: SharedString::default(),
+            output: SharedString::default(),
+            content: SharedString::default(),
+            phase,
+            diffs: Vec::new(),
+            expanded: false,
+            task: true,
+            grant: None,
+            images: Vec::new(),
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn goal_bar_mode_distinguishes_running_waiting_and_recovered() {
+        let mut session = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        let goal = goal_fixture();
+        let mut done_run = SubagentRun::default();
+        done_run.outcome = Some(SubagentOutcome::Completed);
+        session.subagents.insert("t-done".into(), done_run);
+
+        session.busy = true;
+        session.goal_recovery = false;
+        assert_eq!(goal_bar_mode(&session, &goal), GoalBarMode::Running);
+
+        // 刚点「继续目标」时的过渡态：busy 已为 true，即使 goal_recovery 尚未清也按进行中显示
+        session.goal_recovery = true;
+        assert_eq!(goal_bar_mode(&session, &goal), GoalBarMode::Running);
+
+        session.busy = false;
+        session.goal_recovery = false;
+        assert_eq!(
+            goal_bar_mode(&session, &goal),
+            GoalBarMode::Waiting { running_tasks: 1, waiting_background: true }
+        );
+
+        session.goal_recovery = true;
+        assert_eq!(
+            goal_bar_mode(&session, &goal),
+            GoalBarMode::Recovered { interrupted_tasks: 1, waiting_background: true }
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn goal_waiting_status_covers_all_combinations() {
+        assert_eq!(goal_waiting_status(2, true), "等待子任务与后台命令");
+        assert_eq!(goal_waiting_status(2, false), "等待 2 个子任务");
+        assert_eq!(goal_waiting_status(0, true), "等待后台命令");
+        assert_eq!(goal_waiting_status(0, false), "等待续办");
+    }
+
+    #[core::prelude::v1::test]
+    fn goal_task_status_respects_running_and_recovered_states() {
+        let running_card = task_card(ToolPhase::Running);
+        let done_card = task_card(ToolPhase::Done);
+        let running_run = SubagentRun::default();
+        let mut done_run = SubagentRun::default();
+        done_run.outcome = Some(SubagentOutcome::Completed);
+
+        assert_eq!(goal_task_status(&running_card, Some(&running_run), false), "进行中");
+        assert_eq!(goal_task_status(&running_card, None, false), "进行中");
+        assert_eq!(goal_task_status(&running_card, Some(&running_run), true), "已中断");
+        assert_eq!(goal_task_status(&done_card, Some(&done_run), true), "已完成");
+    }
 }

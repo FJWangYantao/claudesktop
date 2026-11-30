@@ -153,17 +153,6 @@ pub(super) fn paint_pulse_dot(bounds: Bounds<Pixels>, color: Rgba, window: &mut 
     }
 }
 
-/// 等待用户处理的呼吸点，与运行中的双块区分。
-pub(super) fn waiting_dot() -> Div {
-    div().size_3().flex_shrink_0().child(
-        canvas(
-            |_, _, _| (),
-            |bounds, _, window, _| paint_pulse_dot(bounds, rgb(CORAL_DEEP), window),
-        )
-        .size_full(),
-    )
-}
-
 /// 运行状态的几何指示器：常规工作使用统一的双块，需用户处理或特殊状态用线性图标。
 pub(super) fn mascot(mood: Mood) -> Div {
     let icon = match mood {

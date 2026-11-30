@@ -528,10 +528,7 @@ impl<'a> Routing<'a> {
 }
 
 pub(super) fn allows(tool: &str) -> bool {
-    !matches!(
-        tool,
-        subagent::TASK | subagent::TASK_SEND | subagent::TASK_WAIT | subagent::TASK_CLOSE
-    )
+    !matches!(tool, subagent::TASK | subagent::TASK_SEND | subagent::TASK_CLOSE)
 }
 
 #[cfg(test)]

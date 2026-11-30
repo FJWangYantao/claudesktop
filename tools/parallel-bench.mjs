@@ -148,14 +148,11 @@ function provider(requests, errors) {
           description: 'Read isolated benchmark fixture',
           subagent_type: 'explore',
           prompt: `parallel-bench:child:${parent}:${index + 1} Read the fixture and report.`,
-          wait: false,
         }));
         while (blocks.length < 8) blocks.push(read());
       } else if (!called.has(mcpTool)) {
         assert(JSON.stringify(results).includes(readMarker), `主会话读盘结果错误：${tag[0]}`);
         blocks = [echo(), tool('shell', { command: `echo shell-marker-${parent}`, timeout_secs: 5 })];
-      } else if (children && !called.has('task_wait')) {
-        blocks = available.has('task_wait') ? [tool('task_wait', { timeout_secs: 25 })] : search('task_wait');
       } else {
         const serialized = JSON.stringify(results);
         assert(serialized.includes(`echo: mcp-marker-${parent}`), 'MCP 回显未回到主会话');

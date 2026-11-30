@@ -431,7 +431,7 @@ struct SessionState {
     agent: Option<AgentDef>,
     /// 已经派过的子任务。用于校验操作归属，并给重试和续跑提供上下文。
     subagents: HashMap<String, subagent::RunRecord>,
-    subagent_waits: Vec<subagent::WaitingBatch>,
+    pending_subagents: Vec<subagent::PendingReport>,
     /// 项目级配置停用的 MCP 服务器名（`.claudesktop/settings.json` 的 `mcpDisabled`）
     mcp_disabled: Vec<String>,
     /// 项目级配置指定的插件范围（`pluginsEnabled`）；None = 用全部启用的插件
@@ -1769,7 +1769,7 @@ impl BuiltinKernel {
             turns: 0,
             agent: None,
             subagents: history.subagents,
-            subagent_waits: Vec::new(),
+            pending_subagents: Vec::new(),
             mcp_disabled,
             plugins_enabled,
             memory_project: Vec::new(),
@@ -1958,7 +1958,7 @@ fn append_to_last_text(message: &mut ChatMessage, extra: &str) {
     }
 }
 
-/// 托管子会话（`task` 开的，带内核侧 ID）只能由主会话通过 `task_wait` / `task_close` 管理，
+/// 托管子会话（`task` 开的，带内核侧 ID）只能由主会话通过 `task_send` / `task_close` 管理，
 /// 界面上的「停止 / 续跑」一律不认。
 fn is_managed_child(inner: &Inner, session: &str, task: &str) -> bool {
     inner
@@ -2286,7 +2286,7 @@ impl Kernel for BuiltinKernel {
         state.active_goal = None;
         state.goal_progress = None;
         state.goal_evidence = Default::default();
-        state.subagent_waits.clear();
+        state.pending_subagents.clear();
         state.history = rebuilt.messages;
         state.summary = rebuilt.summary;
         // 撤回的消息和答案里的授权跟着作废
@@ -2405,21 +2405,14 @@ impl Kernel for BuiltinKernel {
             state.turns += 1;
             Ok(())
         };
-        let mut ready = Vec::new();
-        let now = Instant::now();
-        for batch in &state.subagent_waits {
-            batch.collect_ready(now, &mut ready);
-        }
-        if !ready.is_empty() {
-            let resume = subagent::Resume::new(&state.subagent_waits, &ready, now);
-            let origin = goal_origin.as_ref().filter(|goal| {
-                state.subagent_waits.iter().any(|batch| batch.delivers(goal, now, &ready))
-            });
+        if state.pending_subagents.iter().any(subagent::PendingReport::ready) {
+            let (ready, pending): (Vec<_>, Vec<_>) =
+                state.pending_subagents.iter().cloned().partition(subagent::PendingReport::ready);
+            let origin =
+                goal_origin.as_ref().filter(|goal| ready.iter().any(|item| item.belongs_to(goal)));
+            let resume = subagent::Resume::new(&ready, &pending);
             launch(state, runner::BackgroundResume::Subagents(resume), origin)?;
-            for round in &ready {
-                round.mark_reported();
-            }
-            state.subagent_waits.retain_mut(|batch| !batch.remove_delivered(now, &ready));
+            state.pending_subagents = pending;
             return Ok(true);
         }
         bgtasks::dispatch_ready(self.inner.kernel_id, session, goal_origin.as_ref(), |req| {
@@ -2460,7 +2453,7 @@ impl Kernel for BuiltinKernel {
 
     fn shutdown(&self) {
         for state in self.inner.sessions.lock().unwrap().values_mut() {
-            state.subagent_waits.clear();
+            state.pending_subagents.clear();
             if let Some(flag) = state.turn.take() {
                 flag.store(true, Ordering::SeqCst);
             }

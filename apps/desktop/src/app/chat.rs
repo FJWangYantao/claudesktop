@@ -351,24 +351,27 @@ pub(super) fn code_block_header(
         )
 }
 
-/// 计划的一条：完成的打勾、变淡；进行中的橙点、加粗；待办空心圈。
+/// 计划的一条：完成的打勾、变淡；进行中的主题色像素芯；待办空心像素框。
 /// 完成项不划线：删除线按拉丁字体的度量画，压在中文上偏低，像下划线。
 fn plan_row(row: &PlanRow) -> Div {
     plan_step(row, false)
 }
 
 fn plan_step(row: &PlanRow, compact: bool) -> Div {
-    let (icon, color) = match row.status {
-        PlanStatus::Done => (IconAll::CircleCheck, GREEN),
-        PlanStatus::InProgress => (IconAll::CircleDot, CORAL),
-        PlanStatus::Pending => (IconAll::Circle, INK_FAINT),
+    let (icon_id, color) = match row.status {
+        PlanStatus::Done => ("plan-done", GREEN),
+        PlanStatus::InProgress => ("plan-progress", CORAL),
+        PlanStatus::Pending => ("plan-pending", INK_FAINT),
     };
+    let icon = crate::assets::sidebar_icon_path(icon_id)
+        .map(|path| Icon::empty().path(path))
+        .unwrap_or_else(|| Icon::new(IconAll::Square));
     div()
         .h_flex()
         .items_start()
         .gap_2()
         // 图标对齐第一行文字的中线（14px 字 × 1.6 行高）
-        .child(icon_cell(Icon::new(icon).size_3p5().text_color(rgb(color))).mt(px(4.)))
+        .child(icon_cell(icon.size_3p5().text_color(rgb(color))).mt(px(4.)))
         .child(
             div()
                 .flex_1()

@@ -540,7 +540,7 @@ impl Session {
         event: KernelEvent,
         kernel: Option<&Arc<dyn Kernel>>,
     ) -> Option<claudesktop_core::UserPrompt> {
-        // 目标检查点只更新恢复卡片，不能打断正文合批或重试倒计时。
+        // 目标检查点只更新目标条状态，不能打断正文合批或重试倒计时。
         let event = match event {
             KernelEvent::GoalChanged { goal } => {
                 if self.goal.as_ref().map(|goal| &goal.id) != goal.as_ref().map(|goal| &goal.id) {

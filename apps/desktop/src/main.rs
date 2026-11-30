@@ -332,6 +332,11 @@ fn main() {
                                 o if o.starts_with("question") => {
                                     app.debug_question(o.strip_prefix("question:").unwrap_or(""), cx)
                                 }
+                                // 目标条：goal[:running|:waiting|:recovered]
+                                #[cfg(feature = "headless-screenshot")]
+                                o if o == "goal" || o.starts_with("goal:") => {
+                                    app.debug_goal_bar(o.strip_prefix("goal:").unwrap_or("running"), cx)
+                                }
                                 #[cfg(feature = "headless-screenshot")]
                                 "auth-login" => app.debug_authenticate_first(cx),
                                 #[cfg(feature = "headless-screenshot")]
@@ -349,7 +354,7 @@ fn main() {
                                 }
                                 #[cfg(feature = "headless-screenshot")]
                                 o if o.starts_with("subagent-") => {
-                                    app.debug_subagent_preview(open.as_str(), cx)
+                                    app.debug_subagent_preview(open.as_str(), window, cx)
                                 }
                                 #[cfg(feature = "headless-screenshot")]
                                 o if o.starts_with("context-card") => {

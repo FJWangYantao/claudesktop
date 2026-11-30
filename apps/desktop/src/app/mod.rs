@@ -1319,6 +1319,8 @@ impl ChatApp {
                         eprintln!("[perf] display_hibernate bytes={bytes} retained={retained} total_ms={:.3}", started.elapsed().as_secs_f64() * 1000.);
                         if idx == app.active || !app.sessions[idx].deferred_events.is_empty() || !app.sessions[idx].queued.is_empty() || app.sessions[idx].compact_queued {
                             app.ensure_history_loaded(idx, cx);
+                        } else {
+                            app.dispatch_background(idx, cx);
                         }
                     }
                     Err((error, data)) => {
@@ -3013,6 +3015,65 @@ impl ChatApp {
             questions,
             answer: None,
         });
+        s.follow_tail();
+        cx.notify();
+    }
+
+    /// 调试钩子：CLAUDESKTOP_OPEN=goal[:running|:waiting|:recovered]，摆出三种目标条状态，
+    /// 供无头截图核对单行进行中态、等待续办态与恢复态排版。
+    #[cfg(feature = "headless-screenshot")]
+    pub(crate) fn debug_goal_bar(&mut self, kind: &str, cx: &mut Context<Self>) {
+        use claudesktop_core::{GoalProgress, KernelEvent};
+
+        let s = &mut self.sessions[self.active];
+        s.transcript.push(ChatItem::User {
+            text: "/goal 统一输入框上方的目标进度条并在运行中展示剩余请求与子任务".into(),
+            images: Vec::new(),
+            files: Default::default(),
+        });
+        s.begin_turn();
+        let (remaining, waiting_background, recovered, waiting) = match kind {
+            "waiting" => (11, true, false, true),
+            "recovered" => (9, true, true, true),
+            _ => (14, false, false, false),
+        };
+        s.apply_event(
+            KernelEvent::GoalChanged {
+                goal: Some(GoalProgress {
+                    id: "debug-goal".into(),
+                    objective: "统一输入框上方的目标进度条并在运行中展示剩余请求与子任务".into(),
+                    remaining,
+                    child_tasks: vec!["goal-task-1".into()],
+                    waiting_background,
+                }),
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::ToolCallStarted {
+                id: "goal-task-1".into(),
+                title: "核对输入框布局与子任务状态".into(),
+                status: "in_progress".into(),
+                kind: "think".into(),
+                parent: None,
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::SubagentStarted {
+                task: "goal-task-1".into(),
+                agent: "explore".into(),
+                prompt: "核对输入框布局与子任务状态".into(),
+                todo_id: None,
+            },
+            None,
+        );
+        if waiting {
+            s.apply_event(KernelEvent::TurnEnded { stop_reason: "waiting_for_task".into() }, None);
+        }
+        if recovered {
+            s.goal_recovery = true;
+        }
         s.follow_tail();
         cx.notify();
     }

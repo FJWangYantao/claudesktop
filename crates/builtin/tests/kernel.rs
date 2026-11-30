@@ -2314,7 +2314,7 @@ fn parallel_failures_in_one_step_count_as_one_step() {
 fn subagents_get_no_progress_reminders() {
     let dir = workdir("subagent-remind");
     let steps = claudesktop_builtin::FAILURE_REMIND_STEPS as usize;
-    let mut script = vec![
+    let mut main = vec![
         // `task` 是 deferred 的：主会话得先搜一次，下一轮才能派子任务
         tool_call("s1", "tool_search", serde_json::json!({ "query": "subagent" })),
         tool_call(
@@ -2326,29 +2326,29 @@ fn subagents_get_no_progress_reminders() {
                 "subagent_type": "scout",
             }),
         ),
+        happy_stream("已派出"),
+        happy_stream("子任务读不到"),
     ];
+    let _ = &mut main;
     // 子会话连着 `steps` 步失败，然后交报告
+    let mut child = Vec::new();
     for i in 0..steps {
-        script.push(quiet_tool_call(
+        child.push(quiet_tool_call(
             &format!("c{i}"),
             "read_file",
             serde_json::json!({ "path": "nothing.txt" }),
         ));
     }
-    script.push(happy_stream("读不到"));
-    script.push(happy_stream("子任务读不到"));
-    let (base, bodies) = serve(script);
+    child.push(happy_stream("读不到"));
+    let (base, arrivals) = serve_routed(main, child);
     let h = Harness::with_cwd(base, dir.clone());
     h.kernel.set_plugins(vec![agent_plugin(&dir)]);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("读 nothing")).unwrap();
     h.resume_subagents_until_end(&sid, 1);
 
-    // 0 = tool_search，1 = 派任务，2 起是子会话自己的几步，最后一个请求是主会话收尾
-    let total = bodies.lock().unwrap().len();
-    for i in 0..total {
-        let body = body(&bodies, i);
-        assert!(!body.to_string().contains("progress-reminder"), "请求 {i} 不该有提醒：{body}");
+    for (i, (_, body)) in arrivals.lock().unwrap().iter().enumerate() {
+        assert!(!body.contains("progress-reminder"), "请求 {i} 不该有提醒：{body}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3508,20 +3508,25 @@ fn first_body(bodies: &Arc<Mutex<Vec<String>>>) -> serde_json::Value {
 fn task_runs_a_subagent_and_returns_its_report() {
     let dir = workdir("subagent");
     std::fs::write(dir.join("notes.txt"), "secret = 42").unwrap();
-    let (base, bodies) = serve(vec![
-        // `task` 是 deferred 的：主会话得先搜一次，下一轮才能派子任务
-        tool_call("s1", "tool_search", serde_json::json!({ "query": "subagent" })),
-        tool_call(
-            "t1",
-            "task",
-            serde_json::json!({ "description": "找秘密", "prompt": "Find the secret in notes.txt", "subagent_type": "scout" }),
-        ),
-        // 子会话：读文件，然后交报告
-        tool_call("c1", "read_file", serde_json::json!({ "path": "notes.txt" })),
-        happy_stream("秘密是 42"),
-        // 回到主会话
-        happy_stream("子任务说秘密是 42。"),
-    ]);
+    let (base, arrivals) = serve_routed(
+        vec![
+            // `task` 是 deferred 的：主会话得先搜一次，下一轮才能派子任务
+            tool_call("s1", "tool_search", serde_json::json!({ "query": "subagent" })),
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({ "description": "找秘密", "prompt": "Find the secret in notes.txt", "subagent_type": "scout" }),
+            ),
+            happy_stream("已派出，等报告。"),
+            // 回到主会话
+            happy_stream("子任务说秘密是 42。"),
+        ],
+        vec![
+            // 子会话：读文件，然后交报告
+            tool_call("c1", "read_file", serde_json::json!({ "path": "notes.txt" })),
+            happy_stream("秘密是 42"),
+        ],
+    );
     let h = Harness::with_cwd(base, dir.clone());
     h.kernel.set_plugins(vec![agent_plugin(&dir)]);
     let sid = h.start();
@@ -3573,7 +3578,7 @@ fn task_runs_a_subagent_and_returns_its_report() {
             _ => None,
         })
         .collect();
-    assert_eq!(main_text, "我先看看。我先看看。子任务说秘密是 42。");
+    assert_eq!(main_text, "我先看看。我先看看。已派出，等报告。子任务说秘密是 42。");
     // 子会话每步的用量都并进主会话这一轮，但不带上下文大小（那个是主会话自己的）；
     // 子会话走了两步（读文件、交报告），所以有两条
     assert_eq!(
@@ -3600,7 +3605,9 @@ fn task_runs_a_subagent_and_returns_its_report() {
     );
 
     // 子会话的请求：角色的系统提示词、只有清单里的工具、上下文里只有任务本身
-    let child = body(&bodies, 2);
+    let main_reqs = main_requests(&arrivals);
+    let child_reqs = child_requests(&arrivals);
+    let child = &child_reqs[0];
     let msgs = child["messages"].as_array().unwrap();
     let system = msgs[0]["content"].as_str().unwrap();
     assert!(
@@ -3615,22 +3622,24 @@ fn task_runs_a_subagent_and_returns_its_report() {
     assert!(!harness.contains("Delegate with the task tool"), "{harness}");
     assert_eq!(msgs.len(), 2);
     assert!(msgs[1]["content"].to_string().contains("Find the secret"));
-    assert_eq!(tool_names(&child), ["read_file", "grep"]);
+    assert_eq!(tool_names(child), ["read_file", "grep"]);
     // 主会话的任务工具说明里列着角色（第一次请求里还没有 `task`，搜过之后才有）
-    assert!(!tool_names(&body(&bodies, 0)).contains(&"task".to_string()));
-    let main = body(&bodies, 1);
+    assert!(!tool_names(&main_reqs[0]).contains(&"task".to_string()));
+    let main = &main_reqs[1];
+    assert!(!tool_names(main).contains(&"task_wait".to_string()));
     let task = main["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "task");
+    assert!(task.unwrap()["function"]["parameters"]["properties"].get("wait").is_none());
     let task_doc = task.unwrap()["function"]["description"].as_str().unwrap();
     assert!(
         task_doc.contains("- scout: finds things")
             && task_doc.contains("- general-purpose:")
             && task_doc.contains("- explore:")
     );
-    let main_system = system_text(&main);
+    let main_system = system_text(main);
     assert!(main_system.contains("Delegate with the task tool"), "{main_system}");
-    let last = body(&bodies, 4);
-    assert!(task_result(&last, "t1").contains("in the background"));
-    assert_eq!(resume_data(&last)["results"][0]["report"], "秘密是 42");
+    let last = main_reqs.last().unwrap();
+    assert!(task_result(last, "t1").contains("in the background"));
+    assert_eq!(resume_data(last)["results"][0]["report"], "秘密是 42");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3638,15 +3647,18 @@ fn task_runs_a_subagent_and_returns_its_report() {
 #[test]
 fn subagents_use_the_configured_subagent_model() {
     let dir = workdir("subagent-model");
-    let (base, bodies) = serve(vec![
-        tool_call(
-            "t1",
-            "task",
-            serde_json::json!({ "description": "看看", "prompt": "Look around", "subagent_type": "explore" }),
-        ),
-        happy_stream("什么都没有"),
-        happy_stream("看完了。"),
-    ]);
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({ "description": "看看", "prompt": "Look around", "subagent_type": "explore" }),
+            ),
+            happy_stream("已派出。"),
+            happy_stream("看完了。"),
+        ],
+        vec![happy_stream("什么都没有")],
+    );
     let events: Arc<Mutex<Vec<RoutedEvent>>> = Arc::default();
     let sink: EventSink = {
         let events = events.clone();
@@ -3683,30 +3695,35 @@ fn subagents_use_the_configured_subagent_model() {
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("看看")).unwrap();
     h.resume_subagents_until_end(&sid, 1);
-    assert_eq!(body(&bodies, 0)["model"], "mock-model");
-    let child = body(&bodies, 1);
+    let main_reqs = main_requests(&arrivals);
+    let child_reqs = child_requests(&arrivals);
+    assert_eq!(main_reqs[0]["model"], "mock-model");
+    let child = &child_reqs[0];
     assert_eq!(child["model"], "small-model");
     // explore 只读：没有改文件、跑命令的工具
-    let tools = tool_names(&child);
+    let tools = tool_names(child);
     assert!(
         tools.contains(&"grep".to_string()) && !tools.contains(&"edit_file".to_string()),
         "{tools:?}"
     );
-    assert_eq!(body(&bodies, 2)["model"], "mock-model");
+    assert_eq!(main_reqs[2]["model"], "mock-model");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn subagent_asks_in_the_main_session_and_stops_with_it() {
     let dir = workdir("subagent-stop");
-    let (base, _bodies) = serve(vec![
-        tool_call(
-            "t1",
-            "task",
-            serde_json::json!({ "description": "跑命令", "prompt": "Run echo hi" }),
-        ),
-        tool_call("c1", "shell", serde_json::json!({ "command": "echo hi" })),
-    ]);
+    let (base, _arrivals) = serve_routed(
+        vec![
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({ "description": "跑命令", "prompt": "Run echo hi" }),
+            ),
+            happy_stream("已派出"),
+        ],
+        vec![tool_call("c1", "shell", serde_json::json!({ "command": "echo hi" }))],
+    );
     let h = Harness::with_cwd(base, dir.clone());
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("派个子任务")).unwrap();
@@ -4045,33 +4062,6 @@ fn gateway_routes_external_agents_by_path_and_finds_their_session() {
 /// 收到的请求：(到达时刻, 请求体)
 type Arrivals = Arc<Mutex<Vec<(Instant, String)>>>;
 
-/// 并发版的剧本服务器：每个连接一个线程，按到达顺序取剧本里的下一条；另记每个请求到达的时刻。
-fn serve_concurrent(script: Vec<Reply>) -> (String, Arrivals) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let seen: Arrivals = Arc::default();
-    let log = seen.clone();
-    let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (log, script) = (log.clone(), script.clone());
-            std::thread::spawn(move || {
-                let body = read_request(&stream);
-                // 取剧本和记到达在同一把锁里：第几个到的就拿第几条
-                let reply = {
-                    let mut log = log.lock().unwrap();
-                    log.push((Instant::now(), body));
-                    script.lock().unwrap().pop_front()
-                };
-                if let Some(reply) = reply {
-                    let _ = respond(stream, reply);
-                }
-            });
-        }
-    });
-    (base, seen)
-}
-
 /// 按类别分流回放：主会话和子会话各一条剧本。两边请求到达的先后不确定，
 /// 但同一类里的先后是确定的（子会话的系统提示词里有 "You are a subagent"）。
 fn serve_routed(main: Vec<Reply>, child: Vec<Reply>) -> (String, Arrivals) {
@@ -4110,6 +4100,26 @@ fn last_main_request(arrivals: &Arrivals) -> serde_json::Value {
         .find(|(_, body)| !body.contains("You are a subagent"))
         .expect("main request");
     serde_json::from_str(&body.1).unwrap()
+}
+
+fn main_requests(arrivals: &Arrivals) -> Vec<serde_json::Value> {
+    arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| !body.contains("You are a subagent"))
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .collect()
+}
+
+fn child_requests(arrivals: &Arrivals) -> Vec<serde_json::Value> {
+    arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body.contains("You are a subagent"))
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .collect()
 }
 
 /// 请求里回给模型的全部工具结果。
@@ -4192,20 +4202,22 @@ fn parallel_subagent_worktrees_keep_parent_and_sibling_edits_separate() {
                 (
                     "a",
                     "task",
-                    serde_json::json!({"description":"A","prompt":"Edit file A","isolation":"worktree","wait":false}),
+                    serde_json::json!({"description":"A","prompt":"Edit file A","isolation":"worktree"}),
                 ),
                 (
                     "b",
                     "task",
-                    serde_json::json!({"description":"B","prompt":"Edit file B","isolation":"worktree","wait":false}),
+                    serde_json::json!({"description":"B","prompt":"Edit file B","isolation":"worktree"}),
                 ),
             ]),
             happy_stream("已派发"),
+            happy_stream("已收到首批报告"),
             tool_call(
                 "send",
                 "task_send",
                 serde_json::json!({"child_id":"a","prompt":"Continue editing"}),
             ),
+            happy_stream("已续发"),
             happy_stream("已核对"),
         ],
         vec![
@@ -4260,7 +4272,10 @@ fn parallel_subagent_worktrees_keep_parent_and_sibling_edits_separate() {
     h.wait_n("both reports available", 2, |event| {
         matches!(event, KernelEvent::ChildSessionClosed { outcome: SubagentOutcome::Completed, .. })
     });
-    h.wait("main turn ended", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    h.wait("main turn yielded", |event| {
+        matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task")
+    });
+    h.resume_subagents_until_end(&sid, 1);
     let (a, _) = &trees["a"];
     let (b, _) = &trees["b"];
     let sibling_edit = std::fs::read_to_string(b.join("same.txt")).unwrap();
@@ -4297,12 +4312,12 @@ fn subagent_reports_keep_their_todo_ids_after_reorder_and_reopen() {
                 (
                     "agent-a",
                     "task",
-                    serde_json::json!({"description":"核对甲","prompt":"Inspect sample alpha","todo_id":"verify-a","wait":false}),
+                    serde_json::json!({"description":"核对甲","prompt":"Inspect sample alpha","todo_id":"verify-a"}),
                 ),
                 (
                     "agent-b",
                     "task",
-                    serde_json::json!({"description":"核对乙","prompt":"Inspect sample beta","todo_id":"verify-b","wait":false}),
+                    serde_json::json!({"description":"核对乙","prompt":"Inspect sample beta","todo_id":"verify-b"}),
                 ),
             ]),
             tool_call("reorder", "todo_write", serde_json::json!({"todos":[&b,&a]})),
@@ -4390,7 +4405,7 @@ fn subagent_reports_keep_their_todo_ids_after_reorder_and_reopen() {
         task: id, todo_id: Some(todo_id), ..
     } if id == &task && todo_id == "verify-a")
     });
-    h.resume_subagents_until_end(&resumed, 2);
+    h.resume_subagents_until_end(&resumed, 1);
     h.kernel.shutdown();
 }
 
@@ -4407,11 +4422,12 @@ fn goal_reopens_with_one_completed_report_and_waits_for_explicit_resume() {
                 ("a", "task", serde_json::json!({"description":"检查甲","prompt":"Inspect A"})),
                 ("b", "task", serde_json::json!({"description":"检查乙","prompt":"Inspect B"})),
             ]),
+            happy_stream("等待检查结果"),
         ],
         vec![ready, pending],
     );
     let mut config = goal_config(base, empty_dir());
-    config.max_steps = 8;
+    config.max_steps = 9;
     let h = Harness::configured(config);
     let sid = h.start();
     let objective = "保留完成的检查";
@@ -4511,16 +4527,8 @@ fn goal_resumes_with_partial_reports_and_reviews_only_after_both_arrive() {
             happy_stream("并行检查两项"),
             tool_call("discover", "tool_search", serde_json::json!({"query":"subagent"})),
             tool_calls(&[
-                (
-                    "a",
-                    "task",
-                    serde_json::json!({"description":"检查一","prompt":"Inspect A","wait":false}),
-                ),
-                (
-                    "b",
-                    "task",
-                    serde_json::json!({"description":"检查二","prompt":"Inspect B","wait":false}),
-                ),
+                ("a", "task", serde_json::json!({"description":"检查一","prompt":"Inspect A"})),
+                ("b", "task", serde_json::json!({"description":"检查二","prompt":"Inspect B"})),
             ]),
             happy_stream("等待并行检查"),
             happy_stream("根据第一份报告继续"),
@@ -4576,8 +4584,9 @@ fn four_subagents_resume_as_each_report_arrives_and_allow_user_turns() {
     let (base, arrivals) = serve_routed(
         vec![
             tool_calls(&calls),
+            happy_stream("已派发四项"),
             user_reply,
-            tool_call("wait-remaining", "task_wait", serde_json::json!({})),
+            happy_stream("先收下第一份"),
             happy_stream("处理第二份"),
             happy_stream("处理第三份"),
             happy_stream("处理最后一份"),
@@ -4601,7 +4610,7 @@ fn four_subagents_resume_as_each_report_arrives_and_allow_user_turns() {
     user_gate.send(()).unwrap();
     h.wait_n("user turn ended", 1, ended);
     assert!(h.kernel.resume_background(&sid).unwrap());
-    h.wait_n("waiting for dependencies yielded", 2, parked);
+    h.wait_n("first report processed", 2, ended);
     let first = last_main_request(&arrivals);
     assert!(first["messages"].to_string().contains("先回答我这个新问题"));
     let data = resume_data(&first);
@@ -4613,7 +4622,7 @@ fn four_subagents_resume_as_each_report_arrives_and_allow_user_turns() {
         gates[index + 1].send(()).unwrap();
         h.wait_n("another result ready", index + 2, ready);
         assert!(h.kernel.resume_background(&sid).unwrap());
-        h.wait_n("report processed", index + 2, ended);
+        h.wait_n("report processed", index + 3, ended);
         let data = resume_data(&last_main_request(&arrivals));
         assert_eq!(data["results"].as_array().unwrap().len(), 1);
         assert_eq!(data["results"][0]["report"], report);
@@ -4637,15 +4646,17 @@ fn tasks_in_the_same_step_run_in_parallel() {
         ],
         gap_ms: 300,
     };
-    let (base, seen) = serve_concurrent(vec![
-        tool_calls(&[
-            ("t1", "task", serde_json::json!({ "description": "查 A", "prompt": "look at A" })),
-            ("t2", "task", serde_json::json!({ "description": "查 B", "prompt": "look at B" })),
-        ]),
-        slow(),
-        slow(),
-        happy_stream("两个都查完了。"),
-    ]);
+    let (base, seen) = serve_routed(
+        vec![
+            tool_calls(&[
+                ("t1", "task", serde_json::json!({ "description": "查 A", "prompt": "look at A" })),
+                ("t2", "task", serde_json::json!({ "description": "查 B", "prompt": "look at B" })),
+            ]),
+            happy_stream("已派出两个子任务"),
+            happy_stream("两个都查完了。"),
+        ],
+        vec![slow(), slow()],
+    );
     let h = Harness::with_cwd(base, dir.clone());
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("查查 A 和 B")).unwrap();
@@ -4655,12 +4666,15 @@ fn tasks_in_the_same_step_run_in_parallel() {
     assert_eq!(h.tool_status("t1").as_deref(), Some("completed"));
     assert_eq!(h.tool_status("t2").as_deref(), Some("completed"));
 
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 4);
+    let child_arrivals: Vec<_> = {
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|(_, body)| body.contains("You are a subagent")).cloned().collect()
+    };
+    assert_eq!(child_arrivals.len(), 2);
     // 两个子会话的请求几乎同时发出（依次跑的话第二个要等第一个的流跑完，约 1.2 秒）
-    let gap = seen[2].0.duration_since(seen[1].0);
+    let gap = child_arrivals[1].0.duration_since(child_arrivals[0].0);
     assert!(gap < Duration::from_millis(600), "子任务没有并行：间隔 {gap:?}");
-    let prompts: Vec<String> = seen[1..3]
+    let prompts: Vec<String> = child_arrivals
         .iter()
         .map(|(_, b)| {
             serde_json::from_str::<serde_json::Value>(b).unwrap()["messages"][1]["content"]
@@ -4672,7 +4686,7 @@ fn tasks_in_the_same_step_run_in_parallel() {
             && prompts.iter().any(|p| p.contains("look at B"))
     );
     // 两份报告按调用顺序回给主模型
-    let last: serde_json::Value = serde_json::from_str(&seen[3].1).unwrap();
+    let last = last_main_request(&seen);
     let msgs = last["messages"].as_array().unwrap();
     let results: Vec<&str> = msgs
         .iter()
@@ -4736,14 +4750,13 @@ fn chat_parallel_dispatch_checks_the_same_tool_allowlist() {
 
 #[test]
 fn subagent_output_limit_returns_an_explicit_partial_report() {
-    let (base, bodies) = serve(vec![
-        dispatch_task("task-limit"),
-        Reply::Sse {
+    let (base, arrivals) = serve_routed(
+        vec![dispatch_task("task-limit"), happy_stream("已派出"), happy_stream("收到不完整的结果")],
+        vec![Reply::Sse {
             lines: vec![delta("content", "半截报告"), finish("length"), "data: [DONE]".into()],
             gap_ms: 5,
-        },
-        happy_stream("收到不完整的结果"),
-    ]);
+        }],
+    );
     let h = Harness::new(base);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
@@ -4754,7 +4767,7 @@ fn subagent_output_limit_returns_an_explicit_partial_report() {
     });
     h.resume_subagents_until_end(&sid, 1);
     assert_eq!(h.tool_status("task-limit").as_deref(), Some("failed"));
-    let data = resume_data(&body(&bodies, 2));
+    let data = resume_data(&last_main_request(&arrivals));
     assert_eq!(data["results"][0]["status"], "max_tokens");
     assert_eq!(data["results"][0]["report"], "半截报告");
     h.kernel.shutdown();
@@ -4762,18 +4775,19 @@ fn subagent_output_limit_returns_an_explicit_partial_report() {
 
 #[test]
 fn subagent_step_limit_does_not_return_a_tool_preamble_as_report() {
-    let (base, bodies) = serve(vec![
-        dispatch_task("task-limit"),
-        tool_call("read-first", "read_file", serde_json::json!({"path":"absent.txt"})),
-        quiet_tool_call("read-again", "read_file", serde_json::json!({"path":"absent.txt"})),
-        happy_stream("收到失败原因"),
-    ]);
+    let (base, arrivals) = serve_routed(
+        vec![dispatch_task("task-limit"), happy_stream("已派出"), happy_stream("收到失败原因")],
+        vec![
+            tool_call("read-first", "read_file", serde_json::json!({"path":"absent.txt"})),
+            quiet_tool_call("read-again", "read_file", serde_json::json!({"path":"absent.txt"})),
+        ],
+    );
     let h = Harness::with_steps(base, 2);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
     h.resume_subagents_until_end(&sid, 1);
     assert_eq!(h.tool_status("task-limit").as_deref(), Some("failed"));
-    let data = resume_data(&body(&bodies, 3));
+    let data = resume_data(&last_main_request(&arrivals));
     assert_eq!(data["results"][0]["status"], "max_turn_requests");
     assert!(data["results"][0]["report"].is_null());
     h.kernel.shutdown();
@@ -4784,7 +4798,12 @@ fn canceling_a_new_user_turn_preserves_older_background_waits() {
     let (allow_user_reply, user_reply) = gated_report(happy_stream("已被用户停止"));
     let (allow_report, child_reply) = gated_report(happy_stream("后台报告"));
     let (base, arrivals) = serve_routed(
-        vec![dispatch_task("background"), user_reply, happy_stream("收到后台报告")],
+        vec![
+            dispatch_task("background"),
+            happy_stream("已派出"),
+            user_reply,
+            happy_stream("收到后台报告"),
+        ],
         vec![child_reply],
     );
     let h = Harness::new(base);
@@ -4820,23 +4839,24 @@ fn canceling_the_parent_stops_every_managed_child() {
         lines: vec![delta("content", "子任务结果"), finish("stop"), "data: [DONE]".into()],
         gap_ms: 350,
     };
-    let (base, _) = serve_concurrent(vec![
-        tool_calls(&[
-            (
-                "stop-this",
-                "task",
-                serde_json::json!({"description":"停止这个", "prompt":"Inspect A"}),
-            ),
-            (
-                "keep-this",
-                "task",
-                serde_json::json!({"description":"保留这个", "prompt":"Inspect B"}),
-            ),
-        ]),
-        delayed_report(),
-        delayed_report(),
-        happy_stream("主轮正常收尾"),
-    ]);
+    let (base, _) = serve_routed(
+        vec![
+            tool_calls(&[
+                (
+                    "stop-this",
+                    "task",
+                    serde_json::json!({"description":"停止这个", "prompt":"Inspect A"}),
+                ),
+                (
+                    "keep-this",
+                    "task",
+                    serde_json::json!({"description":"保留这个", "prompt":"Inspect B"}),
+                ),
+            ]),
+            happy_stream("已派出"),
+        ],
+        vec![delayed_report(), delayed_report()],
+    );
     let h = Harness::new(base);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("并行查样本")).unwrap();
@@ -4867,14 +4887,13 @@ fn canceling_the_parent_stops_every_managed_child() {
 
 #[test]
 fn managed_children_refuse_legacy_follow_ups() {
-    let (base, _) = serve(vec![
-        dispatch_task("task-steer"),
-        Reply::Sse {
+    let (base, _) = serve_routed(
+        vec![dispatch_task("task-steer"), happy_stream("已派出"), happy_stream("按原任务交报告")],
+        vec![Reply::Sse {
             lines: vec![delta("content", "先给一版"), finish("stop"), "data: [DONE]".into()],
             gap_ms: 350,
-        },
-        happy_stream("按原任务交报告"),
-    ]);
+        }],
+    );
     let h = Harness::new(base);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("开始")).unwrap();
@@ -4890,7 +4909,7 @@ fn managed_children_refuse_legacy_follow_ups() {
     h.kernel.shutdown();
 }
 
-/// 异步子会话的完整生命周期：`task(wait:false)` → `task_wait` → `task_send` → `task_wait`
+/// 异步子会话的完整生命周期：`task` → 自动汇报 → `task_send` → 自动汇报
 /// → 空闲时 `task_close`（不改写已经报过的 Completed）→ 关闭后续发被拒绝。
 #[test]
 fn async_subagent_lifecycle_wait_send_and_idle_close() {
@@ -4899,29 +4918,17 @@ fn async_subagent_lifecycle_wait_send_and_idle_close() {
             tool_call(
                 "t1",
                 "task",
-                serde_json::json!({"description": "先看", "prompt": "Inspect A", "wait": false}),
+                serde_json::json!({"description": "先看", "prompt": "Inspect A"}),
             ),
-            tool_call(
-                "w1",
-                "task_wait",
-                serde_json::json!({"child_ids": ["t1"], "timeout_secs": 10}),
-            ),
+            happy_stream("已派出第一版"),
             tool_call(
                 "s1",
                 "task_send",
-                serde_json::json!({"child_id": "t1", "prompt": "Inspect B", "wait": false}),
+                serde_json::json!({"child_id": "t1", "prompt": "Inspect B"}),
             ),
-            tool_call(
-                "w2",
-                "task_wait",
-                serde_json::json!({"child_ids": ["t1"], "timeout_secs": 10}),
-            ),
+            happy_stream("已续发第二版"),
             tool_call("x1", "task_close", serde_json::json!({"child_id": "t1"})),
-            tool_call(
-                "s2",
-                "task_send",
-                serde_json::json!({"child_id": "t1", "prompt": "Again", "wait": false}),
-            ),
+            tool_call("s2", "task_send", serde_json::json!({"child_id": "t1", "prompt": "Again"})),
             happy_stream("收工"),
         ],
         vec![happy_stream("第一版报告"), happy_stream("第二版报告")],
@@ -4970,21 +4977,22 @@ fn async_subagent_lifecycle_wait_send_and_idle_close() {
 #[test]
 fn finished_subagents_reclaim_history_and_release_capacity() {
     const CHILDREN: usize = 13;
-    let mut main: Vec<_> = (1..=CHILDREN)
-        .map(|i| {
-            tool_call(
-                &format!("child-{i}"),
-                "task",
-                serde_json::json!({"description": "查看样本", "prompt": format!("Inspect {i}")}),
-            )
-        })
-        .collect();
+    let mut main = Vec::new();
+    for i in 1..=CHILDREN {
+        main.push(tool_call(
+            &format!("child-{i}"),
+            "task",
+            serde_json::json!({"description": "查看样本", "prompt": format!("Inspect {i}")}),
+        ));
+        main.push(happy_stream("已派出"));
+    }
     main.push(happy_stream("首批完成"));
     main.push(tool_call(
         "follow-up",
         "task_send",
         serde_json::json!({"child_id": "child-1", "prompt": "Inspect again"}),
     ));
+    main.push(happy_stream("已续发"));
     main.push(happy_stream("续发完成"));
     let mut children: Vec<_> =
         (1..=CHILDREN).map(|i| happy_stream(&format!("Sample report {i}"))).collect();
@@ -5046,26 +5054,18 @@ fn finished_subagents_reclaim_history_and_release_capacity() {
     h.kernel.shutdown();
 }
 
-/// 主轮停在 `task_wait` 里：取消立刻让等待返回、异步子会话一起停，
+/// 主轮等后台子会话期间：取消立刻让主轮结束、后台子会话一起停，
 /// 每个子会话只报一次终态（子线程随后退场也不再报）。
 #[test]
-fn canceling_the_parent_interrupts_task_wait_and_reports_each_child_once() {
+fn canceling_the_parent_interrupts_pending_subagent_and_reports_each_child_once() {
     let slow_child = || Reply::Sse {
         lines: vec![delta("content", "慢"), finish("stop"), "data: [DONE]".into()],
         gap_ms: 600,
     };
     let (base, _) = serve_routed(
         vec![
-            tool_call(
-                "t1",
-                "task",
-                serde_json::json!({"description": "查", "prompt": "Inspect", "wait": false}),
-            ),
-            tool_call(
-                "w1",
-                "task_wait",
-                serde_json::json!({"child_ids": ["t1"], "timeout_secs": 600}),
-            ),
+            tool_call("t1", "task", serde_json::json!({"description": "查", "prompt": "Inspect"})),
+            happy_stream("已派出"),
             happy_stream("主轮收尾"),
         ],
         vec![slow_child()],
@@ -5078,7 +5078,7 @@ fn canceling_the_parent_interrupts_task_wait_and_reports_each_child_once() {
     h.kernel.cancel(&sid).unwrap();
     h.wait("cancelled", |event| matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "cancelled"));
     assert!(!h.kernel.resume_background(&sid).unwrap());
-    assert!(started.elapsed() < Duration::from_secs(5), "取消应立即结束 task_wait，而不是等到超时");
+    assert!(started.elapsed() < Duration::from_secs(5), "取消应立即结束等待，而不是等到子任务超时");
     let finished = |event: &KernelEvent| {
         matches!(event, KernelEvent::SubagentFinished { outcome: SubagentOutcome::Cancelled, .. })
     };
@@ -5102,29 +5102,21 @@ fn parallel_task_calls_cannot_exceed_the_active_child_limit() {
     let calls: Vec<_> = ids
         .iter()
         .map(|id| {
-            (
-                id.as_str(),
-                "task",
-                serde_json::json!({"description": "查", "prompt": "Inspect", "wait": false}),
-            )
+            (id.as_str(), "task", serde_json::json!({"description": "查", "prompt": "Inspect"}))
         })
         .collect();
     let (gates, mut replies): (Vec<_>, Vec<_>) =
         (0..11).map(|_| gated_report(happy_stream("完成"))).unzip();
     replies.insert(0, happy_stream("第一次报告"));
     let follow_up = |id| {
-        tool_call(
-            id,
-            "task_send",
-            serde_json::json!({"child_id": "idle", "prompt": "再看一遍", "wait": false}),
-        )
+        tool_call(id, "task_send", serde_json::json!({"child_id": "idle", "prompt": "再看一遍"}))
     };
     let (base, arrivals) = serve_routed(
         vec![
             tool_call(
                 "idle",
                 "task",
-                serde_json::json!({"description": "查", "prompt": "准备续跑", "wait": false}),
+                serde_json::json!({"description": "查", "prompt": "准备续跑"}),
             ),
             happy_stream("已派发"),
             tool_calls(&calls),
@@ -5177,16 +5169,17 @@ fn parallel_task_calls_cannot_exceed_the_active_child_limit() {
 #[test]
 fn reopened_parent_keeps_full_subagent_report_and_can_continue_or_retry() {
     let report = "样本结论\n保留的具体证据";
-    let (base, bodies) = serve(vec![
-        dispatch_task("task-reopen"),
-        happy_stream(report),
-        happy_stream("主轮已收到"),
-        happy_stream("历史上下文校验"),
-        happy_stream("续跑结果"),
-        happy_stream("收到续跑结果"),
-        happy_stream("重试结果"),
-        happy_stream("收到重试结果"),
-    ]);
+    let (base, arrivals) = serve_routed(
+        vec![
+            dispatch_task("task-reopen"),
+            happy_stream("已派出"),
+            happy_stream("主轮已收到"),
+            happy_stream("历史上下文校验"),
+            happy_stream("收到续跑结果"),
+            happy_stream("收到重试结果"),
+        ],
+        vec![happy_stream(report), happy_stream("续跑结果"), happy_stream("重试结果")],
+    );
     let h = Harness::new(base);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
@@ -5220,7 +5213,7 @@ fn reopened_parent_keeps_full_subagent_report_and_can_continue_or_retry() {
         .unwrap();
     h.kernel.send_prompt(&resumed, UserPrompt::text("从历史中找证据")).unwrap();
     h.wait_n("restored turn", 2, turn_end);
-    assert!(body(&bodies, 3)["messages"].to_string().contains("保留的具体证据"));
+    assert!(main_requests(&arrivals)[3]["messages"].to_string().contains("保留的具体证据"));
 
     let follow_up = h
         .kernel
@@ -5228,7 +5221,7 @@ fn reopened_parent_keeps_full_subagent_report_and_can_continue_or_retry() {
         .unwrap();
     let SubagentDispatch::Started { task } = follow_up else { panic!("expected a new attempt") };
     h.resume_subagents_until_end(&resumed, 3);
-    let continued = body(&bodies, 4)["messages"].to_string();
+    let continued = child_requests(&arrivals)[1]["messages"].to_string();
     assert!(
         continued.contains("复核具体证据") && continued.contains("保留的具体证据"),
         "{continued}"
@@ -5240,7 +5233,7 @@ fn reopened_parent_keeps_full_subagent_report_and_can_continue_or_retry() {
     h.resume_subagents_until_end(&resumed, 4);
     assert_ne!(retry, task);
     assert_eq!(
-        body(&bodies, 6)["messages"].as_array().unwrap().last().unwrap()["content"],
+        child_requests(&arrivals)[2]["messages"].as_array().unwrap().last().unwrap()["content"],
         "Inspect the sample and report."
     );
     assert_eq!(h.tool_status(&retry).as_deref(), Some("completed"));
@@ -5250,12 +5243,13 @@ fn reopened_parent_keeps_full_subagent_report_and_can_continue_or_retry() {
 #[test]
 fn completed_subagent_hands_off_background_command_and_closing_parent_cleans_it() {
     let command = if cfg!(windows) { "Start-Sleep -Seconds 15" } else { "sleep 15" };
-    let (base, _) = serve(vec![
-        dispatch_task("task-bg"),
-        tool_call("launch", "shell_background", serde_json::json!({"command": command})),
-        happy_stream("命令留在后台"),
-        happy_stream("回到主轮"),
-    ]);
+    let (base, _) = serve_routed(
+        vec![dispatch_task("task-bg"), happy_stream("已派出"), happy_stream("回到主轮")],
+        vec![
+            tool_call("launch", "shell_background", serde_json::json!({"command": command})),
+            happy_stream("命令留在后台"),
+        ],
+    );
     let h = Harness::new(base);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("启动后台样本")).unwrap();
@@ -5293,17 +5287,30 @@ fn parallel_subagents_reject_a_stale_write_and_keep_the_checkpoint() {
     let hdir = workdir("subagent-write-conflict");
     let file = hdir.join("notes.txt");
     std::fs::write(&file, "original").unwrap();
-    let (base, _) = serve_concurrent(vec![
-        tool_calls(&[
-            ("task-a", "task", serde_json::json!({"description":"改 A", "prompt":"Edit A"})),
-            ("task-b", "task", serde_json::json!({"description":"改 B", "prompt":"Edit B"})),
-        ]),
-        tool_call("first", "write_file", serde_json::json!({"path":"notes.txt", "content":"one"})),
-        tool_call("second", "write_file", serde_json::json!({"path":"notes.txt", "content":"two"})),
-        happy_stream("处理了结果"),
-        happy_stream("处理了结果"),
-        happy_stream("主轮结束"),
-    ]);
+    let (base, _) = serve_routed(
+        vec![
+            tool_calls(&[
+                ("task-a", "task", serde_json::json!({"description":"改 A", "prompt":"Edit A"})),
+                ("task-b", "task", serde_json::json!({"description":"改 B", "prompt":"Edit B"})),
+            ]),
+            happy_stream("已派出"),
+            happy_stream("主轮结束"),
+        ],
+        vec![
+            tool_call(
+                "first",
+                "write_file",
+                serde_json::json!({"path":"notes.txt", "content":"one"}),
+            ),
+            tool_call(
+                "second",
+                "write_file",
+                serde_json::json!({"path":"notes.txt", "content":"two"}),
+            ),
+            happy_stream("处理了结果"),
+            happy_stream("处理了结果"),
+        ],
+    );
     let h = Harness::with_cwd(base, hdir);
     let sid = h.start();
     h.kernel.send_prompt(&sid, UserPrompt::text("并行处理样本")).unwrap();
@@ -5344,6 +5351,85 @@ fn parallel_subagents_reject_a_stale_write_and_keep_the_checkpoint() {
     };
     assert_eq!(count_for(&|s| s == sid, &stale_write), 1);
     assert_eq!(count_for(&|s| s.starts_with(&child_prefix), &stale_write), 1);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn background_subagents_report_automatically_after_parent_finishes_turn() {
+    let (first_gate, first_reply) = gated_report(happy_stream("报告甲"));
+    let (second_gate, second_reply) = gated_report(happy_stream("报告乙"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_calls(&[
+                ("t1", "task", serde_json::json!({"description": "查甲", "prompt": "Inspect A"})),
+                ("t2", "task", serde_json::json!({"description": "查乙", "prompt": "Inspect B"})),
+            ]),
+            happy_stream("已派发，先汇报当前状态"),
+            happy_stream("收到第一份"),
+            happy_stream("收到第二份"),
+        ],
+        vec![first_reply, second_reply],
+    );
+    let h = Harness::new(base);
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+    let ready = |e: &KernelEvent| matches!(e, KernelEvent::SubagentWaitReady);
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("并行查两项并先回复我")).unwrap();
+    h.wait_n("turn parked after summary reply", 1, parked);
+    assert!(h.text(false).contains("已派发，先汇报当前状态"));
+    assert_eq!(h.count(ended), 0);
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+
+    first_gate.send(()).unwrap();
+    h.wait_n("first child ready", 1, ready);
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("first report processed", 1, ended);
+
+    second_gate.send(()).unwrap();
+    h.wait_n("second child ready", 2, ready);
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("all reports processed", 2, ended);
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+
+    let messages = last_main_request(&arrivals)["messages"].to_string();
+    assert!(messages.contains("报告甲") && messages.contains("报告乙"), "{messages}");
+    h.kernel.shutdown();
+}
+
+#[test]
+fn closed_subagent_does_not_wake_parent_and_task_wait_is_removed() {
+    let (child_gate, child_reply) = gated_report(happy_stream("不会用到的报告"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({"description": "查1", "prompt": "Inspect 1"}),
+            ),
+            tool_call("c1", "task_close", serde_json::json!({"child_id": "t1"})),
+            happy_stream("已关闭未完成的子任务"),
+            tool_call("w1", "task_wait", serde_json::json!({})),
+            happy_stream("已确认没有 task_wait"),
+        ],
+        vec![child_reply],
+    );
+    let h = Harness::new(base);
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("开一个再关掉")).unwrap();
+    h.wait_n("first turn ended directly", 1, ended);
+    assert_eq!(h.count(parked), 0);
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("试着调 task_wait")).unwrap();
+    h.wait_n("second turn ended directly", 2, ended);
+    assert!(task_result(&last_main_request(&arrivals), "w1").contains("Unknown tool"));
+
+    let _ = child_gate.send(());
     h.kernel.shutdown();
 }
 

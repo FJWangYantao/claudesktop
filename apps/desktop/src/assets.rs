@@ -74,12 +74,86 @@ const SIDEBAR_ICONS: &[(&str, &str, &[u8])] = &[
     ("task", "sidebar-icons/task.svg", include_bytes!("../assets/icons/task.svg")),
     ("workspace", "sidebar-icons/workspace.svg", include_bytes!("../assets/icons/workspace.svg")),
     ("plan", "sidebar-icons/plan.svg", include_bytes!("../assets/icons/plan.svg")),
+    (
+        "plan-pending",
+        "sidebar-icons/plan-pending.svg",
+        include_bytes!("../assets/icons/plan-pending.svg"),
+    ),
+    (
+        "plan-progress",
+        "sidebar-icons/plan-progress.svg",
+        include_bytes!("../assets/icons/plan-progress.svg"),
+    ),
+    ("plan-done", "sidebar-icons/plan-done.svg", include_bytes!("../assets/icons/plan-done.svg")),
     ("outputs", "sidebar-icons/outputs.svg", include_bytes!("../assets/icons/outputs.svg")),
     ("subagent", "sidebar-icons/subagent.svg", include_bytes!("../assets/icons/subagent.svg")),
 ];
 
 pub fn sidebar_icon_path(id: &str) -> Option<&'static str> {
     SIDEBAR_ICONS.iter().find(|(name, _, _)| *name == id).map(|(_, path, _)| *path)
+}
+
+/// 子代理像素动物怪兽物种数（每种 4 帧：0=待机 / 1=跳跃 / 2=等待 / 3=庆祝）。
+pub const SUBAGENT_SPECIES: usize = 8;
+pub const SUBAGENT_FRAMES: usize = 4;
+
+const SUBAGENT_SPRITES: &[(&str, &[u8])] = &[
+    ("subagents/dino-0.png", include_bytes!("../assets/subagents/dino-0.png")),
+    ("subagents/dino-1.png", include_bytes!("../assets/subagents/dino-1.png")),
+    ("subagents/dino-2.png", include_bytes!("../assets/subagents/dino-2.png")),
+    ("subagents/dino-3.png", include_bytes!("../assets/subagents/dino-3.png")),
+    ("subagents/fox-0.png", include_bytes!("../assets/subagents/fox-0.png")),
+    ("subagents/fox-1.png", include_bytes!("../assets/subagents/fox-1.png")),
+    ("subagents/fox-2.png", include_bytes!("../assets/subagents/fox-2.png")),
+    ("subagents/fox-3.png", include_bytes!("../assets/subagents/fox-3.png")),
+    ("subagents/cat-0.png", include_bytes!("../assets/subagents/cat-0.png")),
+    ("subagents/cat-1.png", include_bytes!("../assets/subagents/cat-1.png")),
+    ("subagents/cat-2.png", include_bytes!("../assets/subagents/cat-2.png")),
+    ("subagents/cat-3.png", include_bytes!("../assets/subagents/cat-3.png")),
+    ("subagents/penguin-0.png", include_bytes!("../assets/subagents/penguin-0.png")),
+    ("subagents/penguin-1.png", include_bytes!("../assets/subagents/penguin-1.png")),
+    ("subagents/penguin-2.png", include_bytes!("../assets/subagents/penguin-2.png")),
+    ("subagents/penguin-3.png", include_bytes!("../assets/subagents/penguin-3.png")),
+    ("subagents/octopus-0.png", include_bytes!("../assets/subagents/octopus-0.png")),
+    ("subagents/octopus-1.png", include_bytes!("../assets/subagents/octopus-1.png")),
+    ("subagents/octopus-2.png", include_bytes!("../assets/subagents/octopus-2.png")),
+    ("subagents/octopus-3.png", include_bytes!("../assets/subagents/octopus-3.png")),
+    ("subagents/owl-0.png", include_bytes!("../assets/subagents/owl-0.png")),
+    ("subagents/owl-1.png", include_bytes!("../assets/subagents/owl-1.png")),
+    ("subagents/owl-2.png", include_bytes!("../assets/subagents/owl-2.png")),
+    ("subagents/owl-3.png", include_bytes!("../assets/subagents/owl-3.png")),
+    ("subagents/frog-0.png", include_bytes!("../assets/subagents/frog-0.png")),
+    ("subagents/frog-1.png", include_bytes!("../assets/subagents/frog-1.png")),
+    ("subagents/frog-2.png", include_bytes!("../assets/subagents/frog-2.png")),
+    ("subagents/frog-3.png", include_bytes!("../assets/subagents/frog-3.png")),
+    ("subagents/dragon-0.png", include_bytes!("../assets/subagents/dragon-0.png")),
+    ("subagents/dragon-1.png", include_bytes!("../assets/subagents/dragon-1.png")),
+    ("subagents/dragon-2.png", include_bytes!("../assets/subagents/dragon-2.png")),
+    ("subagents/dragon-3.png", include_bytes!("../assets/subagents/dragon-3.png")),
+];
+
+fn subagent_sprite_index(species: usize, frame: usize) -> usize {
+    (species % SUBAGENT_SPECIES) * SUBAGENT_FRAMES + (frame % SUBAGENT_FRAMES)
+}
+
+/// 同步预解码 32 张 64×64 像素小怪兽帧（约 512 KiB），避免 `img(path)` 异步解码在切帧时闪烁空白。
+pub fn subagent_sprite_image(species: usize, frame: usize) -> Arc<gpui_kit::RenderImage> {
+    static DECODED: OnceLock<Vec<Arc<gpui_kit::RenderImage>>> = OnceLock::new();
+    let cache = DECODED.get_or_init(|| {
+        SUBAGENT_SPRITES
+            .iter()
+            .map(|(path, bytes)| {
+                let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                    .unwrap_or_else(|err| panic!("内嵌子代理图片解码失败 {path}: {err}"))
+                    .into_rgba8();
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(rgba)]))
+            })
+            .collect()
+    });
+    Arc::clone(&cache[subagent_sprite_index(species, frame)])
 }
 
 pub fn provider_logo_for_url(base_url: &str) -> Option<&'static str> {
@@ -255,6 +329,9 @@ impl AssetSource for Assets {
         if let Some((_, _, bytes)) = SIDEBAR_ICONS.iter().find(|(_, name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        if let Some((_, bytes)) = SUBAGENT_SPRITES.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         for prefix in [MATH_PREFIX, IMAGE_PREFIX] {
             if let Some(rest) = path.strip_prefix(prefix) {
                 let mut reg = registry().lock().unwrap();
@@ -292,6 +369,9 @@ impl AssetSource for Assets {
         }
         if path.trim_end_matches('/') == "sidebar-icons" {
             return Ok(SIDEBAR_ICONS.iter().map(|(_, name, _)| (*name).into()).collect());
+        }
+        if path.trim_end_matches('/') == "subagents" {
+            return Ok(SUBAGENT_SPRITES.iter().map(|(name, _)| (*name).into()).collect());
         }
         let math = path.starts_with(MATH_PREFIX) || path.trim_end_matches('/') == "math";
         let image = path.starts_with(IMAGE_PREFIX) || path.trim_end_matches('/') == "remote";
@@ -426,6 +506,34 @@ pub(crate) mod tests {
             assert!(listed.iter().any(|entry| entry.as_ref() == path), "{path}");
         }
         assert_eq!(sidebar_icon_path("nonexistent"), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_sprites_load_as_png() {
+        let listed = Assets.list("subagents").unwrap();
+        assert_eq!(listed.len(), SUBAGENT_SPECIES * SUBAGENT_FRAMES);
+        for species in 0..SUBAGENT_SPECIES {
+            for frame in 0..SUBAGENT_FRAMES {
+                let path = SUBAGENT_SPRITES[subagent_sprite_index(species, frame)].0;
+                let bytes = Assets.load(path).unwrap().expect(path);
+                assert_eq!(
+                    image::guess_format(&bytes).expect(path),
+                    image::ImageFormat::Png,
+                    "{path}"
+                );
+                assert!(listed.iter().any(|entry| entry.as_ref() == path), "{path}");
+                let decoded = subagent_sprite_image(species, frame);
+                assert_eq!(
+                    decoded.size(0),
+                    gpui_kit::size(gpui_kit::DevicePixels(64), gpui_kit::DevicePixels(64))
+                );
+            }
+        }
+        // 越界下标按模数安全回卷
+        assert_eq!(
+            subagent_sprite_index(SUBAGENT_SPECIES + 1, SUBAGENT_FRAMES + 2),
+            subagent_sprite_index(1, 2)
+        );
     }
 
     #[core::prelude::v1::test]

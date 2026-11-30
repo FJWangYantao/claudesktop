@@ -10,6 +10,7 @@
 - **右侧子代理卡取活跃状态**（2026-11-29）。`Session::subagents` 同时存历史报告，不能按表里的条目数显示。托管子会话同一轮会发 `SubagentFinished` 和 `ChildSessionClosed`，退场时刻只取第一条，续发清空，重放不写。终态行原位淡出再移除，避免 `Reveal` 在终态初帧把图标裁掉。隐藏窗口验收见 `.claudesktop/bench/subagent-sidebar-20261129/overview-lifecycle.png`。
 - **子会话休眠与续发**（2026-11-29）。子会话 ID 含 `/`，快照文件名须换成单个安全组件。先发布报告，再在工作线程卸载上下文。续发先占运行名额，恢复后才追加指令。桌面快照读取期间，把续发指令与后续事件按顺序回放；父会话回放生命周期事件时，不再对同一子会话重复执行续发或归档。 子会话没有自己的 `TurnEnded`，终态处理须刷出合并中的最后一块正文并关闭日志句柄。 回归覆盖同一父会话连续完成 13 个子任务、恢复第一份上下文、关闭后清理快照。隐藏窗口验证四份报告逐次交付、再续发一次、日志顺序及重启后侧栏展开、收起和重看，见 `.claudesktop/bench/subagent-reclaim-20261129-03/`。
 - 后台命令可能先于发起轮结束。完成快照和 `TurnEnded` 都要尝试领取续办，在内核按会话原子消费；后台结果单独标记轮次，否则统计会覆盖用户刚聊完的那一轮。
+- **子任务改为纯后台自动回报（移除 `task_wait` 与 `wait` 参数）**（2026-11-30）：`task` / `task_send` 统一异步派发、完成时自动通过 `SubagentWaitReady` → `SubagentResumed` 推送主对话，与命令行 `bgtasks` 各自独立共享 `resume_background` 调度口；仅保留 `task_close` 用于取消并丢弃待汇报子任务，避免主会话漏等。
 - **Windows 清理远端跟踪引用**（2026-11-29）：沙箱内 Git 连不上本机代理时，授权后运行 `git remote prune origin --dry-run` 核对名单。PowerShell 文本管道的 CRLF 会让 `git update-ref --stdin` 报 `extra input`。核对提交仍可从其他引用找到后，直接用 `git remote prune origin`。
 - **清理被工作树占用的已合并分支**（2026-11-29）：工作树有未提交改动时，可在原提交执行 `git switch --detach <原提交>`。核对操作前后的状态与差异一致，再用 `git branch -d`。
 - **移除旧工作树前检查被忽略的文件**（2026-11-29）：普通 `git status` 看不到 `.cargo/config.toml` 和 `.claudesktop/` 等本地数据。用 `git status --short --ignored` 核对，再把需保留的内容归档并逐文件校验。

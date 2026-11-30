@@ -20,7 +20,7 @@ impl Inner {
                 return None;
             }
             if let Some((origin, _)) = state.waiting_goal.take() {
-                state.subagent_waits.retain(|batch| !batch.belongs_to(&origin));
+                state.pending_subagents.retain(|item| !item.belongs_to(&origin));
                 origin.store(true, Ordering::SeqCst);
             }
             let goal = GoalProgress {
@@ -102,7 +102,7 @@ impl Inner {
         state.active_goal = None;
         state.goal_progress = None;
         state.goal_evidence = Default::default();
-        state.subagent_waits.retain(|batch| !batch.belongs_to(flag));
+        state.pending_subagents.retain(|item| !item.belongs_to(flag));
         drop(sessions);
         bgtasks::forget_followups(self.kernel_id, session, Some(flag));
         self.emit(Some(session), KernelEvent::GoalChanged { goal: None });
