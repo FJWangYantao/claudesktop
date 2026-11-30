@@ -794,7 +794,7 @@ fn run_steps_with_goal(
         // 同一步的多个调用执行完（连续的只读调用并行）；assistant 消息和全部结果一起写进历史，
         // 保证 tool_calls 后面总跟着对应的 tool 消息
         let Some(mut outputs) =
-            inner.run_tools(session, &cwd, &outcome.tool_calls, flag, routing.is_some())
+            inner.run_tools(session, &cwd, &outcome.tool_calls, flag, routing.is_some(), &specs)
         else {
             return Steps::Stopped;
         };

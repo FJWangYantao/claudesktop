@@ -1054,6 +1054,54 @@ fn tool_search_loads_a_deferred_tool_for_the_next_request() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn tool_search_recovers_a_previously_loaded_task_evicted_by_the_budget() {
+    let dir = workdir("tool-search-evicted-task");
+    let config_path = mock_mcp_config(&dir);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["mcpServers"]["mock"]["env"] = serde_json::json!({ "MOCK_MCP_SCHEMA_TOOLS": "1" });
+    std::fs::write(&config_path, config.to_string()).unwrap();
+
+    let large_tool = "mcp__mock__schema_0000";
+    let search = |id, query| tool_call(id, "tool_search", serde_json::json!({ "query": query }));
+    let (base, bodies) = serve(vec![
+        search("s1", "task"),
+        search("s2", large_tool),
+        search("s3", "task"),
+        search("s4", "task"),
+        happy_stream("已找到派发工具"),
+    ]);
+    let h = Harness::with_mcp(base, dir.clone(), config_path);
+    h.wait_mcp_ready();
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("找到子任务工具")).unwrap();
+    h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    assert!(tool_names(&body(&bodies, 1)).iter().any(|name| name == "task"));
+    let evicted = tool_names(&body(&bodies, 2));
+    assert!(evicted.iter().any(|name| name == large_tool), "{evicted:?}");
+    assert!(!evicted.iter().any(|name| name == "task"), "{evicted:?}");
+
+    let restored = body(&bodies, 3);
+    assert!(tool_names(&restored).iter().any(|name| name == "task"));
+    assert!(
+        restored["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("\n- task:")
+    );
+
+    let repeated = body(&bodies, 4);
+    assert!(
+        !repeated["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("\n- task:")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 模型这一步发多个工具调用
 fn tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> Reply {
     let calls: Vec<_> = calls

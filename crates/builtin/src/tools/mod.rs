@@ -702,11 +702,9 @@ fn build_specs(writable: bool) -> Vec<Value> {
     // `tool_search` 在两种模式下都给（它不碰文件）：Plan 模式也得能把 `web_fetch` 这类找回来
     tools.push(f(
         TOOL_SEARCH,
-        "Some of your tools are not listed here (memory, subagents, background \
-         commands, web access, MCP servers, and so on). Describe in one sentence what you want to do \
-         and this finds them by name and description; they become callable from your NEXT request \
-         onwards, not in this one. So: search first, finish this request, and call the tool you found \
-         in the next round."
+        "Find tools for your next request, including memory, subagents, background commands, \
+         web access, and MCP tools. Search by what you want to do or give the exact name to \
+         prioritize one tool. Call it once it appears in your tools."
             .to_string(),
         json!({
             "type": "object",
@@ -1300,7 +1298,7 @@ pub fn parse_tool_search(arguments: &str) -> Result<String, String> {
     Ok(query)
 }
 
-/// `tool_search` 的排序：`candidates` 是 (名字, 说明)，按 query 分词后在名字和说明里打分
+/// `tool_search` 的排序：全名匹配优先，其余按 query 分词后在名字和说明里打分
 /// （命中名字 +5、命中说明 +1，大小写不敏感，按非字母数字分词），按分数降序取前
 /// [`SEARCH_MAX`] 个；一条都不命中返回空 vec（调用方回一句「换个说法」）。
 ///
@@ -1317,8 +1315,9 @@ pub fn search(query: &str, candidates: &[(String, String)]) -> Vec<String> {
         .filter(|word| !(word.is_ascii() && word.len() < 2))
         .filter(|word| !SEARCH_STOP_WORDS.contains(&word.as_str()))
         .collect();
-    let mut scored: Vec<(usize, &str)> = Vec::new();
+    let mut scored = Vec::new();
     for (name, description) in candidates {
+        let exact = name.eq_ignore_ascii_case(query);
         let lower_name = name.to_lowercase();
         let lower_description = description.to_lowercase();
         let mut score = 0usize;
@@ -1330,14 +1329,14 @@ pub fn search(query: &str, candidates: &[(String, String)]) -> Vec<String> {
                 score += 1;
             }
         }
-        if score > 0 {
-            scored.push((score, name.as_str()));
+        if exact || score > 0 {
+            scored.push((exact, score, name.as_str()));
         }
     }
     // 稳定排序：同分时保持候选顺序（= specs 里的顺序）
-    scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+    scored.sort_by_key(|&(exact, score, _)| std::cmp::Reverse((exact, score)));
     let mut names: Vec<String> =
-        scored.into_iter().take(SEARCH_MAX).map(|(_, name)| name.to_string()).collect();
+        scored.into_iter().take(SEARCH_MAX).map(|(_, _, name)| name.to_string()).collect();
     // 后台命令的配套工具是一套：搜到其中一个就一起给。只拿到 `shell_background`
     // 的模型不知道怎么读输出，等于没给。它们同属一套，所以不占 [`SEARCH_MAX`] 的名额。
     const SHELL_FAMILY: [&str; 4] = [SHELL_BACKGROUND, SHELL_OUTPUT, SHELL_STOP, SHELL_FOLLOWUP];

@@ -507,6 +507,8 @@
 
 ## 内核 / 工具
 
+- **延迟工具搜索按当前请求排除已声明工具**（2026-11-30）。旧实现按 `loaded_tools` 排除，约 2,000 token 的预算挤掉 `task` 后搜不回来。排查时对照 `ToolLoadout` 和实际请求的 `tools`。修复后可重新搜回，按匹配顺序优先下发，保持旧会话的加载记录可用。
+
 - **`ask_user` 的 `multi_select` 与自定义回答**（2026-11-29）：工具 schema 每道题可以带 `multi_select: true`，
   用户勾多项、或在「自己说」里手打一句，都作为 `QuestionAnswer::Answers` 正常回给模型（审批走 `ToolOutput::ok`，
   `history::rebuild` 记 `completed`，不再当作中止本轮）。`question_result` 把每题的选中项与手填文本拼成

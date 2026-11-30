@@ -21,6 +21,7 @@ impl Inner {
         call: &ToolCall,
         flag: &Arc<AtomicBool>,
         routed: bool,
+        declared: &[ToolSpec],
     ) -> ToolOutput {
         // 聊天会话：不在名单里的工具一律回错误结果（模型照着续接前的文字瞎编、
         // 或者别家模型幻觉都会走到这里），不进 authorize
@@ -64,7 +65,7 @@ impl Inner {
                     "子任务里没有这个工具",
                 );
             }
-            return self.search_tools(session, &call.function.arguments, routed);
+            return self.search_tools(session, &call.function.arguments, routed, declared);
         }
         // 记忆不出网、不用授权：直接写 memory.json（见 memory 模块）。但它是写文件，
         // Plan 模式（只读）不给（工具列表里也没有，这里挡住模型硬调的）
@@ -120,19 +121,24 @@ impl Inner {
     ///
     /// 返回里必须说清楚「这一步已经发完了，下一轮才能调」：模型拿到工具结果时这一步的
     /// 请求已经发出去了，它在同一步里再调刚搜到的工具只会报「不在名单里」。
-    fn search_tools(&self, session: &str, arguments: &str, routed: bool) -> ToolOutput {
+    fn search_tools(
+        &self,
+        session: &str,
+        arguments: &str,
+        routed: bool,
+        declared: &[ToolSpec],
+    ) -> ToolOutput {
         let query = match tools::parse_tool_search(arguments) {
             Ok(query) => query,
             Err(message) => return ToolOutput::fail(message, "参数无效"),
         };
-        let candidates = self.tool_candidates(session, routed);
+        let candidates = self.tool_candidates(session, routed, declared);
         let found = tools::search(&query, &candidates);
         if found.is_empty() {
             return ToolOutput::ok(
                 format!(
                     "No tool matches \"{query}\". Try different words (a tool name or what you want \
-                     to do), or do it with the tools you already have. Tools already loaded in this \
-                     session are not listed again."
+                     to do). Tools already available in this request are omitted from search."
                 ),
                 format!("没找到「{query}」"),
             );
@@ -143,18 +149,20 @@ impl Inner {
             let Some(state) = sessions.get_mut(session) else {
                 return ToolOutput::fail("This session is gone.", "会话已结束");
             };
-            state.step_seq += 1;
-            let step = state.step_seq;
-            for name in &found {
+            let previous_count = state.loaded_tools.len();
+            // 给最匹配的结果最新的序号，让它优先进入下一次请求。
+            state.step_seq += found.len() as u64;
+            for (rank, name) in found.iter().enumerate() {
                 if !state.loaded_tools.contains(name) {
                     state.loaded_tools.push(name.clone());
                 }
-                // 刚搜出来的排最前：预算不够时先保它们
-                state.tool_last_step.insert(name.clone(), step);
+                state.tool_last_step.insert(name.clone(), state.step_seq - rank as u64);
             }
-            state.loaded_tools.clone()
+            (state.loaded_tools.len() != previous_count).then(|| state.loaded_tools.clone())
         };
-        self.emit(Some(session), KernelEvent::ToolsLoaded { names });
+        if let Some(names) = names {
+            self.emit(Some(session), KernelEvent::ToolsLoaded { names });
+        }
         let lines: Vec<String> = found
             .iter()
             .map(|name| match candidates.iter().find(|(candidate, _)| candidate == name) {
@@ -164,9 +172,8 @@ impl Inner {
             .collect();
         ToolOutput::ok(
             format!(
-                "Found {} tool(s):\n{}\n\nThey are available from your NEXT request onwards. This \
-                 request is already sent, so do not call them in this same step — say what you are \
-                 going to do with them, and call them in the next round.",
+                "Found {} tool(s):\n{}\n\nThese tools get priority in your NEXT request. Call them \
+                 once they appear in your tools. If one is still missing, search for its exact name.",
                 found.len(),
                 lines.join("\n")
             ),
@@ -176,8 +183,13 @@ impl Inner {
 
     /// `tool_search` 的候选语料：这个会话「能拿但还没声明」的工具（名字, 说明）。
     ///
-    /// 语料就是工具定义本身（和 `run_steps` 里那份一致），不另维护一份描述；已加载的不再给。
-    fn tool_candidates(&self, session: &str, routed: bool) -> Vec<(String, String)> {
+    /// 搜索排除当前请求声明的工具，已加载但因预算未声明的可以再次搜到。
+    fn tool_candidates(
+        &self,
+        session: &str,
+        routed: bool,
+        declared: &[ToolSpec],
+    ) -> Vec<(String, String)> {
         let (disabled, plugin_scope) = {
             let sessions = self.sessions.lock().unwrap();
             sessions
@@ -209,11 +221,12 @@ impl Inner {
                 ));
             }
         }
-        let loaded = self.loaded_tools(session);
+        let declared: std::collections::HashSet<_> =
+            declared.iter().map(|spec| subagent::spec_name(spec)).collect();
         candidates
             .into_iter()
             .filter(|(name, _)| tools::exposure(name) == tools::Exposure::Deferred)
-            .filter(|(name, _)| !loaded.contains(name))
+            .filter(|(name, _)| !declared.contains(name.as_str()))
             .collect()
     }
 
@@ -434,6 +447,7 @@ impl Inner {
         calls: &[ToolCall],
         flag: &Arc<AtomicBool>,
         routed: bool,
+        declared: &[ToolSpec],
     ) -> Option<Vec<ToolOutput>> {
         let mut outputs = Vec::with_capacity(calls.len());
         let mut rest = calls;
@@ -447,7 +461,7 @@ impl Inner {
                 .count()
                 .min(PARALLEL_TOOLS);
             if n < 2 {
-                let output = self.run_tool(session, cwd, &rest[0], flag, routed);
+                let output = self.run_tool(session, cwd, &rest[0], flag, routed, declared);
                 let halt = output.stop_turn;
                 outputs.push(output);
                 rest = &rest[1..];
