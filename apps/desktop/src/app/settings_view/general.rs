@@ -88,6 +88,33 @@ impl ChatApp {
                 ),
             ),
             ambient_row,
+            setting_row(
+                "显示像素伙伴",
+                Switch::new("show-companion")
+                    .checked(self.settings.show_companion)
+                    .color(rgb(CORAL))
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        this.save_ui_pref(|s| s.show_companion = *checked, cx);
+                        cx.notify();
+                    })),
+            ),
+            setting_row(
+                "伙伴形象",
+                seg_control(
+                    "companion",
+                    [
+                        (Companion::Cat, "困猫"),
+                        (Companion::RedPanda, "小熊猫"),
+                        (Companion::LongTailedTit, "长尾山雀"),
+                    ],
+                    self.settings.companion,
+                    |this, companion, _, cx| {
+                        this.save_ui_pref(|s| s.companion = companion, cx);
+                        cx.notify();
+                    },
+                    cx,
+                ),
+            ),
             self.auto_load_images_row(cx),
             self.font_scale_row(),
             self.font_family_row(cx),

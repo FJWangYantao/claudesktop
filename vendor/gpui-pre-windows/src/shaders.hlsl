@@ -8,7 +8,8 @@ cbuffer GlobalParams: register(b0) {
     uint is_bgr;
     // claudesktop patch: monotonic clock shared by retained loading effects.
     float loading_time;
-    uint2 global_pad;
+    uint sprite_phase;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -1312,7 +1313,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    uint phase_mask;
     uint grayscale;
     float opacity;
     Bounds bounds;
@@ -1346,7 +1347,9 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
 
     PolychromeSpriteVertexOutput output;
-    output.position = device_position;
+    // claudesktop patch: 非当前拍的四个顶点收成一点，不产生片元。
+    bool visible = sprite.phase_mask == 0u || (sprite.phase_mask & (1u << sprite_phase)) != 0u;
+    output.position = visible ? device_position : float4(0., 0., 0., 1.);
     output.tile_position = tile_position;
     output.sprite_id = sprite_id;
     output.clip_distance = clip_distance;

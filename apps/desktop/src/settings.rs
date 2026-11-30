@@ -460,9 +460,20 @@ pub enum CloseAction {
     Exit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Companion {
+    #[default]
+    Cat,
+    RedPanda,
+    LongTailedTit,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub show_companion: bool,
+    pub companion: Companion,
     pub close_action: CloseAction,
     /// None = 从没选过：配好了自研内核就用它，否则 ACP
     pub kernel: Option<KernelChoice>,
@@ -690,6 +701,8 @@ impl Default for Settings {
             motion: MotionPref::default(),
             wheel_motion: WheelMotionPref::default(),
             ambient_prism: AmbientStrength::default(),
+            show_companion: true,
+            companion: Companion::default(),
             // 默认关：远程图片会把用户的 IP 和「正在看这条回复」告诉图片服务器
             auto_load_images: false,
             suggestions: false,

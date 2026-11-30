@@ -55,6 +55,9 @@ pub struct Scene {
     pub prism_effects: Vec<PrismEffect>,
     // claudesktop patch: recomputed from visible primitives, including cached replays.
     loading_motion: bool,
+    // claudesktop patch: 只在可见的精灵切换节拍时重新呈现已有场景。
+    pub(crate) has_sprite_motion: bool,
+    pub(crate) presented_sprite_phase: u32,
     revision: u64,
     // claudesktop patch: record a view before applying the viewport clip.
     recording: Option<SceneRecording>,
@@ -86,11 +89,21 @@ impl Scene {
         self.surfaces.clear();
         self.prism_effects.clear();
         self.loading_motion = false;
+        self.has_sprite_motion = false;
         self.revision = 0;
     }
 
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    /// claudesktop patch: 正常呈现和离屏读回共用精灵时钟，静态场景不读钟。
+    pub fn sprite_phase(&self) -> u32 {
+        if !self.has_sprite_motion {
+            return 0;
+        }
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ((EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() / 280) % 6) as u32
     }
 
     /// Whether the visible scene contains time-driven loading effects.
@@ -182,6 +195,7 @@ impl Scene {
                 self.subpixel_sprites.push(*sprite);
             }
             Primitive::PolychromeSprite(sprite) => {
+                self.has_sprite_motion |= sprite.phase_mask != 0 && sprite.opacity > 0.;
                 sprite.order = order;
                 self.polychrome_sprites.push(*sprite);
             }
@@ -932,7 +946,8 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    // claudesktop patch: 六拍可见掩码，零表示静态图。沿用原填充位。
+    pub phase_mask: u32,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
     pub bounds: Bounds<ScaledPixels>,

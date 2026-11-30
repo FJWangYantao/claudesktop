@@ -1,5 +1,8 @@
 # vendor：打过补丁的上游 crate
 
+- 子代理精灵用彩色图片实例原有填充位记录六拍可见掩码。Windows 在 280ms 换拍时呈现已有 Scene；相位走全局常量缓冲，头像换帧无需重新布局面板。
+
+
 经根 `Cargo.toml` 的 `[patch.crates-io]` 替换 crates.io 上的同名版本。工作区 `exclude` 了本目录，
 `cargo test --workspace` / clippy 不会跑到这里。
 

@@ -7,7 +7,7 @@
 //! 5. **MCP 连接卡**：已配置的 MCP 服务器与实时连接状态，点进设置页「MCP」管理；
 //! 6. **Skills 卡**：已启用插件与当前内核提供的 Skills / 斜杠指令，点开预览或填入输入框。
 
-use super::subagent_pane::{needs_monster_animation, sidebar_subagents, subagent_monster_avatar};
+use super::subagent_pane::{sidebar_subagents, subagent_monster_avatar};
 use super::{ClaudesktopPane, PaneKind};
 use crate::app::hub::HubEvent;
 use crate::app::menu::diff_stat;
@@ -21,53 +21,19 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
 
 const OVERVIEW_SCOPE: &str = "overview";
-const MONSTER_FRAME_INTERVAL: Duration = Duration::from_millis(280);
 
 pub(crate) struct OverviewPane {
     app: WeakEntity<ChatApp>,
     focus_handle: FocusHandle,
     scroll: ScrollHandle,
-    monster_tick: u64,
-    monster_timer: Option<Task<()>>,
 }
 
 impl OverviewPane {
     pub(crate) fn new(app: WeakEntity<ChatApp>, cx: &mut Context<Self>) -> Self {
         super::follow_hub(app.clone(), cx);
-        Self {
-            app,
-            focus_handle: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
-            monster_tick: 0,
-            monster_timer: None,
-        }
-    }
-
-    fn sync_monster_timer(&mut self, animating: bool, cx: &mut Context<Self>) {
-        if !animating {
-            self.monster_timer = None;
-            return;
-        }
-        if self.monster_timer.is_some() {
-            return;
-        }
-        self.monster_timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(MONSTER_FRAME_INTERVAL).await;
-                let ok = this
-                    .update(cx, |pane, cx| {
-                        pane.monster_tick = pane.monster_tick.wrapping_add(1);
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
-            }
-        }));
+        Self { app, focus_handle: cx.focus_handle(), scroll: ScrollHandle::new() }
     }
 }
 
@@ -112,14 +78,9 @@ impl Focusable for OverviewPane {
 impl Render for OverviewPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else {
-            self.sync_monster_timer(false, cx);
             return div().size_full().into_any_element();
         };
-        let tick = self.monster_tick;
-        let (element, animating) =
-            app.update(cx, |app, cx| app.render_overview_tab(&self.scroll, tick, window, cx));
-        self.sync_monster_timer(animating, cx);
-        element
+        app.update(cx, |app, cx| app.render_overview_tab(&self.scroll, window, cx))
     }
 }
 
@@ -212,10 +173,9 @@ impl ChatApp {
     pub(crate) fn render_overview_tab(
         &mut self,
         scroll: &ScrollHandle,
-        monster_tick: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, bool) {
+    ) -> AnyElement {
         let s = self.session();
         let origin = (s.token, s.diff_epoch);
         let cwd = s.cwd.clone();
@@ -508,8 +468,6 @@ impl ChatApp {
 
         // ---------- 卡 4：子代理 ----------
         let subagents = sidebar_subagents(s, window, cx);
-        let monster_animating =
-            !motion::reduced() && subagents.iter().any(|row| needs_monster_animation(row.status));
         let agent_commands: Vec<String> =
             s.available_commands.iter().map(|c| c.name.clone()).collect();
         let subagent_card = (!subagents.is_empty()).then(|| {
@@ -590,7 +548,6 @@ impl ChatApp {
                                     .child(subagent_monster_avatar(
                                         entry.species,
                                         entry.status,
-                                        monster_tick,
                                         entry.phase,
                                     ))
                                     .child(
@@ -1023,19 +980,16 @@ impl ChatApp {
             ));
         }
 
-        (
-            div()
-                .id("overview-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .when(self.session().has_user_message(), |d| d.bg(rgb(PAPER)))
-                .p_3()
-                .v_flex()
-                .child(stack)
-                .child(quick_row)
-                .into_any_element(),
-            monster_animating,
-        )
+        div()
+            .id("overview-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .when(self.session().has_user_message(), |d| d.bg(rgb(PAPER)))
+            .p_3()
+            .v_flex()
+            .child(stack)
+            .child(quick_row)
+            .into_any_element()
     }
 }

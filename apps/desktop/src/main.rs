@@ -418,7 +418,11 @@ fn main() {
                                 let (first, next) = cx.update(|window, _| {
                                     let first = window.render_to_image().expect("渲染动画首帧失败");
                                     // 同一次窗口借用中不泵消息，两张图之间没有任何界面更新。
-                                    std::thread::sleep(Duration::from_millis(173));
+                                    let interval = match std::env::var("CLAUDESKTOP_OPEN").as_deref() {
+                                        Ok("subagent-overview") => 280,
+                                        _ => 173,
+                                    };
+                                    std::thread::sleep(Duration::from_millis(interval));
                                     let next = window.render_to_image().expect("渲染动画第二帧失败");
                                     (first, next)
                                 }).expect("动画验收窗口已关闭");

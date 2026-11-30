@@ -6,6 +6,7 @@ pub(crate) mod body_cache;
 mod catalog_view;
 mod chat;
 mod chrome;
+mod companion;
 mod complete_view;
 mod composer;
 mod content;
@@ -5047,8 +5048,7 @@ impl ChatApp {
                 let ready: std::collections::BTreeSet<_> =
                     tasks.iter().filter(|t| t.ready_to_resume).map(|t| t.session.clone()).collect();
                 let old = std::mem::replace(&mut slot.tasks, tasks.clone());
-                // 秒数锚点 / 驻留 / 侧栏是否要重画：只重画输入区，正文区的缓存不动
-                let sidebar = self.sync_background_ui(&old, &tasks);
+                let counts_changed = self.sync_background_ui(&old, &tasks);
                 for sid in ready {
                     if let Some(idx) = self
                         .sessions
@@ -5058,8 +5058,9 @@ impl ChatApp {
                         self.dispatch_background(idx, cx);
                     }
                 }
-                if sidebar {
+                if counts_changed {
                     self.sync_sidebar(cx);
+                    cx.notify();
                 }
                 self.refresh_composer(cx);
             }

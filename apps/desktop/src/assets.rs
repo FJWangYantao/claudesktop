@@ -140,20 +140,35 @@ fn subagent_sprite_index(species: usize, frame: usize) -> usize {
 pub fn subagent_sprite_image(species: usize, frame: usize) -> Arc<gpui_kit::RenderImage> {
     static DECODED: OnceLock<Vec<Arc<gpui_kit::RenderImage>>> = OnceLock::new();
     let cache = DECODED.get_or_init(|| {
-        SUBAGENT_SPRITES
-            .iter()
-            .map(|(path, bytes)| {
-                let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-                    .unwrap_or_else(|err| panic!("内嵌子代理图片解码失败 {path}: {err}"))
-                    .into_rgba8();
-                for pixel in rgba.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-                Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(rgba)]))
-            })
-            .collect()
+        SUBAGENT_SPRITES.iter().map(|(path, bytes)| decode_sprite(path, bytes)).collect()
     });
     Arc::clone(&cache[subagent_sprite_index(species, frame)])
+}
+
+fn decode_sprite(path: &str, bytes: &[u8]) -> Arc<gpui_kit::RenderImage> {
+    let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .unwrap_or_else(|err| panic!("内嵌图片解码失败 {path}: {err}"))
+        .into_rgba8();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Arc::new(gpui_kit::RenderImage::new(vec![image::Frame::new(rgba)]))
+}
+
+pub fn companion_image(kind: crate::settings::Companion) -> Arc<gpui_kit::RenderImage> {
+    use crate::settings::Companion;
+    type Cache = OnceLock<Arc<gpui_kit::RenderImage>>;
+    static CAT: Cache = Cache::new();
+    static PANDA: Cache = Cache::new();
+    static BIRD: Cache = Cache::new();
+    let (cache, name, bytes): (_, _, &[u8]) = match kind {
+        Companion::Cat => (&CAT, "困猫", include_bytes!("../assets/companions/cat.png")),
+        Companion::RedPanda => (&PANDA, "小熊猫", include_bytes!("../assets/companions/panda.png")),
+        Companion::LongTailedTit => {
+            (&BIRD, "长尾山雀", include_bytes!("../assets/companions/bird.png"))
+        }
+    };
+    cache.get_or_init(|| decode_sprite(name, bytes)).clone()
 }
 
 pub fn provider_logo_for_url(base_url: &str) -> Option<&'static str> {

@@ -3648,6 +3648,9 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        if self.rendered_frame.scene.has_sprite_motion {
+            self.rendered_frame.scene.presented_sprite_phase = self.rendered_frame.scene.sprite_phase();
+        }
         self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
@@ -3661,7 +3664,11 @@ impl Window {
     }
 
     fn loading_motion_visible(&self) -> bool {
-        cfg!(windows) && self.rendered_frame.scene.has_loading_motion() && self.is_visible()
+        let scene = &self.rendered_frame.scene;
+        cfg!(windows)
+            && (scene.has_loading_motion() || scene.has_sprite_motion)
+            && self.is_visible()
+            && (scene.has_loading_motion() || scene.presented_sprite_phase != scene.sprite_phase())
     }
 
     /// Presents the most recently drawn frame if it hasn't been presented yet.
@@ -5283,7 +5290,7 @@ impl Window {
 
             self.next_frame.scene.insert_primitive(PolychromeSprite {
                 order: 0,
-                pad: 0,
+                phase_mask: 0,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
@@ -5360,6 +5367,52 @@ impl Window {
         Ok(())
     }
 
+    /// claudesktop patch: 绘制六拍循环中的一张头像；掩码的低六位指定可见节拍。
+    pub fn paint_sprite_phase(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image: Arc<RenderImage>,
+        phase_mask: u32,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        let opacity = self.element_opacity();
+        let content_mask = self.snapped_content_mask();
+        let bounds = self.snap_bounds(bounds);
+        if opacity <= 0. || bounds.intersect(&content_mask.bounds).is_empty() {
+            return Ok(());
+        }
+        let tile = self.image_atlas_tile(&image, 0)?;
+        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            phase_mask,
+            grayscale: false.into(),
+            opacity,
+            bounds,
+            content_mask,
+            corner_radii: Default::default(),
+            tile,
+        });
+        Ok(())
+    }
+
+    fn image_atlas_tile(&self, data: &RenderImage, frame_index: usize) -> Result<AtlasTile> {
+        let params = RenderImageParams { image_id: data.id, frame_index };
+
+        let tile = self
+            .sprite_atlas
+            .get_or_insert_with(params.into(), &mut || {
+                Ok(Some((
+                    data.size(frame_index),
+                    Cow::Borrowed(
+                        data.as_bytes(frame_index)
+                            .expect("It's the caller's job to pass a valid frame index"),
+                    ),
+                )))
+            })?
+            .expect("Callback above only returns Some");
+        Ok(tile)
+    }
+
     /// Paint an image into the scene for the next frame at the current z-index.
     /// This method will panic if the frame_index is not valid
     ///
@@ -5387,23 +5440,7 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
-        };
-
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let tile = self.image_atlas_tile(&data, frame_index)?;
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -5455,7 +5492,7 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            phase_mask: 0,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

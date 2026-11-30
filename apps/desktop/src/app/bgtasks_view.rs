@@ -5,6 +5,7 @@
 
 use super::ChatApp;
 use super::menu::{MenuChip, menu_panel};
+use crate::session::Session;
 use crate::theme::rgb;
 use crate::theme::*;
 use claudesktop_core::BackgroundTaskView;
@@ -153,6 +154,13 @@ impl Render for BgTasksContent {
 }
 
 impl ChatApp {
+    pub(super) fn running_bg_count(tasks: &[BackgroundTaskView], session: &Session) -> usize {
+        tasks
+            .iter()
+            .filter(|t| t.running && Some(t.session.as_str()) == session.acp_id.as_deref())
+            .count()
+    }
+
     /// 当前会话拉起的后台任务（快照顺序：新的在前）。
     pub(crate) fn session_tasks(&self) -> Vec<BackgroundTaskView> {
         // 截图钩子：给停靠条 / 弹层塞几条假任务，别的路径还是读内核快照
@@ -185,7 +193,7 @@ impl ChatApp {
             .any(|(_, slot)| slot.tasks.iter().any(|task| task.running && task.session == id))
     }
 
-    /// 收到新快照后更新本地状态；返回侧栏是否需要重画（有会话的运行中状态翻转）。
+    /// 收到新快照后更新本地状态，返回是否有会话的运行数变化。
     pub(super) fn sync_background_ui(
         &mut self,
         old: &[BackgroundTaskView],
@@ -215,7 +223,6 @@ impl ChatApp {
                 until: now + std::time::Duration::from_secs(LINGER_SECS),
             });
         }
-        // 侧栏只看「有没有在跑」：翻转了才重画
         running_by_session(old) != running_by_session(new)
     }
 
@@ -538,9 +545,13 @@ fn elapsed_secs(app: &ChatApp, task: &BackgroundTaskView) -> u64 {
     }
 }
 
-/// 会话 → 有没有在跑的后台任务（侧栏重画的判据）。
-fn running_by_session(tasks: &[BackgroundTaskView]) -> std::collections::BTreeSet<&str> {
-    tasks.iter().filter(|task| task.running).map(|task| task.session.as_str()).collect()
+/// 各会话的运行数，用于更新回复末尾和侧栏。
+fn running_by_session(tasks: &[BackgroundTaskView]) -> std::collections::BTreeMap<&str, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for task in tasks.iter().filter(|task| task.running) {
+        *counts.entry(task.session.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 fn first_line(text: &str) -> String {

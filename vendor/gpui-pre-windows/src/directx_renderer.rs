@@ -394,7 +394,7 @@ impl DirectXRenderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], loading_time: f32) -> Result<()> {
+    fn pre_draw(&self, clear_color: &[f32; 4], loading_time: f32, sprite_phase: u32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -411,7 +411,8 @@ impl DirectXRenderer {
                 subpixel_enhanced_contrast: self.font_info.subpixel_enhanced_contrast,
                 is_bgr: self.font_info.is_bgr as u32,
                 loading_time,
-                _pad: [0; 2],
+                sprite_phase,
+                _pad: 0,
             }],
         )?;
         unsafe {
@@ -565,6 +566,7 @@ impl DirectXRenderer {
                 _ => [0.0f32; 4],
             },
             loading_time,
+            scene.sprite_phase(),
         )?;
         let revision = scene.revision();
         if revision == 0 || self.uploaded_scene != revision {
@@ -1463,7 +1465,9 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     loading_time: f32,
-    _pad: [u32; 2],
+    // claudesktop patch: 跨呈现更新的精灵节拍。
+    sprite_phase: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

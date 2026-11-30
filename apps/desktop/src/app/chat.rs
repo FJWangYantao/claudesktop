@@ -351,7 +351,7 @@ pub(super) fn code_block_header(
         )
 }
 
-/// 计划的一条：完成的打勾、变淡；进行中的主题色像素芯；待办空心像素框。
+/// 计划的一条：完成的打勾、变淡；进行中用实心方框右箭头；待办用空心方框。
 /// 完成项不划线：删除线按拉丁字体的度量画，压在中文上偏低，像下划线。
 fn plan_row(row: &PlanRow) -> Div {
     plan_step(row, false)
@@ -457,12 +457,11 @@ impl ChatApp {
         {
             let (latest, meta, tip, files) = {
                 let s = self.session();
-                let latest =
-                    !s.transcript[ix + 1..].iter().any(|i| matches!(i, ChatItem::User { .. }));
+                let latest = !s.transcript[ix + 1..].iter().any(ChatItem::starts_turn);
                 let summary = s.turn_summary(ix);
                 (
                     latest,
-                    summary.and_then(super::status::turn_meta),
+                    self.reply_meta(s, ix, latest),
                     summary.and_then(|t| super::status::turn_meta_tooltip(&t.usage)),
                     s.turn_files(ix),
                 )
@@ -2573,12 +2572,12 @@ impl ChatApp {
         }
         // 一轮回复的末尾挂「复制」和这一轮的用时 / 用量：最后一轮常显，
         // 更早的悬停才淡入（只改透明度，不挤布局）
-        let latest = !s.transcript[idx + 1..].iter().any(|i| matches!(i, ChatItem::User { .. }));
+        let latest = !s.transcript[idx + 1..].iter().any(ChatItem::starts_turn);
         let hovered = !self.message_hover_suppressed() && self.hovered_msg == Some(idx);
         let fade =
             (!latest).then(|| motion::hover_opacity(("agent-actions", key), hovered, window, cx));
         let summary = s.turn_summary(idx);
-        let meta = summary.and_then(super::status::turn_meta);
+        let meta = self.reply_meta(s, idx, latest);
         let meta_tip = summary.and_then(|t| super::status::turn_meta_tooltip(&t.usage));
         let files = s.turn_files(idx);
         let has_files = !files.is_empty();
@@ -2621,6 +2620,34 @@ impl ChatApp {
                 .children(changes)
                 .child(actions),
         )
+    }
+
+    fn reply_meta(&self, s: &Session, idx: usize, latest: bool) -> Option<String> {
+        let mut meta = s.turn_summary(idx).and_then(super::status::turn_meta);
+        if latest {
+            let agents = s
+                .subagents
+                .iter()
+                .filter(|(id, run)| {
+                    run.outcome.is_none()
+                        && s.subagent_card(id)
+                            .is_some_and(|card| TaskStatus::new(card, Some(run)).is_active())
+                })
+                .count();
+            let tasks =
+                self.slot(&s.kernel_key).map_or(0, |slot| Self::running_bg_count(&slot.tasks, s));
+            for (count, noun) in [(agents, "subagent"), (tasks, "background task")] {
+                if count > 0 {
+                    let label = meta.get_or_insert_with(String::new);
+                    if !label.is_empty() {
+                        label.push_str(" · ");
+                    }
+                    let plural = if count == 1 { "" } else { "s" };
+                    label.push_str(&format!("{count} {noun}{plural} running"));
+                }
+            }
+        }
+        meta
     }
 
     #[allow(clippy::too_many_arguments)]

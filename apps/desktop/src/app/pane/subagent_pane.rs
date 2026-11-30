@@ -14,9 +14,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
-
-const MONSTER_FRAME_INTERVAL: Duration = Duration::from_millis(280);
+use std::time::Instant;
 
 pub(super) struct SidebarSubagent<'a> {
     pub id: &'a str,
@@ -93,19 +91,36 @@ pub(super) fn monster_frame(status: TaskStatus, tick: u64, phase: usize, reduced
     }
 }
 
-pub(super) fn subagent_monster_avatar(
-    species: usize,
-    status: TaskStatus,
-    tick: u64,
-    phase: usize,
-) -> Div {
-    let frame = monster_frame(status, tick, phase, motion::reduced());
-    let image = crate::assets::subagent_sprite_image(species, frame);
-    div()
+pub(super) fn subagent_monster_avatar(species: usize, status: TaskStatus, phase: usize) -> Div {
+    let avatar = div()
         .size(rems(1.375))
         .flex_shrink_0()
-        .when(matches!(status, TaskStatus::Failed | TaskStatus::Cancelled), |d| d.opacity(0.65))
-        .child(img(image).size_full().object_fit(ObjectFit::Contain))
+        .when(matches!(status, TaskStatus::Failed | TaskStatus::Cancelled), |d| d.opacity(0.65));
+    if motion::reduced() || !cfg!(windows) || !needs_monster_animation(status) {
+        let frame = monster_frame(status, 0, phase, true);
+        return avatar.child(img(crate::assets::subagent_sprite_image(species, frame)).size_full());
+    }
+    // 同一张图在六拍中可以出现多次，只提交一份带可见节拍的图元。
+    let mut masks = [0u32; crate::assets::SUBAGENT_FRAMES];
+    for tick in 0..6 {
+        masks[monster_frame(status, tick, phase, false)] |= 1 << tick;
+    }
+    avatar.child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                for (frame, mask) in
+                    masks.iter().copied().enumerate().filter(|(_, mask)| *mask != 0)
+                {
+                    let image = crate::assets::subagent_sprite_image(species, frame);
+                    if let Err(error) = window.paint_sprite_phase(bounds, image, mask) {
+                        eprintln!("子代理头像绘制失败：{error}");
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 pub(super) fn sidebar_subagents<'a>(
@@ -167,38 +182,12 @@ pub(super) fn sidebar_subagents<'a>(
 pub(crate) struct SubagentPane {
     app: WeakEntity<ChatApp>,
     focus_handle: FocusHandle,
-    monster_tick: u64,
-    monster_timer: Option<Task<()>>,
 }
 
 impl SubagentPane {
     pub(crate) fn new(app: WeakEntity<ChatApp>, cx: &mut Context<Self>) -> Self {
         super::follow_hub(app.clone(), cx);
-        Self { app, focus_handle: cx.focus_handle(), monster_tick: 0, monster_timer: None }
-    }
-
-    fn sync_monster_timer(&mut self, animating: bool, cx: &mut Context<Self>) {
-        if !animating {
-            self.monster_timer = None;
-            return;
-        }
-        if self.monster_timer.is_some() {
-            return;
-        }
-        self.monster_timer = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(MONSTER_FRAME_INTERVAL).await;
-                let ok = this
-                    .update(cx, |pane, cx| {
-                        pane.monster_tick = pane.monster_tick.wrapping_add(1);
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !ok {
-                    break;
-                }
-            }
-        }));
+        Self { app, focus_handle: cx.focus_handle() }
     }
 }
 
@@ -261,14 +250,9 @@ impl Focusable for SubagentPane {
 impl Render for SubagentPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else {
-            self.sync_monster_timer(false, cx);
             return div().size_full().into_any_element();
         };
-        let tick = self.monster_tick;
-        let (element, animating) =
-            app.update(cx, |app, cx| app.render_subagent_tab(tick, window, cx));
-        self.sync_monster_timer(animating, cx);
-        element
+        app.update(cx, |app, cx| app.render_subagent_tab(window, cx))
     }
 }
 
@@ -279,26 +263,20 @@ impl ChatApp {
     /// 两处各画一份会共用 `task_view`、元素 id 也撞车（和审查页同一个坑）。
     pub(crate) fn render_subagent_tab(
         &mut self,
-        monster_tick: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (AnyElement, bool) {
+    ) -> AnyElement {
         let session = self.session();
         let rows = sidebar_subagents(session, window, cx);
         if rows.is_empty() {
-            return (
-                div()
-                    .size_full()
-                    .p_4()
-                    .text_size(TEXT_SMALL)
-                    .text_color(rgb(INK_SOFT))
-                    .child("当前没有活跃子代理")
-                    .into_any_element(),
-                false,
-            );
+            return div()
+                .size_full()
+                .p_4()
+                .text_size(TEXT_SMALL)
+                .text_color(rgb(INK_SOFT))
+                .child("当前没有活跃子代理")
+                .into_any_element();
         }
-        let animating =
-            !motion::reduced() && rows.iter().any(|row| needs_monster_animation(row.status));
         let rows = rows.into_iter().map(
             |SidebarSubagent { id, card, run, status, opacity, species, phase }| {
                 let task = id.to_owned();
@@ -327,7 +305,7 @@ impl ChatApp {
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(HOVER)))
                     .tooltip(move |window, cx| crate::app::chat::text_tip(&tip, window, cx))
-                    .child(subagent_monster_avatar(species, status, monster_tick, phase))
+                    .child(subagent_monster_avatar(species, status, phase))
                     .child(
                         div()
                             .flex_1()
@@ -353,15 +331,12 @@ impl ChatApp {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_task(task.clone(), cx)))
             },
         );
-        (
-            div()
-                .id("subagent-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .child(div().v_flex().p_2().children(rows))
-                .into_any_element(),
-            animating,
-        )
+        div()
+            .id("subagent-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(div().v_flex().p_2().children(rows))
+            .into_any_element()
     }
 }
 

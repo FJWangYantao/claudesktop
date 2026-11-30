@@ -27,6 +27,24 @@ const SEARCH_DEBOUNCE_MS: u64 = 150;
 const FLASH_HOLD: Duration = Duration::from_millis(1200);
 const FLASH_FADE: Duration = Duration::from_millis(600);
 
+#[derive(Debug, PartialEq)]
+enum FlashPhase {
+    HoldUntil(Instant),
+    Fade(f32),
+}
+
+fn flash_phase(start: Instant, now: Instant, reduced: bool) -> Option<FlashPhase> {
+    let end = start + FLASH_HOLD + FLASH_FADE;
+    let fade_start = start + FLASH_HOLD;
+    if now >= end {
+        None
+    } else if reduced || now < fade_start {
+        Some(FlashPhase::HoldUntil(if reduced { end } else { fade_start }))
+    } else {
+        Some(FlashPhase::Fade((end - now).as_secs_f32() / FLASH_FADE.as_secs_f32()))
+    }
+}
+
 /// 一条命中的消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MessageHit {
@@ -236,7 +254,6 @@ impl ChatApp {
         self.sessions[idx].pending_reveal_turn = Some(turn);
         self.settings_open = false;
         self.activate_session(idx, cx);
-        self.reveal_pending_turn(idx);
     }
 
     pub(super) fn reveal_pending_turn(&mut self, idx: usize) {
@@ -267,7 +284,7 @@ impl ChatApp {
         }
         self.settings_open = false;
         self.activate_session(session, cx);
-        let s = &mut self.sessions[session];
+        let s = &mut self.sessions[self.active];
         s.reveal = Some(item);
         self.flash = Some((s.token, item, Instant::now()));
     }
@@ -281,7 +298,7 @@ impl ChatApp {
         ix: usize,
         card: Option<Rems>,
         window: &mut Window,
-        cx: &App,
+        cx: &mut App,
     ) -> Div {
         let Some(alpha) = self.flash_alpha(ix, window, cx) else { return row };
         if let Some(gap) = card {
@@ -304,21 +321,36 @@ impl ChatApp {
     }
 
     /// 第 `ix` 行的高亮还剩多少（1 = 正停着，往 0 淡），走完为 None。
-    fn flash_alpha(&self, ix: usize, window: &mut Window, cx: &App) -> Option<f32> {
+    fn flash_alpha(&self, ix: usize, window: &mut Window, cx: &mut App) -> Option<f32> {
         let (token, item, at) = self.flash?;
         if token != self.session().token || item != ix {
             return None;
         }
-        let age = at.elapsed();
-        if age >= FLASH_HOLD + FLASH_FADE {
-            return None;
+        match flash_phase(at, Instant::now(), cx.reduce_motion())? {
+            FlashPhase::HoldUntil(deadline) => {
+                // 每个可见目标只在保持期结束时唤醒所属视图；重新定位或切换动效设置会替换旧任务。
+                let wake = window.use_keyed_state(("search-flash", ix), cx, |_, _| None);
+                wake.update(cx, |pending: &mut Option<(Instant, Task<()>)>, cx| {
+                    if pending.as_ref().is_none_or(|(when, _)| *when != deadline) {
+                        let timer = cx
+                            .background_executor()
+                            .timer(deadline.saturating_duration_since(Instant::now()));
+                        *pending = Some((
+                            deadline,
+                            cx.spawn(async move |this, cx| {
+                                timer.await;
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            }),
+                        ));
+                    }
+                });
+                Some(1.)
+            }
+            FlashPhase::Fade(alpha) => {
+                window.request_animation_frame();
+                Some(alpha)
+            }
         }
-        window.request_animation_frame();
-        Some(if age < FLASH_HOLD || cx.reduce_motion() {
-            1.
-        } else {
-            1. - (age - FLASH_HOLD).as_secs_f32() / FLASH_FADE.as_secs_f32()
-        })
     }
 }
 
@@ -327,6 +359,26 @@ mod tests {
     use super::*;
     use crate::settings::KernelChoice;
     use std::path::PathBuf;
+
+    #[core::prelude::v1::test]
+    fn flash_wakes_at_the_next_visible_change() {
+        let start = Instant::now();
+        let fade = start + FLASH_HOLD;
+        let end = fade + FLASH_FADE;
+        let middle = fade + FLASH_FADE / 2;
+        assert_eq!(flash_phase(start, start, false), Some(FlashPhase::HoldUntil(fade)));
+        assert_eq!(flash_phase(start, fade, false), Some(FlashPhase::Fade(1.)));
+        assert_eq!(flash_phase(start, middle, false), Some(FlashPhase::Fade(0.5)));
+        assert_eq!(flash_phase(start, middle, true), Some(FlashPhase::HoldUntil(end)));
+        // 重选同一结果后应从新的定位时刻重新计算保持期。
+        assert_eq!(
+            flash_phase(middle, end, false),
+            Some(FlashPhase::HoldUntil(middle + FLASH_HOLD))
+        );
+        for reduced in [true, false] {
+            assert_eq!(flash_phase(start, end, reduced), None);
+        }
+    }
 
     fn session(rows: Vec<ChatItem>) -> Session {
         let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));

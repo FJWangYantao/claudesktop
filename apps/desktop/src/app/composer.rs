@@ -857,6 +857,13 @@ impl ChatApp {
         let composer_stack = div()
             .v_flex()
             .w_full()
+            .when(self.settings.show_companion, |d| {
+                d.child(div().h_flex().justify_end().pr_4().child(super::companion::view(
+                    self.settings.companion,
+                    window,
+                    cx,
+                )))
+            })
             .when_some(dock, |d, dock| {
                 let reveal =
                     super::motion::reveal_progress(("composer-bg-dock", token), true, window, cx);
