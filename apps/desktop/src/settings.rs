@@ -515,6 +515,9 @@ pub struct Settings {
     pub price_peaks: Option<Vec<crate::pricing::PeakWindow>>,
     /// 窗口不在前台时，回复完成 / 等待授权 / 出错发系统通知；默认开
     pub notifications: bool,
+    /// 等待授权时播提示音；默认关。窗口在前台时不响。
+    #[serde(default)]
+    pub permission_sound: bool,
     /// 本地控制接口（见 `control.rs`）：开着才在回环地址上监听并写 `control.json`。
     /// 默认关——不监听端口、不起线程、不写发现文件
     pub control_api: bool,
@@ -669,6 +672,7 @@ impl Default for Settings {
             model_prices: None,
             price_peaks: None,
             notifications: yes(),
+            permission_sound: false,
             control_api: false,
             font_scale: crate::theme::FONT_SCALE_DEFAULT,
             font_family: String::new(),

@@ -113,17 +113,30 @@ impl ChatApp {
                     })),
             ),
         ]);
-        let reminders = setting_group([setting_row(
-            "系统通知",
-            Switch::new("notifications")
-                .checked(self.settings.notifications)
-                .color(rgb(CORAL))
-                .on_change(cx.listener(|this, checked, _, cx| {
-                    let on = *checked;
-                    this.save_ui_pref(move |s| s.notifications = on, cx);
-                    cx.notify();
-                })),
-        )]);
+        let reminders = setting_group([
+            setting_row(
+                "系统通知",
+                Switch::new("notifications")
+                    .checked(self.settings.notifications)
+                    .color(rgb(CORAL))
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        let on = *checked;
+                        this.save_ui_pref(move |s| s.notifications = on, cx);
+                        cx.notify();
+                    })),
+            ),
+            setting_row(
+                "授权提示音",
+                Switch::new("permission-sound")
+                    .checked(self.settings.permission_sound)
+                    .color(rgb(CORAL))
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        let on = *checked;
+                        this.save_ui_pref(move |s| s.permission_sound = on, cx);
+                        cx.notify();
+                    })),
+            ),
+        ]);
         // 本地控制接口：默认关；开着时多一行控制地址，启动失败时显示原因
         let mut data_rows = vec![setting_row(
             "本地控制接口",

@@ -76,6 +76,11 @@ impl ChatApp {
         if self.window_active || !self.settings.notifications {
             return;
         }
+        // 等你授权 / 等你回答 时播提示音（设置里开着才响）
+        let is_permission = body.starts_with("等你授权：") || body.starts_with("等你回答：");
+        if is_permission && self.settings.permission_sound {
+            play_permission_sound();
+        }
         let s = &self.sessions[idx];
         let tag = tag_of(s.token);
         cx.show_system_notification(SystemNotification {
@@ -87,5 +92,23 @@ impl ChatApp {
         if !self.notified.contains(&tag) {
             self.notified.push(tag);
         }
+    }
+}
+
+/// 播放权限请求提示音。
+///
+/// Windows 上用 `MessageBeep(MB_ICONASTERISK)`（系统「提示」音，用户可以在系统设置里
+/// 换成自定义音效，也可以静音）；不需要额外依赖，不阻塞 UI 线程。
+/// 其它平台暂不实现（静默跳过）。
+fn play_permission_sound() {
+    #[cfg(target_os = "windows")]
+    {
+        // MB_ICONASTERISK = 0x00000040
+        // SAFETY: MessageBeep 是无状态 Win32 API，只发消息给系统音频子系统，
+        // 不读写任何 Rust 管理的内存。
+        unsafe extern "system" {
+            fn MessageBeep(utype: u32) -> i32;
+        }
+        unsafe { MessageBeep(0x00000040) };
     }
 }
