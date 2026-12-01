@@ -64,10 +64,12 @@ pub(super) fn run_background(
     flag: Arc<AtomicBool>,
     resume: BackgroundResume,
 ) {
+    let mut other_receipts = Vec::new();
     let event = match resume {
         BackgroundResume::Command(req) => {
             // 在工作线程发领取后的快照，允许宿主在完成通知的回调里同步领取。
             bgtasks::notify_kernel(Some(inner.kernel_id));
+            other_receipts = req.other_receipts;
             KernelEvent::BackgroundResumed {
                 id: req.id,
                 context: req.context,
@@ -99,6 +101,9 @@ pub(super) fn run_background(
         return;
     }
     inner.emit(Some(&session), event);
+    for receipt in other_receipts {
+        inner.emit(Some(&session), receipt);
+    }
     let goal = inner.sessions.lock().unwrap().get_mut(&session).and_then(|state| {
         state.waiting_goal.take_if(|(origin, _)| Arc::ptr_eq(origin, &flag)).map(|(_, goal)| goal)
     });
@@ -142,6 +147,7 @@ pub(super) fn run_recovered_goal(
 pub(crate) fn run_compact(
     inner: Arc<Inner>,
     session: String,
+    models: Arc<super::SessionModels>,
     model: String,
     flag: Arc<AtomicBool>,
 ) {
@@ -165,8 +171,8 @@ pub(crate) fn run_compact(
         inner.emit(Some(&session), KernelEvent::TurnEnded { stop_reason: "end_turn".into() });
         return;
     }
-    let budget = transcript_budget(inner.window(&model));
-    let result = inner.compact(&session, &flag, &model, true, 0, budget);
+    let budget = transcript_budget(models.window(&model));
+    let result = inner.compact(&session, &flag, (&models, &model), true, 0, budget);
     if flag.load(Ordering::SeqCst) {
         return;
     }
@@ -191,6 +197,7 @@ impl Drop for HistoryActivityGuard {
 
 /// 目标和剩余请求预算。命令等待期间随发起轮保存，结果回来后继续消耗同一份预算。
 pub(super) struct Goal {
+    pub(super) guidance: Option<String>,
     pub(super) objective: String,
     pub(super) remaining: usize,
 }
@@ -255,13 +262,15 @@ fn run_turn(inner: Arc<Inner>, session: String, flag: Arc<AtomicBool>, mut goal:
 /// 一轮结束后提炼候选记忆：一次小请求，读这一轮的用户消息和最后的回复。
 /// 结果作为 `MemorySuggested` 发给界面（只进「待确认」，不写文件）。
 fn suggest_memories(inner: &Inner, session: &str) {
-    let Some((model, user, reply, known)) = inner.turn_inputs(session) else {
+    let Some((super::SessionModel { models, model }, user, reply, known)) =
+        inner.turn_inputs(session)
+    else {
         return;
     };
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     let no_stop = || false;
     let (config, model) =
-        inner.orchestrator.as_ref().map_or((&inner.provider_config, model.as_str()), |route| {
+        models.orchestrator.as_ref().map_or((&models.provider_config, model.as_str()), |route| {
             (&route.executor.provider, route.executor.provider.model.as_str())
         });
     let candidates = remember::suggest(
@@ -282,7 +291,9 @@ fn suggest_memories(inner: &Inner, session: &str) {
 /// 用模型给会话起标题：单独发一个 max_tokens 很小的请求，只带第一条用户消息和第一条回复。
 /// 成功发 `TitleGenerated`；失败 / 取消 / 内容为空都不吭声（界面保留截断版标题）。
 fn name_session(inner: &Inner, session: &str) {
-    let Some((model, first_user, first_reply)) = inner.title_inputs(session) else {
+    let Some((super::SessionModel { models, model }, first_user, first_reply)) =
+        inner.title_inputs(session)
+    else {
         return;
     };
     let prompt = format!(
@@ -295,7 +306,7 @@ fn name_session(inner: &Inner, session: &str) {
     let mut text = String::new();
     let _tag = gateway::tag(session, "title", 1);
     let (model, provider) =
-        inner.orchestrator.as_ref().map_or((model.as_str(), inner.provider.as_ref()), |route| {
+        models.orchestrator.as_ref().map_or((model.as_str(), models.provider.as_ref()), |route| {
             (route.executor.provider.model.as_str(), route.provider.as_ref())
         });
     let outcome = provider.stream_chat(model, &messages, &[], &no_stop, &mut |event| {
@@ -339,19 +350,27 @@ fn run_steps_with_goal(
     let mut failed_steps: u32 = 0;
     // 会话级档位（输入框下拉选的）按轮取：一轮中途换了档，后面的步骤仍用开头那一档
     //（工具循环中途开 / 关思考，Anthropic 会因上一条助手消息没有 thinking 块报 400）
-    let Some(thinking) = inner.sessions.lock().unwrap().get(session).map(|s| s.thinking) else {
+    let Some((models, session_model, thinking)) = inner
+        .sessions
+        .lock()
+        .unwrap()
+        .get(session)
+        .map(|s| (s.models.clone(), s.model.clone(), s.thinking))
+    else {
         return Steps::Stopped;
     };
     let mut normal_budget = inner.max_steps;
-    let (objective, remaining) = match goal {
-        Some(goal) => (Some(goal.objective.as_str()), &mut goal.remaining),
-        None => (None, &mut normal_budget),
+    let mut normal_guidance = None;
+    let (objective, remaining, guidance) = match goal {
+        Some(goal) => (Some(goal.objective.as_str()), &mut goal.remaining, &mut goal.guidance),
+        None => (None, &mut normal_budget, &mut normal_guidance),
     };
-    let routing = Routing::new(inner, session, objective);
+    let routing = Routing::new(&models, &session_model, thinking, session, objective);
     let restrict_subagents = routing.is_some() && objective.is_none();
     let executor = routing.as_ref().and_then(|route| route.executor);
-    let mut guidance = None;
-    if let Some(route) = &routing {
+    if let Some(route) = &routing
+        && guidance.is_none()
+    {
         let required = if objective.is_some() { 3 } else { 2 };
         if *remaining < required {
             return Steps::Failed(format!(
@@ -364,14 +383,14 @@ fn run_steps_with_goal(
         }
         match route.plan(inner, session, objective, &stopped) {
             _ if stopped() => return Steps::Stopped,
-            Ok(plan) => guidance = Some(work_guidance(objective, &plan)),
+            Ok(plan) => *guidance = Some(work_guidance(objective, &plan)),
             Err(err) => return Steps::Failed(format!("没能制定计划：{err:#}")),
         }
     }
     let mut previous_candidate = String::new();
     let mut repeated_reviews = 0;
     let mut goal_waiting = false;
-    let config = executor.map_or(&inner.provider_config, |route| &route.executor.provider);
+    let config = executor.map_or(&models.provider_config, |route| &route.executor.provider);
     let thinking = thinking.filter(|_| executor.is_none());
     // 覆盖了档位 / 输出上限时造的 provider，按 (模型, 输出上限, 档位) 缓存（一轮里一般只造一次）
     #[allow(clippy::type_complexity)]
@@ -398,6 +417,9 @@ fn run_steps_with_goal(
         // 第 0 步不收：用户消息刚由 `prepare_prompt` 提交，紧跟着再来一条会变成连续两条 user
         // （严格校验角色交替的端点直接 400）；留到第 1 步，或在收尾处继续跑一步。
         if step > 0 {
+            if !child {
+                inner.deliver_ready_subagents(session, flag);
+            }
             for steer in inner.take_steer(session) {
                 previous_candidate.clear();
                 repeated_reviews = 0;
@@ -414,16 +436,15 @@ fn run_steps_with_goal(
         if !just_compacted {
             let window = match executor {
                 Some(route) => route.executor.context_window,
-                None => inner.model_of(session).and_then(|model| inner.window(&model)),
+                None => models.window(&session_model),
             };
             if let Some(window) = window.filter(|&window| window > 0)
-                && let Some(model) = inner.model_of(session)
                 && inner.context_estimate(session) * 100 >= window * compact::AUTO_COMPACT_PERCENT
             {
                 match inner.compact(
                     session,
                     flag,
-                    &model,
+                    (&models, &session_model),
                     false,
                     window * compact::KEEP_PERCENT / 100,
                     transcript_budget(Some(window)),
@@ -440,12 +461,15 @@ fn run_steps_with_goal(
         } else {
             just_compacted = false;
         }
-        let Some(Snapshot { mut messages, mode, cwd, model, agent }) =
+        let Some(Snapshot { mut messages, mode, cwd, agent }) =
             inner.snapshot(session, restrict_subagents)
         else {
             return Steps::Stopped;
         };
-        let model = routing.as_ref().map_or(model, |route| route.execution_model().to_owned());
+        let model = routing
+            .as_ref()
+            .map_or(session_model.as_str(), |route| route.execution_model())
+            .to_owned();
         if let Some(guidance) = guidance.as_deref() {
             if let Some(message) = messages.iter_mut().rfind(|m| m.is_user_turn()) {
                 message.append_text(guidance);
@@ -556,7 +580,7 @@ fn run_steps_with_goal(
         let out_tokens = match (explicit, config.protocol) {
             (Some(n), _) => Some(n),
             (None, crate::provider::Protocol::Anthropic) => Some(executor.map_or_else(
-                || inner.max_output(&model, input_tokens),
+                || models.max_output(&model, input_tokens),
                 |route| {
                     clamp_to_window(
                         route.executor.context_window,
@@ -588,7 +612,7 @@ fn run_steps_with_goal(
         let provider: &dyn ChatProvider = if override_needed {
             turn_provider.as_ref().map(|(_, _, _, p)| p.as_ref()).expect("刚造好")
         } else {
-            executor.map_or(inner.provider.as_ref(), |route| route.provider.as_ref())
+            executor.map_or(models.provider.as_ref(), |route| route.provider.as_ref())
         };
         let result = provider.stream_chat(&model, &messages, &specs, &stopped, &mut |event| {
             if stopped() {
@@ -622,7 +646,7 @@ fn run_steps_with_goal(
                     overflow_compacted = true;
                     let window = match executor {
                         Some(route) => route.executor.context_window,
-                        None => inner.window(&model),
+                        None => models.window(&model),
                     };
                     let keep = window.unwrap_or_else(|| compact::estimate_tokens(&messages))
                         * compact::KEEP_PERCENT
@@ -630,7 +654,7 @@ fn run_steps_with_goal(
                     match inner.compact(
                         session,
                         flag,
-                        &inner.model_of(session).unwrap_or_else(|| model.clone()),
+                        (&models, &session_model),
                         false,
                         keep,
                         transcript_budget(window),
@@ -786,7 +810,7 @@ fn run_steps_with_goal(
                             ));
                         }
                         let excerpt = &text[..text.floor_char_boundary(12_000)];
-                        guidance = Some(work_guidance(
+                        *guidance = Some(work_guidance(
                             Some(objective),
                             &format!("{next}\n\nPrevious candidate:\n{excerpt}"),
                         ));

@@ -735,7 +735,7 @@ pub struct OrchestratorSettings {
 }
 
 impl OrchestratorModel {
-    fn resolve<'a>(
+    pub(crate) fn resolve<'a>(
         &'a self,
         builtin: &'a BuiltinSettings,
     ) -> Option<(&'a ProviderProfile, &'a str)> {

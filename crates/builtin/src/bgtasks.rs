@@ -65,6 +65,23 @@ struct Task {
 }
 
 impl Task {
+    fn finish(&self, code: Option<i32>) {
+        self.record_evidence(code);
+        let exited = State::Exited(code);
+        let send_receipt = {
+            let mut state = self.state.lock().unwrap();
+            if *state != State::Running {
+                return;
+            }
+            *state = exited;
+            // 公布退出状态前决定回执归属，防止领取线程先拿走续办后又发第二份回执。
+            !self.followup.lock().unwrap().as_ref().is_some_and(Followup::active)
+        };
+        if send_receipt {
+            emit_exit(self, exited);
+        }
+    }
+
     fn record_evidence(&self, code: Option<i32>) {
         let evidence = self.evidence.lock().unwrap().take();
         if let Some(evidence) = evidence {
@@ -186,10 +203,7 @@ fn emit_event(kernel: u64, session: &str, event: KernelEvent) {
 }
 
 /// 任务结束的回执：只在「没有待续办」时发，有续办的走 `BackgroundResumed`，不重复。
-fn emit_exit(task: &Task, state: State, followup: Option<&Followup>) {
-    if followup.is_some_and(Followup::active) {
-        return;
-    }
+fn emit_exit(task: &Task, state: State) {
     let State::Exited(exit_code) = state else { return };
     emit_event(
         task.kernel,
@@ -385,34 +399,11 @@ pub fn start(
                 Ok(Some(status)) => {
                     // 父进程可能先于管道 EOF 退出；子孙继承管道时也要有界返回。
                     let _ = readers.recv_timeout(Duration::from_millis(1500));
-                    watch.record_evidence(status.code());
-                    let was_running = {
-                        let mut state = state.lock().unwrap();
-                        // 被 `stop` 结束的已经记成 Exited(None)，不再改（回执由 `stop` 发）
-                        let was = *state == State::Running;
-                        if was {
-                            *state = State::Exited(status.code());
-                        }
-                        was
-                    };
-                    if was_running {
-                        let followup = watch.followup.lock().unwrap();
-                        emit_exit(&watch, State::Exited(status.code()), followup.as_ref());
-                    }
+                    watch.finish(status.code());
                     break;
                 }
                 Err(_) => {
-                    watch.record_evidence(None);
-                    let was_running = {
-                        let mut state = state.lock().unwrap();
-                        let was = *state == State::Running;
-                        *state = State::Exited(None);
-                        was
-                    };
-                    if was_running {
-                        let followup = watch.followup.lock().unwrap();
-                        emit_exit(&watch, State::Exited(None), followup.as_ref());
-                    }
+                    watch.finish(None);
                     break;
                 }
             }
@@ -478,19 +469,7 @@ pub fn stop(id: &str) -> Result<String, String> {
     let mut child = task.child.lock().unwrap();
     crate::tools::kill_tree(&mut child);
     drop(child);
-    task.record_evidence(None);
-    // 回收线程可能已经抢先把状态记成 Exited 并发了回执：那时这里不再覆盖、也不重复发
-    let was_running = {
-        let mut state = task.state.lock().unwrap();
-        let was = *state == State::Running;
-        if was {
-            *state = State::Exited(None);
-        }
-        was
-    };
-    if was_running {
-        emit_exit(&task, State::Exited(None), None);
-    }
+    task.finish(None);
     let owner = task.kernel;
     notify_kernel(Some(owner));
     Ok(format!("已结束 {}（{}）", task.id, task.command))
@@ -499,14 +478,15 @@ pub fn stop(id: &str) -> Result<String, String> {
 /// 撤销一条任务的续办，进程照跑（界面上的「取消续办」）。返回是否真的撤掉了。
 pub fn cancel_followup(id: &str) -> bool {
     let Some(task) = get(id) else { return false };
-    let revoked = task.followup.lock().unwrap().take().is_some();
-    if !revoked {
-        return false;
-    }
-    // 进程已经结束了：续办不会再来，补一条回执，对话里不至于什么都没留下
-    let state = *task.state.lock().unwrap();
+    let state = {
+        let state = task.state.lock().unwrap();
+        if task.followup.lock().unwrap().take().is_none() {
+            return false;
+        }
+        *state
+    };
     if state != State::Running {
-        emit_exit(&task, state, None);
+        emit_exit(&task, state);
     }
     notify_kernel(Some(task.kernel));
     true
@@ -546,6 +526,7 @@ pub struct ResumeRequest {
     pub command: String,
     pub exit_code: Option<i32>,
     pub duration_secs: u64,
+    pub other_receipts: Vec<KernelEvent>,
     pub origin: Arc<AtomicBool>,
 }
 
@@ -553,7 +534,7 @@ fn resume_request(task: &Task, followup: &Followup, code: Option<i32>) -> Resume
     let output = task.output.lock().unwrap();
     let tail = &output.buf[output.buf.len().saturating_sub(8192)..];
     let data = serde_json::json!({
-        "id": task.id, "exit_code": code, "follow_up": followup.instruction,
+        "id": task.id, "command": task.command, "exit_code": code, "follow_up": followup.instruction,
         "output_tail": String::from_utf8_lossy(tail),
     });
     let context = format!(
@@ -565,6 +546,7 @@ fn resume_request(task: &Task, followup: &Followup, code: Option<i32>) -> Resume
         command: task.command.clone(),
         exit_code: code,
         duration_secs: task.started.elapsed().as_secs(),
+        other_receipts: Vec::new(),
         origin: followup.origin.clone(),
     }
 }
@@ -577,35 +559,51 @@ pub fn dispatch_ready(
     launch: impl FnOnce(ResumeRequest) -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     let tasks = table().tasks.lock().unwrap();
-    let mut goal_tasks = Vec::new();
+    let mut ordinary = Vec::new();
+    let mut goal_ready = Vec::new();
+    let mut goal_running = Vec::new();
     for task in tasks.values().filter(|t| t.kernel == kernel && t.session == session) {
         let state = *task.state.lock().unwrap();
-        let mut pending = task.followup.lock().unwrap();
+        let pending = task.followup.lock().unwrap();
         let Some(followup) = pending.as_ref().filter(|f| f.active()) else { continue };
-        if goal_origin.is_some_and(|origin| Arc::ptr_eq(origin, &followup.origin)) {
-            goal_tasks.push((task, state, pending));
-            continue;
+        let is_goal = goal_origin.is_some_and(|origin| Arc::ptr_eq(origin, &followup.origin));
+        match state {
+            State::Running if is_goal => goal_running.push(&task.id),
+            State::Running => {}
+            State::Exited(code) => {
+                let ready = if is_goal { &mut goal_ready } else { &mut ordinary };
+                ready.push((task, code, pending));
+            }
         }
-        let State::Exited(code) = state else { continue };
-        launch(resume_request(task, followup, code))?;
-        pending.take();
-        return Ok(true);
     }
-    // 同一目标派发的多条命令结果一起交回，免得第一条先退出时提前验收。
-    if goal_tasks.is_empty() || goal_tasks.iter().any(|(_, state, _)| *state == State::Running) {
-        return Ok(false);
-    }
-    let mut reports = goal_tasks.iter().filter_map(|(task, state, pending)| {
-        let State::Exited(code) = *state else { return None };
-        Some(resume_request(task, pending.as_ref()?, code))
+    // 失败先唤醒同一目标；只有成功结果时仍可等齐。普通续办不占目标预算。
+    let failed = goal_ready.iter().any(|(_, code, _)| *code != Some(0));
+    let ready = if failed || (ordinary.is_empty() && goal_running.is_empty()) {
+        goal_ready
+    } else {
+        goal_running.clear();
+        ordinary
+    };
+    let mut reports = ready.iter().map(|(task, code, slot)| {
+        resume_request(task, slot.as_ref().expect("只领取有效续办"), *code)
     });
     let Some(mut report) = reports.next() else { return Ok(false) };
     for other in reports {
         report.context.push_str("\n\n");
         report.context.push_str(&other.context);
+        report.other_receipts.push(KernelEvent::BackgroundExited {
+            id: other.id,
+            command: other.command,
+            exit_code: other.exit_code,
+            duration_secs: other.duration_secs,
+        });
+    }
+    if !goal_running.is_empty() {
+        let pending = serde_json::json!({"pending_command_ids": goal_running});
+        report.context.push_str(&format!("\nStill running for this goal: {pending}"));
     }
     launch(report)?;
-    for (_, _, mut pending) in goal_tasks {
+    for (_, _, mut pending) in ready {
         pending.take();
     }
     Ok(true)

@@ -315,7 +315,7 @@ fn builtin_rows(app: &ChatApp, query: &str) -> (Vec<RowEntry>, Option<String>) {
     let current = session.model_label.clone();
     let is_chat = session.is_chat();
     let web = session.web;
-    let active_profile = app.settings.builtin.active;
+    let active_profile = session.builtin_profile.unwrap_or(app.settings.builtin.active);
     let multi = app.settings.builtin.profiles.len() > 1;
     let mut rows = Vec::new();
     let mut any = false;
@@ -769,7 +769,8 @@ impl ChatApp {
         let session = self.session();
         let builtin = session.kernel == KernelChoice::Builtin;
         // ACP 会话不借自研档案的端点认品牌，认不出就用中性图标
-        let base_url = if builtin { self.settings.builtin.current().base_url.as_str() } else { "" };
+        let base_url =
+            if builtin { self.model_profile(self.session()).base_url.as_str() } else { "" };
         let brand = ModelBrand::detect(&session.model_label, base_url);
         let effort = if builtin {
             let spec = session_thinking_spec(self);

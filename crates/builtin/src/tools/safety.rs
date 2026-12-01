@@ -213,6 +213,11 @@ impl Action {
                     isolation: a.isolation,
                 }
             }
+            crate::subagent::TASK_STATUS => {
+                let a: crate::subagent::TaskStatusArgs = de(name, args)?;
+                let child = a.child_id.map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
+                Self::TaskStatus { child }
+            }
             crate::subagent::TASK_SEND => {
                 let a: crate::subagent::TaskSendArgs = de(name, args)?;
                 if a.child_id.trim().is_empty() {
@@ -251,6 +256,7 @@ impl Action {
             | Self::Glob { .. }
             | Self::Grep { .. }
             | Self::Task { .. }
+            | Self::TaskStatus { .. }
             | Self::TaskSend { .. }
             | Self::TaskClose { .. } => Access::Read,
             // 读后台输出 / 停任务是对已有调用的跟进，不再问
@@ -276,7 +282,10 @@ impl Action {
             }
             Self::Fetch { .. } | Self::Search { .. } => "fetch",
             Self::Mcp { .. } => "other",
-            Self::Task { .. } | Self::TaskSend { .. } | Self::TaskClose { .. } => "think",
+            Self::Task { .. }
+            | Self::TaskStatus { .. }
+            | Self::TaskSend { .. }
+            | Self::TaskClose { .. } => "think",
         }
     }
 
@@ -294,6 +303,8 @@ impl Action {
             Self::ShellStop { id } => format!("结束后台任务 {id}"),
             Self::Fetch { url, .. } => format!("Fetch {url}"),
             Self::Search { query } => format!("Search {query}"),
+            Self::TaskStatus { child: Some(child) } => format!("Task status {child}"),
+            Self::TaskStatus { child: None } => "Task status".into(),
             Self::TaskSend { child, .. } => format!("Task send {child}"),
             Self::TaskClose { child } => format!("Close {child}"),
             Self::Task { description, isolation: Some(_), .. } => {
@@ -492,7 +503,10 @@ impl Action {
             Self::Mcp { .. } => {
                 ToolOutput::fail("MCP tool was not routed to its server", "内部错误")
             }
-            Self::Task { .. } | Self::TaskSend { .. } | Self::TaskClose { .. } => {
+            Self::Task { .. }
+            | Self::TaskStatus { .. }
+            | Self::TaskSend { .. }
+            | Self::TaskClose { .. } => {
                 ToolOutput::fail("task tool was not routed to a subagent", "内部错误")
             }
         }

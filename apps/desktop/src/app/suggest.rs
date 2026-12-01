@@ -265,7 +265,7 @@ impl ChatApp {
     /// 补全用的端点与模型：设置里填了补全模型就用它，否则跟着当前会话的模型走（顶栏显示哪个就用哪个）。
     /// 带思考的模型不补：64 个 token 的上限多半被思考用光，灰字出不来，请求却照样计费。
     fn suggestion_config(&self) -> Option<claudesktop_builtin::ProviderConfig> {
-        let profile = self.settings.builtin.current();
+        let profile = self.model_profile(self.session());
         if !profile.is_configured() {
             return None;
         }

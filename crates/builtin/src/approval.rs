@@ -315,13 +315,13 @@ impl Inner {
         stopped: &dyn Fn() -> bool,
     ) -> Verdict {
         // 分类器要么用自己的模型和端点，要么跟着会话走
-        let (mut config, model) = match &auto.config.model {
+        let Some(selected) = self.sessions.lock().unwrap().get(session).map(|s| s.selected_model())
+        else {
+            return Verdict::Deny("cancelled".into());
+        };
+        let (mut config, model) = match &selected.models.classifier {
             Some(config) => (config.clone(), config.model.clone()),
-            None => (
-                self.provider_config.clone(),
-                self.session_model(session)
-                    .unwrap_or_else(|| self.default_model.lock().unwrap().clone()),
-            ),
+            None => (selected.models.provider_config.clone(), selected.model),
         };
         // 分类器只要一句短判断：档位按模型覆盖成「能关就关、关不掉取最低一档」，
         // 别继承档案里给正式对话配的深度思考（又慢又贵，还容易被思考带偏）
@@ -372,11 +372,6 @@ impl Inner {
         if self.is_subagent(session) { auto::FAILED_SUBAGENT.into() } else { auto::FAILED.into() }
     }
 
-    /// 会话当前用的模型（子会话跟着主会话）。
-    pub(super) fn session_model(&self, session: &str) -> Option<String> {
-        self.sessions.lock().unwrap().get(session).map(|s| s.model.clone())
-    }
-
     /// 发出权限请求并阻塞等待应答；被取消时返回 None。`hunks` 给了就表示这次改动可以
     /// 按块部分同意（界面据此在卡片里列块、允许勾选）。
     pub(super) fn ask(
@@ -401,18 +396,32 @@ impl Inner {
                 hunks,
             },
         );
-        loop {
+        let result = loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Reply::Permission(choice)) => return choice,
+                Ok(Reply::Permission(choice)) => break choice,
                 // 通道串了（不可能）：当成取消，别把提问的答案当成权限选项
-                Ok(Reply::Question(_)) => return None,
+                Ok(Reply::Question(_)) => break None,
                 Err(mpsc::RecvTimeoutError::Timeout) if !stopped() => {}
                 Err(_) => {
                     self.pending.lock().unwrap().remove(&id);
-                    return None;
+                    break None;
                 }
             }
+        };
+        if let Some((parent, call)) = subagent::split_id(session)
+            && let Some(run) = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(parent)
+                .and_then(|state| state.subagents.get_mut(call))
+        {
+            if run.waiting_permission.as_ref().is_some_and(|(waiting_id, _)| *waiting_id == id) {
+                run.waiting_permission = None;
+            }
+            run.last_activity_at = Some(Instant::now());
         }
+        result
     }
 
     /// `ask_user`：把问题发给界面并阻塞等待回答。用户停下这一轮时返回「已取消」。

@@ -54,6 +54,47 @@ pub(crate) struct SessionGroup {
     pub members: Vec<usize>,
 }
 
+fn active_subagents(session: &Session) -> usize {
+    // 历史报告和中断卡都留在会话里；沿用详情面板的卡片状态判断。
+    if !session.busy && session.acp_id.is_none() {
+        return 0;
+    }
+    session
+        .subagents
+        .iter()
+        .filter(|(id, run)| {
+            run.outcome.is_none()
+                && session.subagent_card(id).is_some_and(|card| {
+                    super::subagent_view::TaskStatus::new(card, Some(run)).is_active()
+                })
+        })
+        .count()
+}
+
+const RUNNING_KEY: &str = "running";
+
+/// 运行中的对话临时移到首组，保留项目入口及原分组内部的相对顺序。
+fn pin_running(groups: &mut Vec<SessionGroup>, running: impl Fn(usize) -> bool) {
+    let mut members = Vec::new();
+    for group in groups.iter_mut().filter(|g| g.key != ARCHIVED_KEY) {
+        group.members.retain(|&i| {
+            if running(i) {
+                members.push(i);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !members.is_empty() {
+        groups.retain(|g| g.dir.is_some() || !g.members.is_empty());
+        groups.insert(
+            0,
+            SessionGroup { key: RUNNING_KEY.into(), name: "进行中".into(), dir: None, members },
+        );
+    }
+}
+
 impl SessionGroup {
     fn order_key(&self) -> String {
         self.dir
@@ -459,9 +500,9 @@ impl ChatApp {
             )
                 .hash(&mut h);
         }
-        // 后台命令在跑：行首会换成终端微标，跑没了也要跟着换回来
+        // 子代理数和后台命令状态决定行尾标签与进行中分组。
         for i in 0..self.sessions.len() {
-            self.session_has_running_bg(i).hash(&mut h);
+            (self.session_has_running_bg(i), active_subagents(&self.sessions[i])).hash(&mut h);
         }
         let key = h.finish();
         if key != self.sidebar_key {
@@ -511,8 +552,9 @@ impl ChatApp {
         // 代码空间「按项目」：导航里有「添加项目」，项目组头有移除；其余分法没有
         let by_project = self.sidebar_by_project();
         let children = ManagedChildren::new(&self.sessions);
-        let groups = self.top_level_session_groups();
+        let mut groups = self.top_level_session_groups();
         let groups = if filter == SidebarFilter::All {
+            pin_running(&mut groups, |i| self.sidebar_keeps(SidebarFilter::Running, i));
             groups
         } else {
             let members: Vec<usize> = groups
@@ -555,6 +597,7 @@ impl ChatApp {
             let group_name = name.clone();
             let group_dir = dir;
             let foldable = filter == SidebarFilter::All;
+            let running = key == RUNNING_KEY;
             let archive = key == ARCHIVED_KEY;
             let tasks = key == TASKS_KEY;
             let folded = foldable
@@ -642,7 +685,7 @@ impl ChatApp {
                 .gap_1()
                 .mx_2()
                 .px_2()
-                .h(rems(1.75))
+                .h(rems(if running { 1.375 } else { 1.75 }))
                 .child(title);
             // 折叠了的第一组只留筛选按钮：排序 / 分组方式 / 打开目录用不上，
             // 悬停才显的按钮不显时也占宽度，留着会把组名和会话数挤成省略号
@@ -742,7 +785,13 @@ impl ChatApp {
                 }
                 None => header.into_any_element(),
             };
-            let mut card = sidebar_cards::card().v_flex().min_w_0().pt_2().child(title);
+            let mut card = sidebar_cards::card()
+                .when(running, |d| d.bg(rgb(ACCENT_SOFT)).border_color(rgb(CORAL)))
+                .v_flex()
+                .min_w_0()
+                .pt_2()
+                .when(running, |d| d.pt_0p5())
+                .child(title);
             // 筛完一个不剩时的提示。「全部」下没有提示（折叠的组、空的当前项目组），
             // 别画空行：空串的行照样占着内边距和行高
             let empty_hint =
@@ -790,7 +839,7 @@ impl ChatApp {
                 if foldable { layout_id.clone() } else { format!("{layout_id}:{filter:?}") };
             card = card.child(self.render_group_rows(&rows, preview_id, folded, window, cx));
             let drag = sidebar_cards::CardDrag { scope, key: group_key.into(), name: group_name };
-            let card = if reorderable {
+            let card = if reorderable && !running {
                 let step_key = drag.key.clone();
                 let drop_key = drag.key.clone();
                 sidebar_cards::drop_target(
@@ -1048,13 +1097,17 @@ impl ChatApp {
         let current = self.space();
         // 每个空间的「有动静」：跑着的算一个（等授权的优先标红），待查看的算一个
         let dot = |space: Space| {
-            let (busy, waiting, unread) = self
-                .sessions
-                .iter()
-                .filter(|s| Space::of(s.kind) == space)
-                .fold((false, false, false), |(b, w, u), s| {
-                    (b || s.busy, w || (s.busy && s.waiting_user()), u || s.unread)
-                });
+            let (busy, waiting, unread) =
+                self.sessions.iter().enumerate().filter(|(_, s)| Space::of(s.kind) == space).fold(
+                    (false, false, false),
+                    |(b, w, u), (i, s)| {
+                        (
+                            b || self.sidebar_keeps(SidebarFilter::Running, i),
+                            w || (s.busy && s.waiting_user()),
+                            u || s.unread,
+                        )
+                    },
+                );
             if waiting {
                 Some(RED)
             } else if busy || unread {
@@ -1127,7 +1180,9 @@ impl ChatApp {
         let s = &self.sessions[i];
         match filter {
             SidebarFilter::All => true,
-            SidebarFilter::Running => s.busy,
+            SidebarFilter::Running => {
+                s.busy || self.session_has_running_bg(i) || active_subagents(s) > 0
+            }
             SidebarFilter::Unread => s.unread || (s.busy && s.waiting_user()),
         }
     }
@@ -1350,6 +1405,9 @@ impl ChatApp {
     fn session_groups_with_children(&self, include_collapsed: bool) -> Vec<SessionGroup> {
         let children = ManagedChildren::new(&self.sessions);
         let mut groups = self.top_level_session_groups();
+        if !include_collapsed {
+            pin_running(&mut groups, |i| self.sidebar_keeps(SidebarFilter::Running, i));
+        }
         if children.by_id.is_empty() {
             return groups;
         }
@@ -1498,11 +1556,21 @@ impl ChatApp {
         let s = &self.sessions[i];
         // 设置页开着时选中的是「设置」，当前会话不再同时高亮
         let active = self.active == i && !self.settings_open;
+        let bg_running = self.session_has_running_bg(i);
+        let agents = active_subagents(s);
+        let running = s.busy || bg_running || agents > 0;
+        let mut label = s.title.to_string();
+        if agents > 0 {
+            label.push_str(&format!("，{agents} 个子代理运行中"));
+        }
+        if bg_running {
+            label.push_str("，后台任务运行中");
+        }
         let row = div()
             .id(("session", i))
             .role(Role::ListItem)
             .aria_selected(active)
-            .aria_label(s.title.clone())
+            .aria_label(label)
             .relative()
             .h_flex()
             .items_center()
@@ -1510,6 +1578,7 @@ impl ChatApp {
             .mx_2()
             .px_2()
             .py(px(5.))
+            .when(running, |d| d.py(px(2.)).gap_1())
             .rounded_md()
             // 托管子会话缩进一格挂在父会话下面
             .when(s.is_agent_managed(), |d| d.ml_6())
@@ -1570,8 +1639,7 @@ impl ChatApp {
                 )));
         }
 
-        // 状态标记的优先级：等授权红点 > 运行中闪烁圆点 > 待查看赤陶点 > 后台命令终端微标
-        let bg_running = !s.busy && self.session_has_running_bg(i);
+        // 状态标记的优先级：等授权红点 > 运行中闪烁圆点 > 待查看赤陶点
         let marker = if s.busy && s.waiting_user() {
             div().size(px(6.)).rounded_full().bg(rgb(RED)).into_any_element()
         } else if s.busy {
@@ -1595,9 +1663,6 @@ impl ChatApp {
         } else if s.unread {
             // 有还没看的新结果：赤陶实心点
             div().size(px(7.)).rounded_full().bg(rgb(CORAL)).into_any_element()
-        } else if bg_running {
-            // 后台命令还在跑（回合已经结束）：安静的终端小图标
-            Icon::new(IconAll::SquareTerminal).size_3().text_color(rgb(CORAL)).into_any_element()
         } else {
             div().into_any_element()
         };
@@ -1638,7 +1703,7 @@ impl ChatApp {
                         }
                         cx.notify();
                     }));
-                (toggle.into_any_element(), (s.busy || s.unread || bg_running).then_some(marker))
+                (toggle.into_any_element(), (s.busy || s.unread).then_some(marker))
             }
             None => (marker, None),
         };
@@ -1692,7 +1757,27 @@ impl ChatApp {
                         .child(Icon::new(IconAll::GitBranch).size_3p5()),
                 )
             })
-            .when_some(age, |row, age| {
+            .when(agents > 0, |row| {
+                row.child(
+                    div()
+                        .h_flex()
+                        .gap_0p5()
+                        .flex_shrink_0()
+                        .text_size(TEXT_META)
+                        .text_color(rgb(CORAL_DEEP))
+                        .child(Icon::new(IconAll::Bot).size_3())
+                        .child(agents.to_string()),
+                )
+            })
+            .when(bg_running, |row| {
+                row.child(
+                    Icon::new(IconAll::SquareTerminal)
+                        .size_3()
+                        .flex_shrink_0()
+                        .text_color(rgb(CORAL_DEEP)),
+                )
+            })
+            .when_some(age.filter(|_| agents == 0 && !bg_running), |row, age| {
                 row.child(
                     div().flex_shrink_0().text_size(TEXT_META).text_color(rgb(INK_SOFT)).child(age),
                 )
@@ -2087,6 +2172,76 @@ impl SessionAge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn idle_parent_shows_live_child_until_it_finishes() {
+        use claudesktop_core::{KernelEvent, SubagentOutcome};
+        let mut s = Session::new(1, KernelChoice::Builtin, PathBuf::from("."));
+        s.acp_id = Some("parent".into());
+        s.apply_event(
+            KernelEvent::ToolCallStarted {
+                id: "child".into(),
+                title: "检查".into(),
+                kind: "subagent".into(),
+                status: "in_progress".into(),
+                parent: None,
+            },
+            None,
+        );
+        s.apply_event(
+            KernelEvent::SubagentStarted {
+                task: "child".into(),
+                agent: "explore".into(),
+                prompt: "检查".into(),
+                todo_id: None,
+            },
+            None,
+        );
+        assert!(!s.busy);
+        assert_eq!(active_subagents(&s), 1);
+        s.apply_event(
+            KernelEvent::ChildSessionClosed {
+                child_session_id: "parent/child".into(),
+                call_id: "child".into(),
+                outcome: SubagentOutcome::Completed,
+                report: None,
+                reason: "end_turn".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            None,
+        );
+        assert_eq!(active_subagents(&s), 0);
+    }
+
+    #[core::prelude::v1::test]
+    fn pin_running_moves_live_rows_once_and_keeps_project_entries() {
+        let group = |key: &str, dir, members| SessionGroup {
+            key: key.into(),
+            name: key.to_owned().into(),
+            dir,
+            members,
+        };
+        let groups = || {
+            vec![
+                group("dir:a", Some("a".into()), vec![0]),
+                group(TASKS_KEY, None, vec![1, 2]),
+                group(ARCHIVED_KEY, None, vec![3]),
+            ]
+        };
+        let mut live = groups();
+        pin_running(&mut live, |i| i != 2);
+        assert_eq!(live[0].key, RUNNING_KEY);
+        assert_eq!(live[0].members, [0, 1]);
+        assert!(live[1].members.is_empty());
+        assert_eq!(live[2].members, [2]);
+        assert_eq!(live[3].members, [3]);
+        let mut settled = groups();
+        pin_running(&mut settled, |_| false);
+        assert_eq!(settled[0].members, [0]);
+        assert_eq!(settled[1].members, [1, 2]);
+    }
 
     #[core::prelude::v1::test]
     fn managed_children_merge_live_and_restored_links_in_open_order() {

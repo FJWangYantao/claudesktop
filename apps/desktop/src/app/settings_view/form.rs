@@ -2,6 +2,30 @@
 
 use super::*;
 
+fn builtin_restart_needed(old: &Settings, new: &Settings) -> bool {
+    // 端点凭据等启动配置真正变更时仍需重连。仅选模或刷新目录不触发重启。
+    let provider_settings = |settings: &Settings| {
+        let mut profiles = settings.builtin.profiles.clone();
+        for p in &mut profiles {
+            p.model.clear();
+            p.params.thinking = None;
+            p.models.clear();
+            p.context_windows.clear();
+            p.max_output_tokens.clear();
+            p.menu_hidden.clear();
+        }
+        profiles
+    };
+    provider_settings(new) != provider_settings(old)
+        || new.max_steps != old.max_steps
+        || new.usage_gateway != old.usage_gateway
+        || new.memory_suggest != old.memory_suggest
+        || new.chat.web != old.chat.web
+        || new.chat.instructions != old.chat.instructions
+        || new.auto_mode != old.auto_mode
+        || new.auto_mode_default() != old.auto_mode_default()
+}
+
 impl ChatApp {
     /// 失败卡片上的「打开设置」：落到服务商配置，页头写着上一轮为什么失败、该改哪一项。
     pub(crate) fn open_settings_for_failure(
@@ -179,28 +203,18 @@ impl ChatApp {
             cx.notify();
             return;
         }
-        // 只重启配置变了的内核（模型列表变了不算）
-        let builtin_key = |s: &Settings| {
-            let mut b = s.builtin.clone();
-            for p in &mut b.profiles {
-                p.models.clear();
-                p.context_windows.clear();
-                p.max_output_tokens.clear();
-            }
-            b
-        };
-        let restart_builtin = builtin_key(&new) != builtin_key(&self.settings)
-            || new.max_steps != self.settings.max_steps
-            || new.usage_gateway != self.settings.usage_gateway
-            // 一轮结束的候选记忆开关变了：内核要重装才知道
-            || new.memory_suggest != self.settings.memory_suggest
-            // 子任务模型：内核开子会话时读
+        let models_changed = new.builtin.active != self.settings.builtin.active
+            || new.builtin.current().model != self.settings.builtin.current().model
+            || new
+                .builtin
+                .profiles
+                .iter()
+                .zip(&self.settings.builtin.profiles)
+                .any(|(a, b)| a.params.thinking != b.params.thinking)
             || new.subagent_model != self.settings.subagent_model
-            // 聊天空间的一组（模型 / 默认联网 / 说明文件）也要重装才知道
-            || new.chat != self.settings.chat
-            // 自动模式的开关 / 分类器模型变了：模式列表和分类器都要重装
-            || new.auto_mode != self.settings.auto_mode
+            || new.chat.model != self.settings.chat.model
             || new.orchestrator != self.settings.orchestrator;
+        let restart_builtin = builtin_restart_needed(&self.settings, &new);
         // 只重启启动命令 / 环境变量变了的档案：改一家的网关开关不该把另一家跑着的一轮杀掉
         //（`last_model`、显示名这些不影响进程的不算）
         let launch = |s: &Settings, id: &str| {
@@ -225,7 +239,7 @@ impl ChatApp {
         claudesktop_builtin::request_bodies::set_enabled(new.gateway_bodies);
         self.settings = new;
         self.settings_open = false;
-        if restart_builtin {
+        if restart_builtin || (models_changed && !self.refresh_builtin_models()) {
             self.restart_kernel(&KernelChoice::Builtin, cx);
         } else if concurrency_changed
             && let Some(kernel) = self.slot("builtin").and_then(|slot| slot.kernel.as_ref())
@@ -252,7 +266,7 @@ impl ChatApp {
             }
         }
         // 自研内核的配置变了：顺手取一次模型列表，连不上马上告诉用户（不挡保存）
-        if restart_builtin && default == KernelChoice::Builtin {
+        if (restart_builtin || models_changed) && default == KernelChoice::Builtin {
             self.start_fetch_models(Fetch::Verify, cx);
         }
         if default_changed {
@@ -620,6 +634,7 @@ impl ChatApp {
         let s = &self.sessions[idx];
         if self.context_probed
             || s.kernel != KernelChoice::Builtin
+            || s.builtin_profile.is_some_and(|i| i != self.settings.builtin.active)
             || s.context_tokens == 0
             || (self.settings.builtin.context_window(&s.model_label).is_some()
                 && self.settings.builtin.output_limit(&s.model_label).is_some())
@@ -741,9 +756,19 @@ impl ChatApp {
         .detach();
     }
 
-    /// 在模型下拉里选了一个：当前会话立即切换（还没建立的会话等 Started），并记为默认。
-    /// 从指定供应商档案挑模型（输入框模型菜单跨来源挑）：不是当前在用的那套就先切过去
-    /// （自研内核带着新端点重启，进行中的对话下次发消息自动续接），再记模型。
+    /// 只替换新会话的模型配置，已有会话继续持有原档案。
+    fn refresh_builtin_models(&mut self) -> bool {
+        let Some(slot) = self.slot("builtin").filter(|s| s.started) else { return true };
+        let Some(kernel) = slot.builtin.upgrade() else { return false };
+        let Ok(config) = self.settings.builtin_config(self.cwd.clone()) else { return false };
+        kernel.set_default_models(&config);
+        if let Some(slot) = self.slot_mut("builtin") {
+            slot.agent_cmd = config.identity();
+        }
+        true
+    }
+
+    /// 输入框跨来源选模时，先更新默认档案，再切当前会话。
     pub(crate) fn choose_model_from(
         &mut self,
         profile: usize,
@@ -758,7 +783,9 @@ impl ChatApp {
             self.update_settings(|s| {
                 s.builtin.select_model(profile, &model);
             });
-            self.restart_kernel(&KernelChoice::Builtin, cx);
+            if !self.refresh_builtin_models() {
+                self.restart_kernel(&KernelChoice::Builtin, cx);
+            }
         }
         self.choose_model(model, cx);
     }
@@ -780,7 +807,10 @@ impl ChatApp {
         let s = &mut self.sessions[self.active];
         match (kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) => match kernel.set_model(&id, &model) {
-                Ok(()) => s.model_label = model.into(),
+                Ok(()) => {
+                    s.bind_model_profile(&self.settings);
+                    s.model_label = model.into();
+                }
                 Err(err) => s.note(format!("切换模型失败：{err}")),
             },
             _ => {
@@ -1058,5 +1088,29 @@ mod kernel_choice_tests {
         let mut s = Settings::default();
         s.acp.agents = vec![preset_profile("pi"), AgentProfile::custom(1, "CMD /C npx -y pi-acp")];
         assert!(duplicate_agent_command(&s).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn saving_a_model_selection_preserves_the_running_kernel() {
+        let mut old = Settings::default();
+        old.builtin.profiles = ["first", "second"]
+            .map(|name| ProviderProfile {
+                base_url: format!("https://{name}.invalid/v1"),
+                model: "shared".into(),
+                ..Default::default()
+            })
+            .to_vec();
+        let mut new = old.clone();
+        new.builtin.select_model(0, "another");
+        assert!(!builtin_restart_needed(&old, &new));
+        new.builtin.select_model(1, "shared");
+        assert!(!builtin_restart_needed(&old, &new));
+        new.builtin.current_mut().api_key = "changed".into();
+        assert!(builtin_restart_needed(&old, &new));
     }
 }

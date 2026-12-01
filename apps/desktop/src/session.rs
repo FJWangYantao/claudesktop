@@ -45,6 +45,9 @@ pub struct Session {
     pub kernel: KernelChoice,
     /// 会话绑定的内核槽 key（[`KernelChoice::key`]）：事件按它找槽
     pub kernel_key: String,
+    /// 建立内核会话时选中的来源与编排执行模型。
+    pub builtin_profile: Option<usize>,
+    pub builtin_executor: Option<crate::settings::OrchestratorModel>,
     /// 创建时的令牌，用来把内核回的 Started / SessionFailed 对回这个会话
     pub token: u64,
     /// 未落盘会话按打开时间参与侧栏排序。
@@ -536,6 +539,14 @@ const STREAM_FLUSH_RAMP: usize = 8 * 1024;
 const STREAM_FLUSH_LONG: usize = 64 * 1024;
 
 impl Session {
+    pub(crate) fn bind_model_profile(&mut self, settings: &crate::settings::Settings) {
+        if self.kernel == KernelChoice::Builtin {
+            self.builtin_profile = Some(settings.builtin.active);
+            self.builtin_executor =
+                settings.orchestrator.executor.clone().filter(|_| settings.orchestrator.enabled);
+        }
+    }
+
     pub fn latest_plan_rows(&self) -> &[PlanRow] {
         self.transcript
             .iter()
@@ -581,6 +592,8 @@ impl Session {
             title: "新会话".into(),
             kernel,
             kernel_key,
+            builtin_profile: None,
+            builtin_executor: None,
             token,
             opened_ms: crate::app::now_ms(),
             ephemeral: false,

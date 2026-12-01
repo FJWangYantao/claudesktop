@@ -786,6 +786,9 @@ impl Inner {
                                     },
                                     flag,
                                 ),
+                            Action::TaskStatus { child } => {
+                                self.run_task_status(session, child.as_deref())
+                            }
                             Action::TaskSend { child, prompt } => {
                                 self.run_task_send(session, child, prompt, flag)
                             }
@@ -854,8 +857,12 @@ impl Inner {
         output
     }
 
-    fn child_model(&self, role_model: Option<&str>, parent_model: &str) -> String {
-        role_model.or(self.subagent_model.as_deref()).unwrap_or(parent_model).to_owned()
+    fn child_model(
+        models: &super::SessionModels,
+        role_model: Option<&str>,
+        parent_model: &str,
+    ) -> String {
+        role_model.or(models.subagent_model.as_deref()).unwrap_or(parent_model).to_owned()
     }
 
     /// 子任务后台执行，工具回执带回子会话 ID。
@@ -977,7 +984,8 @@ impl Inner {
                     kind: parent.kind,
                     web: parent.web,
                     // 角色写了模型 → 设置里的子任务模型 → 跟主会话
-                    model: self.child_model(agent.model.as_deref(), &parent.model),
+                    models: parent.models.clone(),
+                    model: Self::child_model(&parent.models, agent.model.as_deref(), &parent.model),
                     // 子任务跟主会话的档位走（用户中途换档也跟上）
                     thinking: parent.thinking,
                     history: vec![ChatMessage::new("user", request)],
@@ -1027,6 +1035,11 @@ impl Inner {
             let model = state.model.clone();
             let child_cwd = state.cwd.clone();
             let mut run = subagent::RunRecord::new(agent.name.clone(), prompt.to_owned());
+            run.description = if description.is_empty() {
+                subagent::summary(prompt)
+            } else {
+                description.to_owned()
+            };
             run.todo_id = todo_id.map(str::to_owned);
             run.worktree = worktree.as_ref().map(|tree| (tree.path.clone(), tree.meta.clone()));
             let round = run.manage(child.clone());
@@ -1082,6 +1095,7 @@ impl Inner {
                 });
             match spawned {
                 Ok(_) => {
+                    self.ensure_task_controls_loaded(session);
                     let mut content = format!("Started subagent `{child}` in the background. ");
                     if let Some(tree) = &mut worktree {
                         tree.keep();
@@ -1097,7 +1111,9 @@ impl Inner {
                     }
                     ToolOutput::ok(
                         content
-                            + "Its report will be delivered to this conversation automatically when it finishes.",
+                            + "Its report will be delivered to this conversation automatically when it finishes. \
+                               Use `task_status` if you need live progress, `task_send` to steer or continue it, \
+                               or `task_close` to stop it.",
                         "已派出（后台）",
                     )
                 }
@@ -1117,6 +1133,7 @@ impl Inner {
                             run.closed = true;
                             run.finished = true;
                             run.reason = "spawn_failed".into();
+                            run.mark_ended();
                         }
                     }
                     drop(sessions);
@@ -1244,6 +1261,7 @@ impl Inner {
             }
             run.finished = true;
             run.reason.clone_from(&reason);
+            run.mark_ended();
             let round = run.round.clone();
             let (input_tokens, output_tokens, reasoning_tokens) =
                 (run.input_tokens, run.output_tokens, run.reasoning_tokens);
@@ -1310,7 +1328,205 @@ impl Inner {
         }
     }
 
-    /// `task_send`：向空闲的托管子会话续发一轮。
+    /// 派发 `task` 后顺手把 `task_status` / `task_send` / `task_close` 放进已加载工具，
+    /// 下一步请求即可直接查询、插话纠偏或停止子会话。
+    fn ensure_task_controls_loaded(&self, session: &str) {
+        let names = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(state) = sessions.get_mut(session) else { return };
+            let previous_count = state.loaded_tools.len();
+            state.step_seq += 1;
+            let step = state.step_seq;
+            for name in [subagent::TASK_STATUS, subagent::TASK_SEND, subagent::TASK_CLOSE] {
+                if !state.loaded_tools.iter().any(|loaded| loaded == name) {
+                    state.loaded_tools.push(name.to_owned());
+                }
+                state.tool_last_step.insert(name.to_owned(), step);
+            }
+            (state.loaded_tools.len() != previous_count).then(|| state.loaded_tools.clone())
+        };
+        if let Some(names) = names {
+            self.emit(Some(session), KernelEvent::ToolsLoaded { names });
+        }
+    }
+
+    fn subagent_status_entry(
+        session: &str,
+        call: &str,
+        run: &subagent::RunRecord,
+        parent: &SessionState,
+        sessions: &HashMap<String, SessionState>,
+        detailed: bool,
+    ) -> (&'static str, Value) {
+        let full_child_id = if run.child_id.is_empty() {
+            format!("{session}/{call}")
+        } else {
+            run.child_id.clone()
+        };
+        let child_state = sessions.get(&full_child_id);
+        let state = if run.running && run.waiting_permission.is_some() {
+            "waiting_permission"
+        } else if run.running {
+            "running"
+        } else if run.closed {
+            "closed"
+        } else if child_state.is_some() {
+            "idle"
+        } else {
+            "not_live"
+        };
+        let description = if run.description.is_empty() {
+            subagent::summary(&run.prompt)
+        } else {
+            run.description.clone()
+        };
+        let elapsed_secs = if run.running {
+            run.started_at.map(|t| t.elapsed().as_secs())
+        } else {
+            run.started_at
+                .zip(run.finished_at)
+                .map(|(started, finished)| finished.saturating_duration_since(started).as_secs())
+        };
+        let idle_secs = run
+            .running
+            .then(|| run.last_activity_at.or(run.started_at).map(|t| t.elapsed().as_secs()))
+            .flatten();
+        let pending_steer = child_state.map_or(0, |s| s.pending_steer.len());
+        let report_pending = run
+            .round
+            .as_ref()
+            .is_some_and(|round| parent.pending_subagents.iter().any(|item| item.is_round(round)));
+        let can_send = !run.closed
+            && if run.running {
+                child_state.is_some_and(|s| {
+                    s.accepts_subagent_input
+                        && s.turn.as_ref().is_some_and(|flag| !flag.load(Ordering::SeqCst))
+                })
+            } else {
+                child_state.is_some()
+            };
+        let can_close = !run.closed && (run.running || child_state.is_some());
+        let reason = if run.reason.is_empty() && state == "not_live" && !run.finished {
+            "not_live_after_restart"
+        } else {
+            run.reason.as_str()
+        };
+        let mut entry = json!({
+            "child_id": full_child_id,
+            "call_id": call,
+            "description": description,
+            "agent": run.agent,
+            "state": state,
+            "elapsed_secs": elapsed_secs,
+            "idle_secs": idle_secs,
+            "steps": run.steps,
+            "tool_calls": run.tool_calls,
+            "current_activity": run.current_activity(),
+            "waiting_permission": run.waiting_permission.as_ref().map(|(_, title)| title),
+            "retrying": run.retrying,
+            "pending_steer": pending_steer,
+            "report_pending": report_pending,
+            "can_send": can_send,
+            "can_close": can_close,
+            "reason": (!reason.is_empty()).then_some(reason),
+            "todo_id": run.todo_id,
+            "worktree": run.worktree.as_ref().map(|(path, meta)| json!({
+                "path": path,
+                "branch": meta.branch,
+            })),
+            "tokens": {
+                "input": run.input_tokens,
+                "output": run.output_tokens,
+                "reasoning": run.reasoning_tokens,
+            },
+        });
+        if detailed {
+            let map = entry.as_object_mut().unwrap();
+            map.insert(
+                "recent_activity".into(),
+                json!(run.recent_activity.iter().cloned().collect::<Vec<_>>()),
+            );
+            map.insert("instructions".into(), json!(run.instructions));
+            if run.running && !run.live_text.is_empty() {
+                map.insert("latest_output_tail".into(), json!(run.live_text));
+            }
+            if !run.running
+                && let Some(report) = run.report()
+            {
+                const REPORT_MAX_CHARS: usize = 4_000;
+                let total = report.chars().count();
+                let value = if total > REPORT_MAX_CHARS {
+                    format!(
+                        "{}\n\n[truncated; total {total} chars]",
+                        report.chars().take(REPORT_MAX_CHARS).collect::<String>()
+                    )
+                } else {
+                    report.to_owned()
+                };
+                map.insert("report".into(), json!(value));
+            }
+        }
+        (state, entry)
+    }
+
+    /// `task_status`：查询本会话全部子任务摘要或单个子任务详情。
+    fn run_task_status(&self, session: &str, child_arg: Option<&str>) -> ToolOutput {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(parent) = sessions.get(session) else {
+            return ToolOutput::fail("Session is gone.", "会话已结束");
+        };
+        if let Some(arg) = child_arg {
+            let (_, call) = match Self::own_child(session, arg) {
+                Ok(found) => found,
+                Err(message) => return ToolOutput::fail(message, "没有这个子会话"),
+            };
+            let Some(run) = parent.subagents.get(&call) else {
+                return ToolOutput::fail(
+                    format!("No subagent `{arg}` in this conversation."),
+                    "没有这个子会话",
+                );
+            };
+            let (state, entry) =
+                Self::subagent_status_entry(session, &call, run, parent, &sessions, true);
+            return ToolOutput::ok(entry.to_string(), format!("{call}：{state}"));
+        }
+        if parent.subagents.is_empty() {
+            return ToolOutput::ok("No subagents in this conversation.", "暂无子任务");
+        }
+        let limit = self.subagent_concurrency.load(Ordering::Relaxed);
+        let running_count =
+            parent.subagents.values().filter(|run| run.running && !run.closed).count();
+        let mut rows: Vec<_> = parent
+            .subagents
+            .iter()
+            .map(|(call, run)| {
+                let tier = if run.running {
+                    0u8
+                } else if !run.closed && sessions.contains_key(&run.child_id) {
+                    1u8
+                } else {
+                    2u8
+                };
+                let started = run.started_at;
+                let (_, entry) =
+                    Self::subagent_status_entry(session, call, run, parent, &sessions, false);
+                (tier, std::cmp::Reverse(started), call.clone(), entry)
+            })
+            .collect();
+        rows.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        let entries: Vec<_> = rows.into_iter().map(|(_, _, _, entry)| entry).collect();
+        let data = json!({
+            "running_count": running_count,
+            "concurrency_limit": limit,
+            "subagents": entries,
+        });
+        ToolOutput::ok(
+            data.to_string(),
+            format!("{} 个子任务（{running_count} 个运行中）", parent.subagents.len()),
+        )
+    }
+
+    /// `task_send`：向运行中的子会话插话纠偏，或向空闲的托管子会话续发新一轮。
     fn run_task_send(
         &self,
         session: &str,
@@ -1351,11 +1567,33 @@ impl Inner {
                     );
                 }
                 Some(run) if run.running => {
-                    return ToolOutput::fail(
+                    let Some(state) = sessions.get_mut(&child) else {
+                        return ToolOutput::fail(
+                            format!("Subagent `{child}` is not live in this process."),
+                            "子会话未运行",
+                        );
+                    };
+                    if !state.accepts_subagent_input
+                        || state.turn.as_ref().is_none_or(|flag| flag.load(Ordering::SeqCst))
+                    {
+                        return ToolOutput::fail(
+                            format!(
+                                "Subagent `{child}` is finishing its current round and cannot accept \
+                                 mid-run instructions right now. Wait for its report or inspect it with task_status."
+                            ),
+                            "子会话正在收尾",
+                        );
+                    }
+                    state.pending_steer.push_back(claudesktop_core::UserPrompt::text(prompt));
+                    let queued = state.pending_steer.len();
+                    return ToolOutput::ok(
                         format!(
-                            "Subagent `{child}` is still running. Wait for its report before sending more instructions."
+                            "Queued mid-run instruction for running subagent `{child}` (pending steers: {queued}). \
+                             It will be injected before the subagent's next model step. \
+                             Note: if the subagent is blocked inside a long tool call or permission prompt, \
+                             check with `task_status` or stop it with `task_close`."
                         ),
-                        "子会话还在跑",
+                        "已向运行中子会话排队插话",
                     );
                 }
                 Some(run) => {
@@ -1390,10 +1628,19 @@ impl Inner {
                 );
             }
             let parent_model = sessions[session].model.clone();
+            let models = sessions[session].models.clone();
             let Some(state) = sessions.get_mut(&child) else {
-                return ToolOutput::fail(format!("Subagent `{child}` is closed."), "子会话已关闭");
+                return ToolOutput::fail(
+                    format!(
+                        "Subagent `{child}` is not live in this process (it may be from an earlier session). \
+                         Start a new one with `task`."
+                    ),
+                    "子会话已不在当前进程中",
+                );
             };
-            let model = self.child_model(
+            state.models = models;
+            let model = Self::child_model(
+                &state.models,
                 state.agent.as_ref().and_then(|agent| agent.model.as_deref()),
                 &parent_model,
             );
@@ -1463,6 +1710,7 @@ impl Inner {
                         run.running = false;
                         run.finished = true;
                         run.reason = "spawn_failed".into();
+                        run.mark_ended();
                     }
                 }
                 drop(sessions);
@@ -1515,6 +1763,7 @@ impl Inner {
                     run.finished = true;
                     run.reason = "cancelled".into();
                 }
+                run.mark_ended();
                 let round = run.round.clone();
                 let res = (
                     already,

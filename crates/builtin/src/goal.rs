@@ -35,7 +35,11 @@ impl Inner {
             state.goal_evidence = Default::default();
             goal
         };
-        let run = runner::Goal { objective: goal.objective.clone(), remaining: goal.remaining };
+        let run = runner::Goal {
+            guidance: None,
+            objective: goal.objective.clone(),
+            remaining: goal.remaining,
+        };
         self.emit(Some(session), KernelEvent::GoalChanged { goal: Some(goal) });
         Some(run)
     }
@@ -117,7 +121,11 @@ impl Inner {
             state.goal_progress.as_ref().ok_or_else(|| anyhow::anyhow!("没有可恢复的目标"))?;
         anyhow::ensure!(goal.remaining >= 3, "目标的剩余请求预算不足，请重新发送目标");
         let context = recovery_context(goal, &state.subagents);
-        let goal = runner::Goal { objective: goal.objective.clone(), remaining: goal.remaining };
+        let goal = runner::Goal {
+            guidance: None,
+            objective: goal.objective.clone(),
+            remaining: goal.remaining,
+        };
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
         let inner = self.clone();

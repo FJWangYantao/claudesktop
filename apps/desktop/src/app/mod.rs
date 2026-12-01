@@ -408,6 +408,7 @@ pub struct ChatApp {
 /// 一种内核的运行状态。
 #[derive(Default)]
 pub(crate) struct KernelSlot {
+    builtin: std::sync::Weak<BuiltinKernel>,
     /// None = 演示回放、还没启动或启动失败
     kernel: Option<Arc<dyn Kernel>>,
     /// 启动过（失败也算；改了设置才会重试）
@@ -1061,6 +1062,7 @@ impl ChatApp {
         });
         // 启用的插件：自研内核启动时就带上（MCP 只连一次），ACP 内核起来后交给它
         let plugins = self.enabled_plugins();
+        let mut builtin = std::sync::Weak::new();
         let (kernel, status, agent_cmd): (Option<Arc<dyn Kernel>>, SharedString, String) =
             match kind {
                 KernelChoice::Demo => (None, "未连接内核".into(), String::new()),
@@ -1083,7 +1085,9 @@ impl ChatApp {
                         BuiltinKernel::spawn(config, sink).map(|k| (k, identity))
                     }) {
                         Ok((k, identity)) => {
-                            (Some(Arc::new(k) as Arc<dyn Kernel>), "内核启动中…".into(), identity)
+                            let k = Arc::new(k);
+                            builtin = Arc::downgrade(&k);
+                            (Some(k as Arc<dyn Kernel>), "内核启动中…".into(), identity)
                         }
                         Err(err) => (None, format!("启动失败：{err}").into(), String::new()),
                     }
@@ -1116,6 +1120,7 @@ impl ChatApp {
         let slot = self.slot_entry(&key);
         slot.ready = kind.is_demo();
         slot.error = kernel.is_none() && !kind.is_demo();
+        slot.builtin = builtin;
         slot.kernel = kernel;
         slot.status = status;
         slot.agent_cmd = agent_cmd;
@@ -1161,6 +1166,39 @@ impl ChatApp {
     /// 插件卡片上版本菜单的状态（读到的 tag 列表、正在换到哪一版）
     pub(super) fn version_form(&self) -> &plugin_versions::VersionForm {
         &self.plugin_versions
+    }
+
+    fn session_agent_identity(&self, idx: usize) -> String {
+        let session = &self.sessions[idx];
+        if session.builtin_profile.is_some() && session.model_label != UNKNOWN_MODEL {
+            let profile = self.model_profile(session);
+            return claudesktop_builtin::ProviderConfig::model_identity(
+                profile.protocol,
+                profile.base_url.trim(),
+                &session.model_label,
+            );
+        }
+        self.slot(&session.kernel_key).map(|s| s.agent_cmd.clone()).unwrap_or_default()
+    }
+
+    fn model_profile(&self, session: &Session) -> &ProviderProfile {
+        session
+            .builtin_profile
+            .and_then(|i| self.settings.builtin.profiles.get(i))
+            .unwrap_or_else(|| self.settings.builtin.current())
+    }
+
+    fn session_executor<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> Option<(&'a ProviderProfile, &'a str)> {
+        if session.is_agent_managed() {
+            return None;
+        }
+        if session.builtin_profile.is_none() {
+            return self.settings.orchestrator_executor();
+        }
+        session.builtin_executor.as_ref()?.resolve(&self.settings.builtin)
     }
 
     /// 第 `idx` 个会话绑定的内核
@@ -3461,6 +3499,7 @@ impl ChatApp {
                 self.send_resume(idx, &kernel);
             } else if !s.restored && s.acp_id.is_none() {
                 s.requested = true;
+                s.bind_model_profile(&self.settings);
                 let spec = SessionSpec { cwd: Some(s.cwd.clone()), kind: s.kind };
                 if let Err(err) = kernel.new_session(s.token, spec) {
                     s.requested = false;
@@ -3479,6 +3518,7 @@ impl ChatApp {
             .unwrap_or_default();
         let s = &mut self.sessions[idx];
         s.requested = true;
+        s.bind_model_profile(&self.settings);
         let builtin = s.kernel == KernelChoice::Builtin;
         let resumable = s.meta.as_ref().filter(|m| {
             if builtin {
@@ -4001,10 +4041,10 @@ impl ChatApp {
         if self.pending.is_empty() || self.sessions[self.active].kernel != KernelChoice::Builtin {
             return None;
         }
-        let (protocol, model) = self.settings.orchestrator_executor().map_or_else(
+        let (protocol, model) = self.session_executor(self.session()).map_or_else(
             || {
                 (
-                    self.settings.builtin.current().protocol,
+                    self.model_profile(self.session()).protocol,
                     self.sessions[self.active].model_label.as_ref(),
                 )
             },
@@ -4794,6 +4834,7 @@ impl ChatApp {
         let session_kind = self.sessions[parent_idx].kind;
         let mut child = self.new_session_of(kind.clone(), cwd, token, session_kind);
         child.kernel_key = key.to_owned();
+        child.builtin_profile = self.sessions[parent_idx].builtin_profile;
         child.title = title.into();
         child.acp_id = Some(child_session_id);
         child.requested = true;
@@ -4837,6 +4878,11 @@ impl ChatApp {
     ) {
         if !self.sessions[idx].is_agent_managed() {
             return;
+        }
+        if let Some(parent) =
+            self.sessions[idx].parent_token.and_then(|token| self.session_index(token))
+        {
+            self.sessions[idx].builtin_profile = self.sessions[parent].builtin_profile;
         }
         let mut unarchived = false;
         if let Some(mut meta) = self.sessions[idx].meta.clone()
@@ -5254,7 +5300,7 @@ impl ChatApp {
                         && claudesktop_core::image_prep::image_rejection(message)
                     {
                         let model = if self.sessions[idx].kernel == KernelChoice::Builtin {
-                            self.settings.orchestrator_executor().map(|(_, model)| model)
+                            self.session_executor(&self.sessions[idx]).map(|(_, model)| model)
                         } else {
                             None
                         }
@@ -5385,10 +5431,7 @@ impl ChatApp {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        let agent_cmd = self
-            .slot(&self.sessions[idx].kernel_key)
-            .map(|s| s.agent_cmd.clone())
-            .unwrap_or_default();
+        let agent_cmd = self.session_agent_identity(idx);
         let s = &mut self.sessions[idx];
         let opened = match &s.meta {
             Some(meta) => store.append_log(&meta.id),
@@ -5560,8 +5603,7 @@ impl ChatApp {
         let Some(store) = &self.store else {
             return;
         };
-        let key = self.sessions[idx].kernel_key.clone();
-        let agent_cmd = self.slot(&key).map(|slot| slot.agent_cmd.clone()).unwrap_or_default();
+        let agent_cmd = self.session_agent_identity(idx);
         let s = &mut self.sessions[idx];
         let mode = s.mode_id().map(str::to_string);
         if let Some(log) = &mut s.log {

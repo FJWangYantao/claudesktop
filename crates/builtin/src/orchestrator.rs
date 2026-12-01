@@ -458,28 +458,33 @@ pub(super) struct Routing<'a> {
 }
 
 impl<'a> Routing<'a> {
-    pub fn new(inner: &'a Inner, session: &str, goal: Option<&str>) -> Option<Self> {
+    pub fn new(
+        models: &'a super::SessionModels,
+        model: &str,
+        thinking: Option<crate::ThinkingLevel>,
+        session: &str,
+        goal: Option<&str>,
+    ) -> Option<Self> {
         use std::borrow::Cow;
         if subagent::split_id(session).is_some() {
             return None;
         }
-        if let Some(executor) = &inner.orchestrator {
+        if let Some(executor) = &models.orchestrator {
             return Some(Self {
                 planner: Cow::Borrowed(&executor.planner),
                 executor: Some(executor),
             });
         }
         goal?;
-        let model = inner.model_of(session)?;
-        let mut provider = inner.provider_config.clone();
-        provider.model = model.clone();
-        if let Some(level) = inner.sessions.lock().unwrap().get(session)?.thinking {
+        let mut provider = models.provider_config.clone();
+        provider.model = model.to_owned();
+        if let Some(level) = thinking {
             provider.params.thinking = Some(level);
         }
         let route = ModelRoute {
             provider,
-            context_window: inner.window(&model),
-            max_output: Some(inner.max_output(&model, 0)),
+            context_window: models.window(model),
+            max_output: Some(models.max_output(model, 0)),
         };
         Some(Self { planner: Cow::Owned(Planner::new(&route)), executor: None })
     }
@@ -528,7 +533,10 @@ impl<'a> Routing<'a> {
 }
 
 pub(super) fn allows(tool: &str) -> bool {
-    !matches!(tool, subagent::TASK | subagent::TASK_SEND | subagent::TASK_CLOSE)
+    !matches!(
+        tool,
+        subagent::TASK | subagent::TASK_STATUS | subagent::TASK_SEND | subagent::TASK_CLOSE
+    )
 }
 
 #[cfg(test)]

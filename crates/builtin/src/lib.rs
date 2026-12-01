@@ -384,6 +384,7 @@ enum HistoryStorage {
 }
 
 struct SessionState {
+    models: Arc<SessionModels>,
     cwd: PathBuf,
     /// 会话类型（聊天会话不带工作目录那套，见「设计说明-聊天与Code分离.md」）
     kind: SessionKind,
@@ -491,13 +492,75 @@ impl SessionState {
     }
 }
 
-struct Inner {
+/// 每个会话持有建立时的模型档案，改默认值不会拆掉运行中的会话。
+struct SessionModels {
     provider: Arc<dyn ChatProvider>,
-    /// 构造 provider 用的配置（提炼候选记忆这类旁路请求另起一个 provider 时用）
     provider_config: ProviderConfig,
     orchestrator: Option<orchestrator::Orchestrator>,
-    /// 新会话的默认模型（最近一次 `set_model` 选的，初始为配置里的）
-    default_model: Mutex<String>,
+    classifier: Option<ProviderConfig>,
+    chat_model: Option<String>,
+    subagent_model: Option<String>,
+    context_windows: Mutex<HashMap<String, u64>>,
+    max_output_tokens: Mutex<HashMap<String, u64>>,
+}
+
+struct SessionModel {
+    models: Arc<SessionModels>,
+    model: String,
+}
+
+impl SessionState {
+    fn selected_model(&self) -> SessionModel {
+        SessionModel { models: self.models.clone(), model: self.model.clone() }
+    }
+}
+
+impl SessionModels {
+    fn new(config: &BuiltinConfig) -> Arc<Self> {
+        Arc::new(Self {
+            provider: make_provider(&config.provider),
+            provider_config: config.provider.clone(),
+            orchestrator: config.orchestrator.clone().map(orchestrator::Orchestrator::new),
+            classifier: config.auto_mode.as_ref().and_then(|auto| auto.model.clone()),
+            chat_model: config.chat_model.clone(),
+            subagent_model: config.subagent_model.clone(),
+            context_windows: Mutex::new(config.context_windows.clone()),
+            max_output_tokens: Mutex::new(config.max_output_tokens.clone()),
+        })
+    }
+    /// 模型的上下文窗口；对不上完整 ID 时按最后一段找（`provider/name` → `name`）。
+    fn window(&self, model: &str) -> Option<u64> {
+        let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+        let windows = self.context_windows.lock().unwrap();
+        windows
+            .get(model)
+            .copied()
+            .or_else(|| windows.iter().find(|(id, _)| name(id) == name(model)).map(|(_, n)| *n))
+            .filter(|w| *w > 0)
+    }
+
+    /// 某模型的单次输出上限：端点报告的优先，没报告时按模型名兜底，再按上下文余量夹紧。
+    /// `input` 是这次请求粗估的输入 token（留 10% + 1024 余量，至少给 4096）。
+    fn max_output(&self, model: &str, input: u64) -> u64 {
+        let tokens = self.max_output_tokens.lock().unwrap();
+        let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
+        // 先按完整 ID 精确找（`commandcode-plan/...-flash` 和 `...-flash-fast` 上限不同），
+        // 找不到才按最后一段回退；同名多取最小值，保证不超限
+        let reported = tokens
+            .get(model)
+            .copied()
+            .or_else(|| {
+                let tail = name(model);
+                tokens.iter().filter(|(id, _)| name(id) == tail).map(|(_, n)| *n).min()
+            })
+            .filter(|n| *n > 0);
+        let want = reported.unwrap_or_else(|| fallback_max_tokens(model));
+        clamp_to_window(self.window(model), input, want)
+    }
+}
+
+struct Inner {
+    default_models: Mutex<(Arc<SessionModels>, String)>,
     sink: EventSink,
     agent_name: String,
     default_cwd: PathBuf,
@@ -506,10 +569,6 @@ struct Inner {
     max_steps: usize,
     /// 是否让模型给会话起标题（见 [`BuiltinConfig::session_titles`]）
     session_titles: bool,
-    /// 见 [`BuiltinConfig::context_windows`]；界面取到模型列表后经 `set_context_windows` 更新
-    context_windows: Mutex<HashMap<String, u64>>,
-    /// 见 [`BuiltinConfig::max_output_tokens`]；界面经 `set_max_output_tokens` 更新
-    max_output_tokens: Mutex<HashMap<String, u64>>,
     /// 见 [`BuiltinConfig::no_vision_models`]
     no_vision_models: Mutex<Vec<String>>,
     sessions: Mutex<HashMap<String, SessionState>>,
@@ -534,10 +593,6 @@ struct Inner {
     memory_suggest: bool,
     /// 「自动」模式的配置和分类器 provider（None = 没开这个模式）
     auto_mode: Option<AutoMode>,
-    /// 聊天会话用的模型（None = 跟随全局默认）
-    chat_model: Option<String>,
-    /// 子任务用的模型（见 [`BuiltinConfig::subagent_model`]）
-    subagent_model: Option<String>,
     /// 保存设置时可直接调整，派发和续跑时现读。
     subagent_concurrency: AtomicUsize,
     /// 新建聊天会话默认的联网开关
@@ -611,7 +666,6 @@ struct Snapshot {
     messages: Vec<ChatMessage>,
     mode: String,
     cwd: PathBuf,
-    model: String,
     /// 子会话的角色
     agent: Option<AgentDef>,
 }
@@ -682,23 +736,93 @@ impl Inner {
             if !active {
                 return;
             }
-            if let KernelEvent::SteerInjected { text } = &event
-                && let Some(run) =
-                    sessions.get_mut(parent).and_then(|state| state.subagents.get_mut(call))
+            if let Some(run) =
+                sessions.get_mut(parent).and_then(|state| state.subagents.get_mut(call))
             {
-                run.instructions.push(text.clone());
-            } else if let KernelEvent::UsageUpdated {
-                input_tokens,
-                output_tokens,
-                reasoning_tokens,
-                ..
-            } = &event
-                && let Some(run) =
-                    sessions.get_mut(parent).and_then(|state| state.subagents.get_mut(call))
-            {
-                run.input_tokens = run.input_tokens.saturating_add(*input_tokens);
-                run.output_tokens = run.output_tokens.saturating_add(*output_tokens);
-                run.reasoning_tokens = run.reasoning_tokens.saturating_add(*reasoning_tokens);
+                let now = Instant::now();
+                match &event {
+                    KernelEvent::ToolCallStarted { id, title, .. } => {
+                        run.last_activity_at = Some(now);
+                        run.tool_calls = run.tool_calls.saturating_add(1);
+                        run.retrying = None;
+                        run.active_tools.push((id.clone(), title.clone()));
+                        run.push_activity(format!("tool started: {title}"));
+                    }
+                    KernelEvent::ToolCallUpdated { id, title, status, raw_output, .. } => {
+                        run.last_activity_at = Some(now);
+                        if let Some(new_title) = title
+                            && let Some((_, current)) =
+                                run.active_tools.iter_mut().find(|(tid, _)| tid == id)
+                        {
+                            *current = new_title.clone();
+                        }
+                        if let Some(status) = status.as_deref()
+                            && matches!(status, "in_progress" | "completed" | "failed")
+                        {
+                            let known_title = run
+                                .active_tools
+                                .iter()
+                                .find(|(tid, _)| tid == id)
+                                .map(|(_, t)| t.clone())
+                                .or_else(|| title.clone())
+                                .unwrap_or_else(|| id.clone());
+                            if matches!(status, "completed" | "failed") {
+                                run.active_tools.retain(|(tid, _)| tid != id);
+                            }
+                            let detail = raw_output
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!(" ({s})"))
+                                .unwrap_or_default();
+                            run.push_activity(format!("tool {status}: {known_title}{detail}"));
+                        }
+                    }
+                    KernelEvent::ToolCallProgress { .. } => {
+                        run.last_activity_at = Some(now);
+                    }
+                    KernelEvent::PermissionRequest { id, title, .. } => {
+                        run.last_activity_at = Some(now);
+                        run.waiting_permission = Some((*id, title.clone()));
+                        run.push_activity(format!("waiting permission: {title}"));
+                    }
+                    KernelEvent::AgentMessageChunk { text } => {
+                        run.last_activity_at = Some(now);
+                        run.retrying = None;
+                        run.push_live_text(text);
+                    }
+                    KernelEvent::AgentThoughtChunk { .. } => {
+                        run.last_activity_at = Some(now);
+                        run.retrying = None;
+                    }
+                    KernelEvent::Retrying { status, attempt, delay_ms, reason } => {
+                        run.last_activity_at = Some(now);
+                        let msg =
+                            format!("HTTP {status} retry #{attempt} in {delay_ms}ms: {reason}");
+                        run.retrying = Some(msg.clone());
+                        run.push_activity(msg);
+                    }
+                    KernelEvent::SteerInjected { text } => {
+                        run.last_activity_at = Some(now);
+                        run.instructions.push(text.clone());
+                        run.push_activity(format!("steer injected: {}", subagent::summary(text)));
+                    }
+                    KernelEvent::UsageUpdated {
+                        input_tokens,
+                        output_tokens,
+                        reasoning_tokens,
+                        ..
+                    } => {
+                        run.last_activity_at = Some(now);
+                        run.steps = run.steps.saturating_add(1);
+                        run.retrying = None;
+                        run.input_tokens = run.input_tokens.saturating_add(*input_tokens);
+                        run.output_tokens = run.output_tokens.saturating_add(*output_tokens);
+                        run.reasoning_tokens =
+                            run.reasoning_tokens.saturating_add(*reasoning_tokens);
+                    }
+                    _ => {}
+                }
             }
             let isolated_file_change = match &event {
                 KernelEvent::FileChanged { path, .. } => sessions
@@ -864,6 +988,11 @@ impl Inner {
         if name == subagent::TASK {
             return spec_token_cost(&subagent::spec(&self.agents(plugin_scope)).into());
         }
+        if let Some(spec) =
+            subagent::child_specs().into_iter().find(|spec| subagent::spec_name(spec) == name)
+        {
+            return spec_token_cost(&spec.into());
+        }
         0
     }
 
@@ -891,7 +1020,7 @@ impl Inner {
     }
 
     /// 起标题要的素材：模型 ID、第一条用户消息、第一条助手回复。
-    fn title_inputs(&self, session: &str) -> Option<(String, String, String)> {
+    fn title_inputs(&self, session: &str) -> Option<(SessionModel, String, String)> {
         let sessions = self.sessions.lock().unwrap();
         let state = sessions.get(session)?;
         if state.history.is_empty() {
@@ -917,11 +1046,11 @@ impl Inner {
             s.chars().take(2_000).collect::<String>()
                 + if s.chars().count() > 2_000 { "…" } else { "" }
         };
-        Some((state.model.clone(), clip(&first_user), clip(&first_reply)))
+        Some((state.selected_model(), clip(&first_user), clip(&first_reply)))
     }
 
     /// 提炼候选记忆要的素材：模型、这一轮的用户消息、最后一段非空回复、已有的记忆正文。
-    fn turn_inputs(&self, session: &str) -> Option<(String, String, String, Vec<String>)> {
+    fn turn_inputs(&self, session: &str) -> Option<(SessionModel, String, String, Vec<String>)> {
         let sessions = self.sessions.lock().unwrap();
         let state = sessions.get(session)?;
         // 这一轮：最后一次用户消息之后的内容
@@ -950,7 +1079,7 @@ impl Inner {
             .filter(|e| state.memory_used.contains(&e.id) || state.memory_shown.contains(&e.id))
             .map(|e| e.text.clone())
             .collect();
-        Some((state.model.clone(), user, reply, known))
+        Some((state.selected_model(), user, reply, known))
     }
 
     /// 依次跑某个时机的钩子（工具类时机按 matcher 只跑管这个工具的），返回
@@ -1126,39 +1255,8 @@ impl Inner {
             messages,
             mode: state.mode.clone(),
             cwd: state.cwd.clone(),
-            model: state.model.clone(),
             agent: state.agent.clone(),
         })
-    }
-
-    /// 模型的上下文窗口；对不上完整 ID 时按最后一段找（`provider/name` → `name`）。
-    fn window(&self, model: &str) -> Option<u64> {
-        let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
-        let windows = self.context_windows.lock().unwrap();
-        windows
-            .get(model)
-            .copied()
-            .or_else(|| windows.iter().find(|(id, _)| name(id) == name(model)).map(|(_, n)| *n))
-            .filter(|w| *w > 0)
-    }
-
-    /// 某模型的单次输出上限：端点报告的优先，没报告时按模型名兜底，再按上下文余量夹紧。
-    /// `input` 是这次请求粗估的输入 token（留 10% + 1024 余量，至少给 4096）。
-    fn max_output(&self, model: &str, input: u64) -> u64 {
-        let tokens = self.max_output_tokens.lock().unwrap();
-        let name = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
-        // 先按完整 ID 精确找（`commandcode-plan/...-flash` 和 `...-flash-fast` 上限不同），
-        // 找不到才按最后一段回退；同名多取最小值，保证不超限
-        let reported = tokens
-            .get(model)
-            .copied()
-            .or_else(|| {
-                let tail = name(model);
-                tokens.iter().filter(|(id, _)| name(id) == tail).map(|(_, n)| *n).min()
-            })
-            .filter(|n| *n > 0);
-        let want = reported.unwrap_or_else(|| fallback_max_tokens(model));
-        clamp_to_window(self.window(model), input, want)
     }
 
     /// 下一次请求大约要带的 token：端点上次报告的 + 之后新加的消息（粗估）；没报告过就整个粗估。
@@ -1280,7 +1378,7 @@ impl Inner {
         &self,
         session: &str,
         flag: &AtomicBool,
-        model: &str,
+        route: (&SessionModels, &str),
         idle: bool,
         keep_budget: u64,
         transcript_bytes: usize,
@@ -1321,7 +1419,7 @@ impl Inner {
         self.emit(Some(session), KernelEvent::Compacting);
         let result = self.summarize(
             session,
-            model,
+            route,
             &history[..split.tail_from],
             SummaryInput { previous: previous.as_deref(), hook_context: &hook_context },
             transcript_bytes,
@@ -1366,7 +1464,7 @@ impl Inner {
     fn summarize(
         &self,
         session: &str,
-        model: &str,
+        route: (&SessionModels, &str),
         head: &[ChatMessage],
         summary_input: SummaryInput<'_>,
         mut max_bytes: usize,
@@ -1374,10 +1472,11 @@ impl Inner {
     ) -> anyhow::Result<(String, Option<Usage>)> {
         let SummaryInput { previous, hook_context } = summary_input;
         let _tag = gateway::tag(session, "compact", self.turn_number(session));
-        let (model, provider) = self
+        let (models, model) = route;
+        let (model, provider) = models
             .orchestrator
             .as_ref()
-            .map_or((model, self.provider.as_ref()), orchestrator::Orchestrator::planner_chat);
+            .map_or((model, models.provider.as_ref()), orchestrator::Orchestrator::planner_chat);
         let mut attempt = 0;
         loop {
             let request = compact::summary_request(
@@ -1416,10 +1515,6 @@ impl Inner {
     /// 会话现在是第几轮（见 [`SessionState::turns`]）。
     fn turn_number(&self, session: &str) -> u64 {
         self.sessions.lock().unwrap().get(session).map_or(0, |s| s.turns)
-    }
-
-    fn model_of(&self, session: &str) -> Option<String> {
-        self.sessions.lock().unwrap().get(session).map(|s| s.model.clone())
     }
 
     fn mode(&self, session: &str) -> String {
@@ -1570,6 +1665,12 @@ impl BuiltinKernel {
             })
     }
 
+    /// 此后的新会话使用新档案。旧会话和它的子任务继续共享已有连接。
+    pub fn set_default_models(&self, config: &BuiltinConfig) {
+        *self.inner.default_models.lock().unwrap() =
+            (SessionModels::new(config), config.provider.model.clone());
+    }
+
     /// 创建内核。进程内无握手，立即报告 `Connected`。
     pub fn spawn(config: BuiltinConfig, sink: EventSink) -> anyhow::Result<Self> {
         let agent_name = format!("builtin · {}", config.provider.model);
@@ -1578,6 +1679,7 @@ impl BuiltinKernel {
         websearch::set_key_hint(config.provider.deepseek_key.clone());
         // 这个内核的编号（后台命令表按它分组）
         let kernel_id = NEXT_KERNEL_ID.fetch_add(1, Ordering::Relaxed);
+        let models = SessionModels::new(&config);
         let mcp = {
             let sink = sink.clone();
             mcp::McpHub::new(config.mcp_config, config.cwd.clone(), move |servers| {
@@ -1592,18 +1694,13 @@ impl BuiltinKernel {
             websearch::set_data_dir(dir);
         }
         let inner = Arc::new(Inner {
-            provider: make_provider(&config.provider),
-            provider_config: config.provider.clone(),
-            orchestrator: config.orchestrator.map(orchestrator::Orchestrator::new),
-            default_model: Mutex::new(config.provider.model.clone()),
+            default_models: Mutex::new((models, config.provider.model.clone())),
             sink,
             agent_name: agent_name.clone(),
             default_cwd: config.cwd,
             user_instructions: config.user_instructions,
             max_steps,
             session_titles: config.session_titles,
-            context_windows: Mutex::new(config.context_windows),
-            max_output_tokens: Mutex::new(config.max_output_tokens),
             no_vision_models: Mutex::new(config.no_vision_models),
             sessions: Mutex::default(),
             next_session: AtomicU64::new(1),
@@ -1623,8 +1720,6 @@ impl BuiltinKernel {
                 denials: Mutex::default(),
                 provider: Mutex::default(),
             }),
-            chat_model: config.chat_model,
-            subagent_model: config.subagent_model,
             subagent_concurrency: AtomicUsize::new(clamp_subagent_concurrency(
                 config.subagent_concurrency,
             )),
@@ -1727,20 +1822,17 @@ impl BuiltinKernel {
             self.inner.skills(project.as_ref().and_then(|p| p.plugins_enabled.as_deref()))
         };
         // 项目指定的默认模型优先（全局默认其次）；聊天用设置里的聊天模型（空 = 全局默认）
+        let (models, default_model) = self.inner.default_models.lock().unwrap().clone();
         let model = if chat {
-            self.inner
-                .chat_model
-                .clone()
-                .unwrap_or_else(|| self.inner.default_model.lock().unwrap().clone())
+            models.chat_model.clone()
         } else {
-            project
-                .as_ref()
-                .and_then(|p| p.model.clone())
-                .unwrap_or_else(|| self.inner.default_model.lock().unwrap().clone())
-        };
+            project.as_ref().and_then(|p| p.model.clone())
+        }
+        .unwrap_or(default_model);
         let mcp_disabled = project.as_ref().map(|p| p.mcp_disabled.clone()).unwrap_or_default();
         let plugins_enabled = project.as_ref().and_then(|p| p.plugins_enabled.clone());
         let mut state = SessionState {
+            models,
             cwd,
             kind,
             web: !chat || self.inner.chat_web,
@@ -1813,7 +1905,7 @@ impl BuiltinKernel {
             };
             let tools_tokens = context_breakdown::estimate_specs(&specs);
             state.tools_tokens = tools_tokens;
-            let messages = state.system_messages(self.inner.orchestrator.is_none());
+            let messages = state.system_messages(state.models.orchestrator.is_none());
             Some(context_breakdown::of_state(&state, &messages, tools_tokens, 0))
         };
         self.inner.sessions.lock().unwrap().insert(session_id.clone(), state);
@@ -1821,7 +1913,7 @@ impl BuiltinKernel {
             Some(&session_id),
             KernelEvent::Started {
                 token,
-                agent_name: self.inner.agent_name.clone(),
+                agent_name: format!("builtin · {model}"),
                 session_id: session_id.clone(),
                 model: Some(model),
                 // 聊天没有权限模式：模式表为空，界面据此不画模式 chip
@@ -2222,18 +2314,20 @@ impl Kernel for BuiltinKernel {
         let mut sessions = self.inner.sessions.lock().unwrap();
         let state =
             sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("未知会话 {session}"))?;
-        // 进行中的一轮用完当前模型，下一步请求起生效
+        // 工具循环按轮取模型和档案；已经开始的一轮继续用原来的连接。
         state.model = model.to_string();
-        *self.inner.default_model.lock().unwrap() = model.to_string();
+        let mut defaults = self.inner.default_models.lock().unwrap();
+        state.models = defaults.0.clone();
+        defaults.1 = model.to_owned();
         Ok(())
     }
 
     fn set_context_windows(&self, windows: HashMap<String, u64>) {
-        *self.inner.context_windows.lock().unwrap() = windows;
+        *self.inner.default_models.lock().unwrap().0.context_windows.lock().unwrap() = windows;
     }
 
     fn set_max_output_tokens(&self, tokens: HashMap<String, u64>) {
-        *self.inner.max_output_tokens.lock().unwrap() = tokens;
+        *self.inner.default_models.lock().unwrap().0.max_output_tokens.lock().unwrap() = tokens;
     }
 
     fn set_no_vision_models(&self, models: Vec<String>) {
@@ -2306,7 +2400,7 @@ impl Kernel for BuiltinKernel {
     }
 
     fn compact(&self, session: &str) -> anyhow::Result<()> {
-        let (flag, model) = {
+        let (flag, models, model) = {
             let mut sessions = self.inner.sessions.lock().unwrap();
             let state =
                 sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("未知会话 {session}"))?;
@@ -2320,14 +2414,14 @@ impl Kernel for BuiltinKernel {
             let flag = Arc::new(AtomicBool::new(false));
             state.turn = Some(flag.clone());
             state.turns += 1;
-            (flag, state.model.clone())
+            (flag, state.models.clone(), state.model.clone())
         };
         let inner = self.inner.clone();
         let session = session.to_string();
         let worker_session = session.clone();
         let spawned = std::thread::Builder::new()
             .name("builtin-compact".into())
-            .spawn(move || run_compact(inner, worker_session, model, flag));
+            .spawn(move || run_compact(inner, worker_session, models, model, flag));
         if let Err(err) = spawned {
             let mut sessions = self.inner.sessions.lock().unwrap();
             if let Some(state) = sessions.get_mut(&session) {
@@ -2405,9 +2499,9 @@ impl Kernel for BuiltinKernel {
             state.turns += 1;
             Ok(())
         };
-        if state.pending_subagents.iter().any(subagent::PendingReport::ready) {
-            let (ready, pending): (Vec<_>, Vec<_>) =
-                state.pending_subagents.iter().cloned().partition(subagent::PendingReport::ready);
+        if let Some((ready, pending)) =
+            subagent::PendingReport::partition_ready(&state.pending_subagents)
+        {
             let origin =
                 goal_origin.as_ref().filter(|goal| ready.iter().any(|item| item.belongs_to(goal)));
             let resume = subagent::Resume::new(&ready, &pending);

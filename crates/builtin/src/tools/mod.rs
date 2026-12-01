@@ -207,7 +207,11 @@ pub enum Action {
         todo_id: Option<String>,
         isolation: Option<crate::subagent::Isolation>,
     },
-    /// 向已有的托管子会话续发一轮指令
+    /// 查询托管子会话状态与活动进展
+    TaskStatus {
+        child: Option<String>,
+    },
+    /// 向已有的托管子会话发送指令（运行中插话或空闲续发）
     TaskSend {
         child: String,
         prompt: String,
@@ -307,6 +311,7 @@ const DEFERRED: &[&str] = &[
     SHELL_STOP,
     SHELL_FOLLOWUP,
     "task",
+    crate::subagent::TASK_STATUS,
     crate::subagent::TASK_SEND,
     crate::subagent::TASK_CLOSE,
 ];
@@ -1348,13 +1353,24 @@ pub fn search(query: &str, candidates: &[(String, String)]) -> Vec<String> {
     scored.sort_by_key(|&(exact, score, _)| std::cmp::Reverse((exact, score)));
     let mut names: Vec<String> =
         scored.into_iter().take(SEARCH_MAX).map(|(_, _, name)| name.to_string()).collect();
-    // 后台命令的配套工具是一套：搜到其中一个就一起给。只拿到 `shell_background`
-    // 的模型不知道怎么读输出，等于没给。它们同属一套，所以不占 [`SEARCH_MAX`] 的名额。
+    // 后台命令 / 子任务的配套工具是一套：搜到其中一个就把还在候选池里的兄弟一起给，
+    // 否则只拿到 `shell_background` / `task` 的模型不知道怎么查状态、发指令或停掉，
+    // 且不会把已经声明过的工具重复放进结果（它们同属一套，不占 [`SEARCH_MAX`] 的名额）。
     const SHELL_FAMILY: [&str; 4] = [SHELL_BACKGROUND, SHELL_OUTPUT, SHELL_STOP, SHELL_FOLLOWUP];
-    if names.iter().any(|name| SHELL_FAMILY.contains(&name.as_str())) {
-        for name in SHELL_FAMILY {
-            if !names.iter().any(|found| found == name) {
-                names.push(name.to_string());
+    const TASK_FAMILY: [&str; 4] = [
+        crate::subagent::TASK,
+        crate::subagent::TASK_STATUS,
+        crate::subagent::TASK_SEND,
+        crate::subagent::TASK_CLOSE,
+    ];
+    for family in [SHELL_FAMILY.as_slice(), TASK_FAMILY.as_slice()] {
+        if names.iter().any(|name| family.contains(&name.as_str())) {
+            for &name in family {
+                if candidates.iter().any(|(candidate, _)| candidate == name)
+                    && !names.iter().any(|found| found == name)
+                {
+                    names.push(name.to_string());
+                }
             }
         }
     }
@@ -2189,6 +2205,9 @@ y
             ("shell_stop", "Stop a background command"),
             ("shell_followup", "Change a background follow-up"),
             ("task", "Launch a subagent"),
+            (crate::subagent::TASK_STATUS, "Inspect subagent status and live progress"),
+            (crate::subagent::TASK_SEND, "Send instructions to a subagent"),
+            (crate::subagent::TASK_CLOSE, "Stop or release a subagent"),
         ]
         .iter()
         .map(|(name, description)| (name.to_string(), description.to_string()))
@@ -2242,15 +2261,28 @@ y
         assert!(search("", &candidates()).is_empty());
     }
 
-    /// 搜到后台命令时，它的配套工具一起给。
+    /// 搜到后台命令或子任务时，它的配套工具一起给，且只返回还在候选里的兄弟。
     #[test]
     fn search_brings_the_shell_family_together() {
         let found = search("background", &candidates());
         for name in [SHELL_BACKGROUND, SHELL_OUTPUT, SHELL_STOP, SHELL_FOLLOWUP] {
             assert!(found.iter().any(|f| f == name), "{name} 没一起给：{found:?}");
         }
-        // `task` 不影响别的
-        assert_eq!(search("subagent", &candidates()), ["task"]);
+        let task_found = search("subagent", &candidates());
+        for name in [
+            "task",
+            crate::subagent::TASK_STATUS,
+            crate::subagent::TASK_SEND,
+            crate::subagent::TASK_CLOSE,
+        ] {
+            assert!(task_found.iter().any(|f| f == name), "{name} 没一起给：{task_found:?}");
+        }
+        // 已声明的工具不在 candidates 里时，不会重复塞回结果
+        let filtered: Vec<_> =
+            candidates().into_iter().filter(|(name, _)| name != "task").collect();
+        let partial_found = search("status", &filtered);
+        assert!(partial_found.iter().any(|f| f == crate::subagent::TASK_STATUS));
+        assert!(!partial_found.iter().any(|f| f == "task"));
     }
 
     /// 参数：`query` 空的 / 缺参数的报错。

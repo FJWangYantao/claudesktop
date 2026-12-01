@@ -869,12 +869,16 @@ impl ProviderConfig {
     /// 写进会话元信息的内核标识：同一端点 + 模型才算同一个「agent」。
     /// Anthropic 原生加协议前缀，与 OpenAI 兼容端点区分。
     pub fn identity(&self) -> String {
-        let proto = match self.protocol {
+        Self::model_identity(self.protocol, &self.base_url, &self.model)
+    }
+
+    pub fn model_identity(protocol: Protocol, base_url: &str, model: &str) -> String {
+        let proto = match protocol {
             Protocol::OpenAiCompat => "",
             Protocol::Anthropic => "anthropic:",
             Protocol::Responses => "responses:",
         };
-        format!("builtin:{proto}{}#{}", self.base_url, self.model)
+        format!("builtin:{proto}{base_url}#{model}")
     }
 }
 

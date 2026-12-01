@@ -449,6 +449,8 @@ impl Session {
     /// 内核要换了：收尾进行中的一轮，断开与旧内核会话的关联。
     /// 有对话的会话变成「历史会话」，下次发消息时在新内核上续接。
     pub fn detach_kernel(&mut self, kernel: Option<&Arc<dyn Kernel>>) {
+        self.builtin_profile = None;
+        self.builtin_executor = None;
         self.flush_stream();
         self.pending_steers.clear();
         self.live_think = None;
