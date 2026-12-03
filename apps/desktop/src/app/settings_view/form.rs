@@ -460,7 +460,7 @@ impl ChatApp {
         s.next_suggestion = f.next_suggestion;
         s.memory_suggest = f.memory_suggest;
         s.suggest_model = value(&f.suggest_model, cx);
-        s.subagent_model = value(&f.subagent_model, cx);
+        s.subagent_model = f.subagent_model.clone();
         s.subagent_concurrency = clamp_subagent_concurrency(
             value(&f.subagent_concurrency, cx).parse().unwrap_or(DEFAULT_SUBAGENT_CONCURRENCY),
         );
@@ -768,7 +768,27 @@ impl ChatApp {
         true
     }
 
-    /// 输入框跨来源选模时，先更新默认档案，再切当前会话。
+    pub(crate) fn apply_executor_choice(&mut self, idx: usize, choice: OrchestratorModel) {
+        let Some(id) = self.sessions[idx].acp_id.as_deref() else {
+            self.sessions[idx].pending_executor = Some(choice);
+            return;
+        };
+        let result = choice
+            .route(&self.settings)
+            .ok_or_else(|| anyhow::anyhow!("所选模型的服务商不可用"))
+            .and_then(|route| {
+                self.slot("builtin")
+                    .and_then(|slot| slot.builtin.upgrade())
+                    .ok_or_else(|| anyhow::anyhow!("自研内核未连接"))?
+                    .set_session_executor(id, route)
+            });
+        match result {
+            Ok(()) => self.sessions[idx].builtin_executor = Some(choice),
+            Err(err) => self.sessions[idx].note(format!("切换执行模型失败：{err}")),
+        }
+    }
+
+    /// 编排会话只切本会话的执行模型，普通会话沿用默认档案切换流程。
     pub(crate) fn choose_model_from(
         &mut self,
         profile: usize,
@@ -777,6 +797,11 @@ impl ChatApp {
     ) {
         let model = model.trim().to_string();
         if self.settings.builtin.profiles.get(profile).is_none() || model.is_empty() {
+            return;
+        }
+        if self.session_executor(self.session()).is_some() {
+            self.apply_executor_choice(self.active, OrchestratorModel { profile, model });
+            cx.notify();
             return;
         }
         if profile != self.settings.builtin.active {
@@ -809,6 +834,7 @@ impl ChatApp {
             (Some(kernel), Some(id)) => match kernel.set_model(&id, &model) {
                 Ok(()) => {
                     s.bind_model_profile(&self.settings);
+                    s.builtin_executor = None;
                     s.model_label = model.into();
                 }
                 Err(err) => s.note(format!("切换模型失败：{err}")),

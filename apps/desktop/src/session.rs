@@ -48,6 +48,8 @@ pub struct Session {
     /// 建立内核会话时选中的来源与编排执行模型。
     pub builtin_profile: Option<usize>,
     pub builtin_executor: Option<crate::settings::OrchestratorModel>,
+    /// 会话连接完成后、首条消息发出前提交的执行模型。
+    pub pending_executor: Option<crate::settings::OrchestratorModel>,
     /// 创建时的令牌，用来把内核回的 Started / SessionFailed 对回这个会话
     pub token: u64,
     /// 未落盘会话按打开时间参与侧栏排序。
@@ -594,6 +596,7 @@ impl Session {
             kernel_key,
             builtin_profile: None,
             builtin_executor: None,
+            pending_executor: None,
             token,
             opened_ms: crate::app::now_ms(),
             ephemeral: false,

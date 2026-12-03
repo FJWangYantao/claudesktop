@@ -288,6 +288,7 @@ pub struct OrchestratorConfig {
     pub executor: ModelRoute,
 }
 
+#[derive(Clone)]
 pub(super) struct Orchestrator {
     planner: Planner,
     pub executor: ModelRoute,
@@ -306,6 +307,12 @@ impl Orchestrator {
 
     pub fn planner_chat(&self) -> (&str, &dyn ChatProvider) {
         (&self.planner.model, self.planner.provider.as_ref())
+    }
+
+    pub fn set_executor(&mut self, mut route: ModelRoute) {
+        keep_selected_model(&mut route.provider);
+        self.provider = make_provider(&route.provider);
+        self.executor = route;
     }
 }
 

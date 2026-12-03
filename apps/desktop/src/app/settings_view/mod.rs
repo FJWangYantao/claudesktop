@@ -197,7 +197,7 @@ pub struct SettingsForm {
     next_suggestion: bool,
     /// 输入补全用的模型；空 = 跟会话的
     suggest_model: Entity<InputState>,
-    subagent_model: Entity<InputState>,
+    subagent_model: String,
     subagent_concurrency: Entity<InputState>,
     /// 一轮结束后提炼候选记忆开着没有（保存才生效，会重启自研内核）
     memory_suggest: bool,
@@ -251,9 +251,6 @@ impl SettingsForm {
             cx.new(|cx| InputState::new(window, cx).placeholder("如 deepseek-chat / glm-4-flash"));
         let auto_environment = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 10));
         let suggest_model = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("留空用会话的模型，如 deepseek-chat")
-        });
-        let subagent_model = cx.new(|cx| {
             InputState::new(window, cx).placeholder("留空用会话的模型，如 deepseek-chat")
         });
         let subagent_concurrency = cx.new(|cx| {
@@ -319,7 +316,7 @@ impl SettingsForm {
             suggest_enabled: false,
             next_suggestion: false,
             suggest_model,
-            subagent_model,
+            subagent_model: String::new(),
             subagent_concurrency,
             memory_suggest: false,
             chat_model,

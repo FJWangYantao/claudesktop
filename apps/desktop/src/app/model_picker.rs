@@ -312,10 +312,9 @@ fn matches_model_query(name: &str, query: &str) -> bool {
 /// 自研内核：所有来源里进菜单的模型平铺成行（设置里勾掉的除外）。
 fn builtin_rows(app: &ChatApp, query: &str) -> (Vec<RowEntry>, Option<String>) {
     let session = app.session();
-    let current = session.model_label.clone();
+    let (active_profile, current) = app.composer_model(session);
     let is_chat = session.is_chat();
     let web = session.web;
-    let active_profile = session.builtin_profile.unwrap_or(app.settings.builtin.active);
     let multi = app.settings.builtin.profiles.len() > 1;
     let mut rows = Vec::new();
     let mut any = false;
@@ -347,7 +346,7 @@ fn builtin_rows(app: &ChatApp, query: &str) -> (Vec<RowEntry>, Option<String>) {
                     .or_else(|| model_catalog::fallback_context(model))
                     .map(model_catalog::format_context),
                 tier: model_catalog::cost_tier(app.settings.model_prices.as_deref(), model),
-                active: pi == active_profile && current.as_ref() == model.as_str(),
+                active: std::ptr::eq(profile, active_profile) && current == model.as_str(),
                 detail: model_catalog::summary(model).map(SharedString::from),
                 caps: model_catalog::capabilities(&protocol, model, banned, is_chat, web),
             }));
@@ -769,9 +768,10 @@ impl ChatApp {
         let session = self.session();
         let builtin = session.kernel == KernelChoice::Builtin;
         // ACP 会话不借自研档案的端点认品牌，认不出就用中性图标
-        let base_url =
-            if builtin { self.model_profile(self.session()).base_url.as_str() } else { "" };
-        let brand = ModelBrand::detect(&session.model_label, base_url);
+        let executor = self.session_executor(session);
+        let (profile, model) = self.composer_model(session);
+        let base_url = if builtin { profile.base_url.as_str() } else { "" };
+        let brand = ModelBrand::detect(model, base_url);
         let effort = if builtin {
             let spec = session_thinking_spec(self);
             Some(SharedString::from(model_catalog::effort_label_en(active_thinking(
@@ -792,7 +792,9 @@ impl ChatApp {
         };
         // ACP 会话在 agent 报模型前 `model_label` 是空的：写「默认模型」，
         // 别留一个空 chip 让人误以为是上一个自研会话的模型
-        let label = if !builtin && session.model_label.trim().is_empty() {
+        let label = if executor.is_some() {
+            SharedString::from(format!("执行 · {model}"))
+        } else if !builtin && session.model_label.trim().is_empty() {
             SharedString::from("默认模型")
         } else {
             session.model_label.clone()

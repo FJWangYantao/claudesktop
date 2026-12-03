@@ -1192,13 +1192,21 @@ impl ChatApp {
         &'a self,
         session: &'a Session,
     ) -> Option<(&'a ProviderProfile, &'a str)> {
-        if session.is_agent_managed() {
+        if session.kernel != KernelChoice::Builtin || session.is_agent_managed() {
             return None;
+        }
+        if let Some(choice) = &session.pending_executor {
+            return choice.resolve(&self.settings.builtin);
         }
         if session.builtin_profile.is_none() {
             return self.settings.orchestrator_executor();
         }
         session.builtin_executor.as_ref()?.resolve(&self.settings.builtin)
+    }
+
+    fn composer_model<'a>(&'a self, session: &'a Session) -> (&'a ProviderProfile, &'a str) {
+        self.session_executor(session)
+            .unwrap_or_else(|| (self.model_profile(session), session.model_label.as_ref()))
     }
 
     /// 第 `idx` 个会话绑定的内核
@@ -5292,6 +5300,9 @@ impl ChatApp {
                         self.update_completion(cx);
                     }
                     if matches!(event, KernelEvent::Started { .. }) {
+                        if let Some(choice) = self.sessions[idx].pending_executor.take() {
+                            self.apply_executor_choice(idx, choice);
+                        }
                         self.persist_session_mode(idx, cx);
                     }
                     // 端点回了「这个模型看不了图片」：把这轮用过的模型记进设置，

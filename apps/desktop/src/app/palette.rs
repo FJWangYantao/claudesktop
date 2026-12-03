@@ -384,13 +384,14 @@ fn palette_groups(app: &ChatApp) -> Vec<(&'static str, Vec<Entry>)> {
 
     // 只有自研内核能在这里换模型（别的内核由 agent 自己决定）；所有来源的模型都列
     let models = if s.kernel == KernelChoice::Builtin && !managed {
-        let current = s.model_label.clone();
+        let (profile, current) = app.composer_model(s);
         app.settings
             .builtin
             .menu_flat()
             .into_iter()
             .map(|(pi, m)| {
-                let checked = current.as_ref() == m.as_str();
+                let checked =
+                    std::ptr::eq(profile, &app.settings.builtin.profiles[pi]) && current == m;
                 Entry::new(IconAll::Cpu, m.clone(), PaletteCmd::Model(pi, m))
                     .mono()
                     .checked(checked)

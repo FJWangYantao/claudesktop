@@ -493,6 +493,7 @@ impl SessionState {
 }
 
 /// 每个会话持有建立时的模型档案，改默认值不会拆掉运行中的会话。
+#[derive(Clone)]
 struct SessionModels {
     provider: Arc<dyn ChatProvider>,
     provider_config: ProviderConfig,
@@ -500,8 +501,8 @@ struct SessionModels {
     classifier: Option<ProviderConfig>,
     chat_model: Option<String>,
     subagent_model: Option<String>,
-    context_windows: Mutex<HashMap<String, u64>>,
-    max_output_tokens: Mutex<HashMap<String, u64>>,
+    context_windows: Arc<Mutex<HashMap<String, u64>>>,
+    max_output_tokens: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 struct SessionModel {
@@ -524,8 +525,8 @@ impl SessionModels {
             classifier: config.auto_mode.as_ref().and_then(|auto| auto.model.clone()),
             chat_model: config.chat_model.clone(),
             subagent_model: config.subagent_model.clone(),
-            context_windows: Mutex::new(config.context_windows.clone()),
-            max_output_tokens: Mutex::new(config.max_output_tokens.clone()),
+            context_windows: Arc::new(Mutex::new(config.context_windows.clone())),
+            max_output_tokens: Arc::new(Mutex::new(config.max_output_tokens.clone())),
         })
     }
     /// 模型的上下文窗口；对不上完整 ID 时按最后一段找（`provider/name` → `name`）。
@@ -1619,6 +1620,19 @@ pub struct BuiltinKernel {
 static NEXT_KERNEL_ID: AtomicU64 = AtomicU64::new(1);
 
 impl BuiltinKernel {
+    /// 只替换本会话下一轮的执行端点，已在途的一轮继续持有原快照。
+    pub fn set_session_executor(&self, session: &str, route: ModelRoute) -> anyhow::Result<()> {
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        let state =
+            sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("未知会话 {session}"))?;
+        let orchestrator = Arc::make_mut(&mut state.models)
+            .orchestrator
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("当前会话未启用模型编排"))?;
+        orchestrator.set_executor(route);
+        Ok(())
+    }
+
     fn start_prompt(
         &self,
         session: &str,
@@ -2318,6 +2332,10 @@ impl Kernel for BuiltinKernel {
         state.model = model.to_string();
         let mut defaults = self.inner.default_models.lock().unwrap();
         state.models = defaults.0.clone();
+        // 普通模型选择是直接路由。即使新会话默认开启了编排，也不能覆盖这次选择。
+        if state.models.orchestrator.is_some() {
+            Arc::make_mut(&mut state.models).orchestrator = None;
+        }
         defaults.1 = model.to_owned();
         Ok(())
     }

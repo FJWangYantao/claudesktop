@@ -289,6 +289,58 @@ fn goal_review_retains_early_checks_and_marks_them_stale_after_file_changes() {
 }
 
 #[test]
+fn direct_model_pick_does_not_adopt_new_default_orchestration() {
+    let (url, requests) = serve(vec![happy_stream("直接回答")]);
+    let mut config = goal_config(url, empty_dir());
+    let h = Harness::configured(config.clone());
+    let sid = h.start();
+    let unused = model_route("http://127.0.0.1:1/v1".into(), "unused", Protocol::OpenAiCompat);
+    config.orchestrator = Some(OrchestratorConfig { planner: unused.clone(), executor: unused });
+    h.kernel.set_default_models(&config);
+    h.kernel.set_model(&sid, "direct").unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("你好")).unwrap();
+    h.wait("direct turn", |event| matches!(event, KernelEvent::TurnEnded { .. }));
+    assert_eq!(body(&requests, 0)["model"], "direct");
+}
+
+#[test]
+fn composer_executor_switch_routes_only_the_selected_session() {
+    let (plan_url, plans) = serve(vec![happy_stream("计划"), happy_stream("计划")]);
+    let (old_url, old_requests) = serve(vec![happy_stream("原执行模型")]);
+    let (new_url, new_requests) = serve(vec![happy_stream("新执行模型")]);
+    let mut config = goal_config("http://127.0.0.1:1/v1".into(), empty_dir());
+    config.orchestrator = Some(OrchestratorConfig {
+        planner: model_route(plan_url, "planner", Protocol::OpenAiCompat),
+        executor: model_route(old_url, "old", Protocol::OpenAiCompat),
+    });
+    let h = Harness::configured(config);
+    let first = h.start();
+    h.kernel.new_session(2, SessionSpec::default()).unwrap();
+    let second = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|r| match &r.event {
+            KernelEvent::Started { token: 2, session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    h.kernel
+        .set_session_executor(&first, model_route(new_url, "gpt-5.1", Protocol::OpenAiCompat))
+        .unwrap();
+    h.kernel.set_thinking(&first, Some("high")).unwrap();
+    h.kernel.send_prompt(&first, UserPrompt::text("你好")).unwrap();
+    h.wait("switched session", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+    h.kernel.send_prompt(&second, UserPrompt::text("你好")).unwrap();
+    wait_second_body(&old_requests, 1);
+    assert_eq!(body(&new_requests, 0)["model"], "gpt-5.1");
+    assert_eq!(body(&new_requests, 0)["reasoning_effort"], "high");
+    assert_eq!(body(&old_requests, 0)["model"], "old");
+    assert_eq!(body(&plans, 1)["model"], "planner");
+}
+
+#[test]
 fn orchestrator_routes_ordinary_turns_between_different_protocols() {
     let (plan_url, plan_requests) = serve(vec![happy_stream("用一句话回答")]);
     let (exec_url, exec_requests) = serve(vec![Reply::Sse {

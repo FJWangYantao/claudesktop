@@ -451,6 +451,7 @@ impl Session {
     pub fn detach_kernel(&mut self, kernel: Option<&Arc<dyn Kernel>>) {
         self.builtin_profile = None;
         self.builtin_executor = None;
+        self.pending_executor = None;
         self.flush_stream();
         self.pending_steers.clear();
         self.live_think = None;
@@ -607,9 +608,12 @@ impl Session {
                     self.note("agent 不支持续接：已新开会话，agent 看不到之前的上下文");
                 }
                 if let Some(model) = model {
-                    // provider/family/name → 只留最后一段，顶栏空间有限
-                    self.model_label =
-                        model.rsplit('/').next().unwrap_or(&model).to_string().into();
+                    // 自研菜单按完整 ID 勾选，ACP 保留原有短标签。
+                    self.model_label = if self.kernel == KernelChoice::Builtin {
+                        model.into()
+                    } else {
+                        model.rsplit('/').next().unwrap_or(&model).to_string().into()
+                    };
                 }
                 // ACP agent 上报空表时也要照办：它没有权限模式，别留着自研那三个
                 if !modes.is_empty() || matches!(self.kernel, KernelChoice::Acp(_)) {
@@ -635,7 +639,10 @@ impl Session {
                     (self.pending_model.take(), kernel, self.acp_id.clone())
                 {
                     match kernel.set_model(&id, &model) {
-                        Ok(()) => self.model_label = model.into(),
+                        Ok(()) => {
+                            self.builtin_executor = None;
+                            self.model_label = model.into();
+                        }
                         Err(err) => self.note(format!("切换模型失败：{err}")),
                     }
                 }

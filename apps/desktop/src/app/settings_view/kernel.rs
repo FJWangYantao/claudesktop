@@ -2,6 +2,54 @@
 
 use super::*;
 
+fn subagent_model_menu(
+    app: &ChatApp,
+    handle: &Entity<ChatApp>,
+    popover: &Entity<PopoverState>,
+) -> MenuList {
+    let f = &app.settings_form;
+    let current = f.subagent_model.as_str();
+    let mut menu = MenuList::new("subagent-model-list", handle, popover)
+        .without_shortcuts()
+        .scroll_with_bar(rems(20.))
+        .header(ChatApp::text_input(&f.model_menu_search))
+        .pick(
+            menu_text_item("inherit-subagent-model", "跟随主会话", current.is_empty()),
+            |this, cx| {
+                this.settings_form.subagent_model.clear();
+                cx.notify();
+            },
+        );
+    let query = f.model_menu_query.trim();
+    let mut options = model_options(&f.profiles, Some(f.active), query)
+        .into_iter()
+        .map(|(_, model)| model)
+        .collect::<Vec<_>>();
+    if !current.is_empty()
+        && current.to_lowercase().contains(&query.to_lowercase())
+        && !options.contains(&current)
+    {
+        options.insert(0, current);
+    }
+    let custom = !query.is_empty() && !options.contains(&query);
+    if custom {
+        options.push(query);
+    }
+    for (i, model) in options.into_iter().enumerate() {
+        let picked = model.to_owned();
+        let label =
+            if custom && model == query { format!("使用「{model}」") } else { picked.clone() };
+        menu = menu.pick(
+            menu_text_item(("subagent-model", i), label, model == current),
+            move |this, cx| {
+                this.settings_form.subagent_model = picked.clone();
+                cx.notify();
+            },
+        );
+    }
+    menu
+}
+
 impl ChatApp {
     /// 「内核与模型」拆页后的「内核」：本机内核清单 + 自研内核的选项（自动模式、运行参数）。
     pub(super) fn render_kernel_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -32,9 +80,23 @@ impl ChatApp {
                         ),
                         setting_row(
                             "子任务模型",
-                            div()
-                                .w(rems(20.))
-                                .child(Input::new(&f.subagent_model).small().cleanable(true)),
+                            div().h_flex().min_w_0().max_w(rems(20.)).child(menu_popover(
+                                "subagent-model-menu",
+                                Anchor::BottomLeft,
+                                rems(20.),
+                                &cx.entity(),
+                                &self.menu_focus,
+                                MenuChip::new(
+                                    IconAll::Bot,
+                                    if f.subagent_model.is_empty() {
+                                        "跟随主会话".to_owned()
+                                    } else {
+                                        f.subagent_model.clone()
+                                    },
+                                )
+                                .shrink(),
+                                subagent_model_menu,
+                            )),
                         ),
                         setting_row(
                             "子任务并发上限",

@@ -64,7 +64,7 @@ impl ChatApp {
             let builtin = s.kernel == KernelChoice::Builtin;
             Card {
                 gauge: gauge.clone(),
-                model: s.model_label.clone(),
+                model: self.composer_model(s).1.to_owned().into(),
                 breakdown: s.context_breakdown.clone(),
                 files_open: s.context_files_open,
                 cache_hit: s.cache_hit,

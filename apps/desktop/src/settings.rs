@@ -735,6 +735,18 @@ pub struct OrchestratorSettings {
 }
 
 impl OrchestratorModel {
+    pub(crate) fn route(&self, settings: &Settings) -> Option<ModelRoute> {
+        let (profile, model) = self.resolve(&settings.builtin)?;
+        let mut provider = profile.provider_config();
+        provider.model = model.to_owned();
+        provider.gateway = settings.gateway();
+        Some(ModelRoute {
+            provider,
+            context_window: profile.context_window(model),
+            max_output: profile.output_limit(model),
+        })
+    }
+
     pub(crate) fn resolve<'a>(
         &'a self,
         builtin: &'a BuiltinSettings,
@@ -1448,18 +1460,10 @@ impl Settings {
             return Ok(None);
         }
         let route = |choice: &Option<OrchestratorModel>, role| {
-            let (profile, model) = choice
+            choice
                 .as_ref()
-                .and_then(|choice| choice.resolve(&self.builtin))
-                .ok_or_else(|| anyhow::anyhow!("请为编排选定可用的{role}"))?;
-            let mut provider = profile.provider_config();
-            provider.model = model.to_owned();
-            provider.gateway = self.gateway();
-            Ok::<_, anyhow::Error>(ModelRoute {
-                provider,
-                context_window: profile.context_window(model),
-                max_output: profile.output_limit(model),
-            })
+                .and_then(|choice| choice.route(self))
+                .ok_or_else(|| anyhow::anyhow!("请为编排选定可用的{role}"))
         };
         Ok(Some(OrchestratorConfig {
             planner: route(&self.orchestrator.planner, "主模型")?,

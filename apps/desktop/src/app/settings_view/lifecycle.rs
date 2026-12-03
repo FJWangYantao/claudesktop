@@ -82,9 +82,7 @@ impl ChatApp {
         self.settings_form
             .suggest_model
             .update(cx, |state, cx| state.set_value(s.suggest_model.clone(), window, cx));
-        self.settings_form
-            .subagent_model
-            .update(cx, |state, cx| state.set_value(s.subagent_model.clone(), window, cx));
+        self.settings_form.subagent_model = s.subagent_model.trim().to_owned();
         self.settings_form.subagent_concurrency.update(cx, |state, cx| {
             state.set_value(s.subagent_concurrency.to_string(), window, cx);
         });

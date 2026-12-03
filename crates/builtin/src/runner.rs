@@ -391,7 +391,6 @@ fn run_steps_with_goal(
     let mut repeated_reviews = 0;
     let mut goal_waiting = false;
     let config = executor.map_or(&models.provider_config, |route| &route.executor.provider);
-    let thinking = thinking.filter(|_| executor.is_none());
     // 覆盖了档位 / 输出上限时造的 provider，按 (模型, 输出上限, 档位) 缓存（一轮里一般只造一次）
     #[allow(clippy::type_complexity)]
     let mut turn_provider: Option<(

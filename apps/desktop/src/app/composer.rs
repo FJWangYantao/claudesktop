@@ -1959,13 +1959,9 @@ fn branch_menu_items(
 
 /// 会话当前模型的档位表：能选哪些档、字段怎么发，都以它为准
 pub(crate) fn session_thinking_spec(app: &ChatApp) -> claudesktop_builtin::ThinkingSpec {
-    let profile = app.model_profile(app.session());
+    let (profile, model) = app.composer_model(app.session());
     // 内核还没报模型（刚建、没连上）时按档案的模型查，别先显示成认不出的「默认 / 兜底」
-    let model = if app.session().model_label == crate::session::UNKNOWN_MODEL {
-        profile.model.as_str()
-    } else {
-        app.session().model_label.as_ref()
-    };
+    let model = if model == crate::session::UNKNOWN_MODEL { profile.model.as_str() } else { model };
     claudesktop_builtin::thinking_spec(profile.protocol, model)
 }
 
