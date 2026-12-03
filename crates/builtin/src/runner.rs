@@ -343,6 +343,7 @@ fn run_steps_with_goal(
     // 上一步刚压缩过（不连着压两次）/ 这一轮已经因为超限报错压缩过（只压一次）
     let mut just_compacted = false;
     let mut overflow_compacted = false;
+    let mut retrying_empty_length = false;
     // 连着几步的回复被输出上限截断（中间只要有一整步正常就清零）
     let mut truncated_steps: u32 = 0;
     // 连着几步没对用户说话 / 连着几步工具调用全失败（只给主会话的 Code 会话提醒，见下）
@@ -391,6 +392,7 @@ fn run_steps_with_goal(
     let mut repeated_reviews = 0;
     let mut goal_waiting = false;
     let config = executor.map_or(&models.provider_config, |route| &route.executor.provider);
+    let mut request_thinking = thinking;
     // 覆盖了档位 / 输出上限时造的 provider，按 (模型, 输出上限, 档位) 缓存（一轮里一般只造一次）
     #[allow(clippy::type_complexity)]
     let mut turn_provider: Option<(
@@ -469,8 +471,21 @@ fn run_steps_with_goal(
             .as_ref()
             .map_or(session_model.as_str(), |route| route.execution_model())
             .to_owned();
+        if retrying_empty_length
+            && let Some(system) = messages.iter_mut().rfind(|message| message.role == "system")
+        {
+            system.append_text(
+                "\n\nThe previous request exhausted its output budget before returning an answer. \
+                 Keep reasoning brief. Use existing tool results and return the next small tool \
+                 call or a concise answer with the work completed and anything still pending.",
+            );
+        }
         if let Some(guidance) = guidance.as_deref() {
-            if let Some(message) = messages.iter_mut().rfind(|m| m.is_user_turn()) {
+            if let Some(message) =
+                messages.last_mut().filter(|m| m.role == "user" || m.role == "tool")
+            {
+                message.append_text(guidance);
+            } else if let Some(message) = messages.iter_mut().rfind(|m| m.is_user_turn()) {
                 message.append_text(guidance);
             }
             messages.insert(
@@ -591,55 +606,153 @@ fn run_steps_with_goal(
             (None, _) => None,
         };
         // 没动档位也没动上限：直接用内核常驻的 provider，不重复造连接
-        let override_needed = thinking.is_some() || out_tokens != explicit;
+        let override_needed = request_thinking.is_some() || out_tokens != explicit;
         // 按 (模型, 输出上限, 档位) 缓存：同一轮里一般只造一次，连接接着用
         if override_needed
-            && turn_provider
-                .as_ref()
-                .is_none_or(|(m, n, t, _)| *m != model || *n != out_tokens || *t != thinking)
+            && turn_provider.as_ref().is_none_or(|(m, n, t, _)| {
+                *m != model || *n != out_tokens || *t != request_thinking
+            })
         {
             let mut config = config.clone();
             config.model = model.clone();
             config.params.max_tokens = out_tokens;
             // 会话级档位覆盖档案里的那份（工具循环中途开 / 关思考会让 Anthropic 400，
             // 所以按轮取一次，见上面 `thinking` 的来源）
-            if let Some(level) = thinking {
+            if let Some(level) = request_thinking {
                 config.params.thinking = Some(level);
             }
-            turn_provider = Some((model.clone(), out_tokens, thinking, make_provider(&config)));
+            turn_provider =
+                Some((model.clone(), out_tokens, request_thinking, make_provider(&config)));
         }
         let provider: &dyn ChatProvider = if override_needed {
             turn_provider.as_ref().map(|(_, _, _, p)| p.as_ref()).expect("刚造好")
         } else {
             executor.map_or(models.provider.as_ref(), |route| route.provider.as_ref())
         };
-        let result = provider.stream_chat(&model, &messages, &specs, &stopped, &mut |event| {
-            if stopped() {
-                return;
-            }
-            match event {
-                StreamEvent::Text(t) => {
-                    text.push_str(&t);
-                    if objective.is_none() {
-                        inner.emit(Some(session), KernelEvent::AgentMessageChunk { text: t });
+        let mut saw_reasoning = false;
+        let mut result = Err(anyhow::anyhow!("未发起请求"));
+        for stream_attempt in 0..=crate::provider::BACKOFF_MS.len() {
+            text.clear();
+            saw_reasoning = false;
+            let mut emitted_text = false;
+            result = provider.stream_chat(&model, &messages, &specs, &stopped, &mut |event| {
+                if stopped() {
+                    return;
+                }
+                match event {
+                    StreamEvent::Text(t) => {
+                        if objective.is_none() && !t.is_empty() {
+                            emitted_text = true;
+                            inner.emit(
+                                Some(session),
+                                KernelEvent::AgentMessageChunk { text: t.clone() },
+                            );
+                        }
+                        text.push_str(&t);
                     }
+                    StreamEvent::Reasoning(t) => {
+                        saw_reasoning = true;
+                        inner.emit(Some(session), KernelEvent::AgentThoughtChunk { text: t })
+                    }
+                    StreamEvent::Retrying { status, attempt, delay_ms, reason } => inner.emit(
+                        Some(session),
+                        KernelEvent::Retrying { status, attempt, delay_ms, reason },
+                    ),
                 }
-                StreamEvent::Reasoning(t) => {
-                    inner.emit(Some(session), KernelEvent::AgentThoughtChunk { text: t })
-                }
-                StreamEvent::Retrying { status, attempt, delay_ms, reason } => inner.emit(
-                    Some(session),
-                    KernelEvent::Retrying { status, attempt, delay_ms, reason },
-                ),
+            });
+            if stopped() {
+                break;
             }
-        });
+            if let Err(err) = &result {
+                let reason = format!("{err:#}");
+                if !emitted_text
+                    && stream_attempt < crate::provider::BACKOFF_MS.len()
+                    && crate::provider::is_transient_stream_error(&reason)
+                {
+                    let delay_ms = crate::provider::BACKOFF_MS[stream_attempt];
+                    inner.emit(
+                        Some(session),
+                        KernelEvent::Retrying {
+                            status: 0,
+                            attempt: stream_attempt + 1,
+                            delay_ms,
+                            reason,
+                        },
+                    );
+                    if !crate::provider::sleep_with_stop(delay_ms, &stopped) {
+                        return Steps::Stopped;
+                    }
+                    continue;
+                }
+            }
+            break;
+        }
         if stopped() {
             return Steps::Stopped;
         }
+        let result = result.map_err(|err| format!("{err:#}"));
+        // 界面按请求刷新上下文；端点只报输出时，按实际发出的消息估算输入。
+        // 只有完整用量才能作为自动压缩的测量基准。
+        let measured_tokens =
+            result.as_ref().ok().and_then(|outcome| outcome.usage).map_or(0, |u| {
+                let measured = if u.input_tokens > 0 {
+                    u.input_tokens.saturating_add(u.output_tokens)
+                } else {
+                    0
+                };
+                let context = if measured > 0 {
+                    measured
+                } else {
+                    compact::estimate_tokens(&messages).saturating_add(u.output_tokens)
+                };
+                // 子会话的上下文归主会话的看板，不往主会话推五类拆分；它自己的面板只有总量
+                if !child {
+                    let breakdown =
+                        inner.context_breakdown(session, &messages, tools_tokens, context);
+                    inner.emit(Some(session), KernelEvent::ContextBreakdownUpdated { breakdown });
+                }
+                inner.report_usage(session, u, context);
+                measured
+            });
+        // 有的网关把推理用尽额度的空回复作为 SSE 错误返回，原生协议则以 length 收尾。
+        let empty_limit = match &result {
+            Ok(outcome) => {
+                outcome.finish_reason.as_deref() == Some("length") && outcome.tool_calls.is_empty()
+            }
+            Err(message) => {
+                message.contains("empty reply")
+                    && message.contains("whole output spent on reasoning")
+            }
+        };
+        if empty_limit && text.trim().is_empty() {
+            if retrying_empty_length || *remaining == 0 {
+                let reason = result.err().unwrap_or_else(|| "finish_reason = length".into());
+                return Steps::Failed(format!("模型用尽输出额度，未返回正文或工具调用。{reason}"));
+            }
+            retrying_empty_length = true;
+            // 默认档也可能在推理，网关的明确错误或思考流能证实这一点。
+            // 只降低已开启的思考；Anthropic 工具链中途切开关会破坏签名块配对。
+            let spec = thinking_spec(config.protocol, &model);
+            let configured =
+                thinking.or(config.params.thinking).and_then(|level| spec.resolve(level));
+            if spec.is_known()
+                && let Some(low) = spec.resolve(ThinkingLevel::Low).filter(|level| !level.is_off())
+                && configured
+                    .map_or(result.is_err() || saw_reasoning || !spec.can_disable(), |level| {
+                        level > low
+                    })
+            {
+                request_thinking = Some(low);
+            }
+            inner.emit(
+                Some(session),
+                KernelEvent::Notice("模型用尽输出额度，正在从当前步骤重试一次。".into()),
+            );
+            continue;
+        }
         let outcome = match result {
             Ok(outcome) => outcome,
-            Err(err) => {
-                let mut message = format!("{err:#}");
+            Err(mut message) => {
                 // 超出上下文：压缩一次再重发这一步
                 if !overflow_compacted && claudesktop_core::is_context_overflow(&message) {
                     overflow_compacted = true;
@@ -671,24 +784,8 @@ fn run_steps_with_goal(
                 return Steps::Failed(message);
             }
         };
-        // 界面按请求刷新上下文；端点只报输出时，按实际发出的消息估算输入。
-        // 只有完整用量才能作为自动压缩的测量基准。
-        let measured_tokens = outcome.usage.map_or(0, |u| {
-            let measured =
-                if u.input_tokens > 0 { u.input_tokens.saturating_add(u.output_tokens) } else { 0 };
-            let context = if measured > 0 {
-                measured
-            } else {
-                compact::estimate_tokens(&messages).saturating_add(u.output_tokens)
-            };
-            // 子会话的上下文归主会话的看板，不往主会话推五类拆分；它自己的面板只有总量
-            if !child {
-                let breakdown = inner.context_breakdown(session, &messages, tools_tokens, context);
-                inner.emit(Some(session), KernelEvent::ContextBreakdownUpdated { breakdown });
-            }
-            inner.report_usage(session, u, context);
-            measured
-        });
+        retrying_empty_length = false;
+        request_thinking = thinking;
         if objective.is_some() && !outcome.tool_calls.is_empty() && !text.is_empty() {
             inner.emit(Some(session), KernelEvent::AgentMessageChunk { text: text.clone() });
         }

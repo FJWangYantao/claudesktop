@@ -23,13 +23,27 @@ impl Inner {
                 state.pending_subagents.retain(|item| !item.belongs_to(&origin));
                 origin.store(true, Ordering::SeqCst);
             }
-            let goal = GoalProgress {
+            let mut goal = GoalProgress {
                 id: format!("{session}-{}-{}", state.turns, claudesktop_core::memory::now_ms()),
                 objective,
                 remaining: self.max_steps,
                 child_tasks: Vec::new(),
                 waiting_background: false,
             };
+            for item in &mut state.pending_subagents {
+                item.set_origin(flag.clone());
+                if let Some((_, call_id)) = subagent::split_id(item.round_id()) {
+                    let call_id = call_id.to_owned();
+                    if let Some(run) = state.subagents.get_mut(&call_id)
+                        && run.running
+                    {
+                        run.origin = Some(flag.clone());
+                    }
+                    if !goal.child_tasks.iter().any(|id| id == &call_id) {
+                        goal.child_tasks.push(call_id);
+                    }
+                }
+            }
             state.active_goal = Some(flag.clone());
             state.goal_progress = Some(goal.clone());
             state.goal_evidence = Default::default();
@@ -106,7 +120,9 @@ impl Inner {
         state.active_goal = None;
         state.goal_progress = None;
         state.goal_evidence = Default::default();
-        state.pending_subagents.retain(|item| !item.belongs_to(flag));
+        if flag.load(Ordering::SeqCst) {
+            state.pending_subagents.retain(|item| !item.belongs_to(flag));
+        }
         drop(sessions);
         bgtasks::forget_followups(self.kernel_id, session, Some(flag));
         self.emit(Some(session), KernelEvent::GoalChanged { goal: None });

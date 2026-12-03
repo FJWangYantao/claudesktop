@@ -145,6 +145,14 @@ impl PendingReport {
     pub fn is_round(&self, round: &Arc<ChildRound>) -> bool {
         Arc::ptr_eq(&self.round, round)
     }
+
+    pub fn set_origin(&mut self, origin: Arc<AtomicBool>) {
+        self.origin = origin;
+    }
+
+    pub fn round_id(&self) -> &str {
+        &self.round.id
+    }
 }
 
 pub(super) struct Resume {
@@ -191,10 +199,17 @@ impl super::Inner {
             {
                 return;
             }
-            let Some((ready, pending)) = PendingReport::partition_ready(&state.pending_subagents)
-            else {
-                return;
+            let parked_goal = state.waiting_goal.as_ref().map(|(origin, _)| origin);
+            let eligible = |item: &PendingReport| {
+                item.ready()
+                    && parked_goal
+                        .is_none_or(|goal| Arc::ptr_eq(goal, flag) || !item.belongs_to(goal))
             };
+            if !state.pending_subagents.iter().any(eligible) {
+                return;
+            }
+            let (ready, pending): (Vec<_>, Vec<_>) =
+                state.pending_subagents.iter().cloned().partition(eligible);
             let event = Resume::new(&ready, &pending).event();
             let KernelEvent::SubagentResumed { context, .. } = &event else { unreachable!() };
             state.history.push(super::ChatMessage::new("user", context.clone()));
@@ -808,7 +823,7 @@ pub fn spec(agents: &[AgentDef]) -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "description": { "type": "string", "description": "A short (3-5 word) label for the task, shown to the user" },
+                    "description": { "type": "string", "description": "A concise, distinct label for this task shown in the sidebar (4-10 CJK chars or 2-5 English words; avoid repeating shared prefixes across parallel tasks)" },
                     "prompt": { "type": "string", "description": "The full task for the subagent" },
                     "subagent_type": { "type": "string", "enum": names, "description": format!("Which agent to use (default: {GENERAL})") },
                     "todo_id": { "type": "string", "description": "Optional ID of an existing todo_write item this subagent is helping with. The report will appear on that item. Verify it before completing the item." },

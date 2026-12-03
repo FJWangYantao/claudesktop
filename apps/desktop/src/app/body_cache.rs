@@ -223,12 +223,22 @@ impl Render for AgentBodyView {
             BodyKind::Think => (chat::think_markdown_style(), TEXT_SMALL, Some(INK_SOFT)),
             BodyKind::Compaction => (chat::markdown_style(), TEXT_BODY, Some(INK)),
         };
+        let link_app = self.app.clone();
         let mut view = TextView::new(&self.text_state)
             .style(style)
             .markdown_extensions(math::extensions())
             .text_size(size)
             .line_height(LEADING)
-            .when_some(color, |view, color| view.text_color(rgb(color)));
+            .when_some(color, |view, color| view.text_color(rgb(color)))
+            .on_link_click(move |url, event, window, cx| {
+                if !super::right_panel::link_click_activates(event) {
+                    return;
+                }
+                let url = url.to_string();
+                let _ = link_app.update(cx, |this, cx| {
+                    this.open_markdown_link(&url, None, window, cx);
+                });
+            });
         if let Some(copy) = self.copy {
             let src = self.key.src;
             let app = self.app.clone();

@@ -566,8 +566,7 @@ impl ChatApp {
                 | PaneKind::Diff
                 | PaneKind::Plan
                 | PaneKind::Subagent
-        ) && !self.right_panel.open
-        {
+        ) {
             self.right_panel.open = true;
             self.sync_right_dock(window, cx);
         }

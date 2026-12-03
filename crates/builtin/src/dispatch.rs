@@ -1586,6 +1586,23 @@ impl Inner {
                     }
                     state.pending_steer.push_back(claudesktop_core::UserPrompt::text(prompt));
                     let queued = state.pending_steer.len();
+                    let parent = sessions.get_mut(session).unwrap();
+                    let run = parent.subagents.get_mut(&call).unwrap();
+                    run.origin = Some(parent_flag.clone());
+                    if let Some(round) = run.round.clone() {
+                        if let Some(existing) =
+                            parent.pending_subagents.iter_mut().find(|item| item.is_round(&round))
+                        {
+                            existing.set_origin(parent_flag.clone());
+                        } else {
+                            parent
+                                .pending_subagents
+                                .push(subagent::PendingReport::new(round, parent_flag.clone()));
+                        }
+                    }
+                    drop(sessions);
+                    drop(_events);
+                    self.track_goal_child(session, parent_flag, &call);
                     return ToolOutput::ok(
                         format!(
                             "Queued mid-run instruction for running subagent `{child}` (pending steers: {queued}). \

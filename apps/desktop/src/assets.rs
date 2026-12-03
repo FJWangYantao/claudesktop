@@ -94,7 +94,7 @@ pub fn sidebar_icon_path(id: &str) -> Option<&'static str> {
 }
 
 /// 子代理像素动物怪兽物种数（每种 4 帧：0=待机 / 1=跳跃 / 2=等待 / 3=庆祝）。
-pub const SUBAGENT_SPECIES: usize = 8;
+pub const SUBAGENT_SPECIES: usize = 24;
 pub const SUBAGENT_FRAMES: usize = 4;
 
 const SUBAGENT_SPRITES: &[(&str, &[u8])] = &[
@@ -130,19 +130,84 @@ const SUBAGENT_SPRITES: &[(&str, &[u8])] = &[
     ("subagents/dragon-1.png", include_bytes!("../assets/subagents/dragon-1.png")),
     ("subagents/dragon-2.png", include_bytes!("../assets/subagents/dragon-2.png")),
     ("subagents/dragon-3.png", include_bytes!("../assets/subagents/dragon-3.png")),
+    ("subagents/sheep-0.png", include_bytes!("../assets/subagents/sheep-0.png")),
+    ("subagents/sheep-1.png", include_bytes!("../assets/subagents/sheep-1.png")),
+    ("subagents/sheep-2.png", include_bytes!("../assets/subagents/sheep-2.png")),
+    ("subagents/sheep-3.png", include_bytes!("../assets/subagents/sheep-3.png")),
+    ("subagents/firefox-0.png", include_bytes!("../assets/subagents/firefox-0.png")),
+    ("subagents/firefox-1.png", include_bytes!("../assets/subagents/firefox-1.png")),
+    ("subagents/firefox-2.png", include_bytes!("../assets/subagents/firefox-2.png")),
+    ("subagents/firefox-3.png", include_bytes!("../assets/subagents/firefox-3.png")),
+    ("subagents/sparkcat-0.png", include_bytes!("../assets/subagents/sparkcat-0.png")),
+    ("subagents/sparkcat-1.png", include_bytes!("../assets/subagents/sparkcat-1.png")),
+    ("subagents/sparkcat-2.png", include_bytes!("../assets/subagents/sparkcat-2.png")),
+    ("subagents/sparkcat-3.png", include_bytes!("../assets/subagents/sparkcat-3.png")),
+    ("subagents/turtle-0.png", include_bytes!("../assets/subagents/turtle-0.png")),
+    ("subagents/turtle-1.png", include_bytes!("../assets/subagents/turtle-1.png")),
+    ("subagents/turtle-2.png", include_bytes!("../assets/subagents/turtle-2.png")),
+    ("subagents/turtle-3.png", include_bytes!("../assets/subagents/turtle-3.png")),
+    ("subagents/otter-0.png", include_bytes!("../assets/subagents/otter-0.png")),
+    ("subagents/otter-1.png", include_bytes!("../assets/subagents/otter-1.png")),
+    ("subagents/otter-2.png", include_bytes!("../assets/subagents/otter-2.png")),
+    ("subagents/otter-3.png", include_bytes!("../assets/subagents/otter-3.png")),
+    ("subagents/bat-0.png", include_bytes!("../assets/subagents/bat-0.png")),
+    ("subagents/bat-1.png", include_bytes!("../assets/subagents/bat-1.png")),
+    ("subagents/bat-2.png", include_bytes!("../assets/subagents/bat-2.png")),
+    ("subagents/bat-3.png", include_bytes!("../assets/subagents/bat-3.png")),
+    ("subagents/hedgehog-0.png", include_bytes!("../assets/subagents/hedgehog-0.png")),
+    ("subagents/hedgehog-1.png", include_bytes!("../assets/subagents/hedgehog-1.png")),
+    ("subagents/hedgehog-2.png", include_bytes!("../assets/subagents/hedgehog-2.png")),
+    ("subagents/hedgehog-3.png", include_bytes!("../assets/subagents/hedgehog-3.png")),
+    ("subagents/bunny-0.png", include_bytes!("../assets/subagents/bunny-0.png")),
+    ("subagents/bunny-1.png", include_bytes!("../assets/subagents/bunny-1.png")),
+    ("subagents/bunny-2.png", include_bytes!("../assets/subagents/bunny-2.png")),
+    ("subagents/bunny-3.png", include_bytes!("../assets/subagents/bunny-3.png")),
+    ("subagents/panda-0.png", include_bytes!("../assets/subagents/panda-0.png")),
+    ("subagents/panda-1.png", include_bytes!("../assets/subagents/panda-1.png")),
+    ("subagents/panda-2.png", include_bytes!("../assets/subagents/panda-2.png")),
+    ("subagents/panda-3.png", include_bytes!("../assets/subagents/panda-3.png")),
+    ("subagents/shiba-0.png", include_bytes!("../assets/subagents/shiba-0.png")),
+    ("subagents/shiba-1.png", include_bytes!("../assets/subagents/shiba-1.png")),
+    ("subagents/shiba-2.png", include_bytes!("../assets/subagents/shiba-2.png")),
+    ("subagents/shiba-3.png", include_bytes!("../assets/subagents/shiba-3.png")),
+    ("subagents/capybara-0.png", include_bytes!("../assets/subagents/capybara-0.png")),
+    ("subagents/capybara-1.png", include_bytes!("../assets/subagents/capybara-1.png")),
+    ("subagents/capybara-2.png", include_bytes!("../assets/subagents/capybara-2.png")),
+    ("subagents/capybara-3.png", include_bytes!("../assets/subagents/capybara-3.png")),
+    ("subagents/duck-0.png", include_bytes!("../assets/subagents/duck-0.png")),
+    ("subagents/duck-1.png", include_bytes!("../assets/subagents/duck-1.png")),
+    ("subagents/duck-2.png", include_bytes!("../assets/subagents/duck-2.png")),
+    ("subagents/duck-3.png", include_bytes!("../assets/subagents/duck-3.png")),
+    ("subagents/hamster-0.png", include_bytes!("../assets/subagents/hamster-0.png")),
+    ("subagents/hamster-1.png", include_bytes!("../assets/subagents/hamster-1.png")),
+    ("subagents/hamster-2.png", include_bytes!("../assets/subagents/hamster-2.png")),
+    ("subagents/hamster-3.png", include_bytes!("../assets/subagents/hamster-3.png")),
+    ("subagents/seal-0.png", include_bytes!("../assets/subagents/seal-0.png")),
+    ("subagents/seal-1.png", include_bytes!("../assets/subagents/seal-1.png")),
+    ("subagents/seal-2.png", include_bytes!("../assets/subagents/seal-2.png")),
+    ("subagents/seal-3.png", include_bytes!("../assets/subagents/seal-3.png")),
+    ("subagents/bee-0.png", include_bytes!("../assets/subagents/bee-0.png")),
+    ("subagents/bee-1.png", include_bytes!("../assets/subagents/bee-1.png")),
+    ("subagents/bee-2.png", include_bytes!("../assets/subagents/bee-2.png")),
+    ("subagents/bee-3.png", include_bytes!("../assets/subagents/bee-3.png")),
+    ("subagents/whale-0.png", include_bytes!("../assets/subagents/whale-0.png")),
+    ("subagents/whale-1.png", include_bytes!("../assets/subagents/whale-1.png")),
+    ("subagents/whale-2.png", include_bytes!("../assets/subagents/whale-2.png")),
+    ("subagents/whale-3.png", include_bytes!("../assets/subagents/whale-3.png")),
 ];
 
 fn subagent_sprite_index(species: usize, frame: usize) -> usize {
     (species % SUBAGENT_SPECIES) * SUBAGENT_FRAMES + (frame % SUBAGENT_FRAMES)
 }
 
-/// 同步预解码 32 张 64×64 像素小怪兽帧（约 512 KiB），避免 `img(path)` 异步解码在切帧时闪烁空白。
+/// 按槽位懒解码 24 只 × 4 帧（64×64 像素小怪兽），切换帧零延迟且仅解码实际用到的角色。
 pub fn subagent_sprite_image(species: usize, frame: usize) -> Arc<gpui_kit::RenderImage> {
-    static DECODED: OnceLock<Vec<Arc<gpui_kit::RenderImage>>> = OnceLock::new();
-    let cache = DECODED.get_or_init(|| {
-        SUBAGENT_SPRITES.iter().map(|(path, bytes)| decode_sprite(path, bytes)).collect()
-    });
-    Arc::clone(&cache[subagent_sprite_index(species, frame)])
+    const TOTAL: usize = SUBAGENT_SPECIES * SUBAGENT_FRAMES;
+    static DECODED: [OnceLock<Arc<gpui_kit::RenderImage>>; TOTAL] =
+        [const { OnceLock::new() }; TOTAL];
+    let idx = subagent_sprite_index(species, frame);
+    let (path, bytes) = SUBAGENT_SPRITES[idx];
+    Arc::clone(DECODED[idx].get_or_init(|| decode_sprite(path, bytes)))
 }
 
 fn decode_sprite(path: &str, bytes: &[u8]) -> Arc<gpui_kit::RenderImage> {

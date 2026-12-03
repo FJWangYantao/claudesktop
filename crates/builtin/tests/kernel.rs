@@ -4822,6 +4822,104 @@ fn chat_parallel_dispatch_checks_the_same_tool_allowlist() {
     kernel.shutdown();
 }
 
+fn reasoning_budget_error() -> Reply {
+    let message = "Command Code Plan: an empty reply (the model answered nothing; try again) — \
+        cut at its length, the whole output spent on reasoning (the request's limit was 32768 \
+        tokens: raise max_tokens in the agent, or ask for less reasoning)";
+    let error = serde_json::json!({"type":"error", "error":{"message":message}});
+    Reply::Sse { lines: vec![format!("data: {error}")], gap_ms: 0 }
+}
+
+#[test]
+fn subagent_empty_output_limit_retries_only_the_current_step() {
+    let (base, arrivals) = serve_routed(
+        vec![dispatch_task("task-limit"), happy_stream("已派出"), happy_stream("收到报告")],
+        vec![
+            quiet_tool_call("read-first", "read_file", serde_json::json!({"path":"absent.txt"})),
+            reasoning_budget_error(),
+            happy_stream("样本文件缺失"),
+        ],
+    );
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    h.resume_subagents_until_end(&sid, 1);
+    let requests = child_requests(&arrivals);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        h.count(|e| matches!(e, KernelEvent::ToolCallStarted { id, .. } if id == "read-first")),
+        1
+    );
+    assert_eq!(task_result(&requests[1], "read-first"), task_result(&requests[2], "read-first"));
+    assert!(!system_text(&requests[1]).contains("Keep reasoning brief"));
+    assert!(system_text(&requests[2]).contains("Keep reasoning brief"));
+    let data = resume_data(&last_main_request(&arrivals));
+    assert_eq!(data["results"][0]["report"], "样本文件缺失");
+    h.kernel.shutdown();
+}
+
+#[test]
+fn gateway_empty_output_limit_sets_low_effort_on_default_deepseek_retry() {
+    let (base_url, bodies) = serve(vec![reasoning_budget_error(), reasoning_budget_error()]);
+    let h = Harness::with_config(
+        ProviderConfig {
+            protocol: Protocol::Anthropic,
+            model: "commandcode-plan/deepseek/deepseek-v4.1-flash-fast".into(),
+            base_url,
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        },
+        empty_dir(),
+    );
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    h.wait(
+        "gateway limit",
+        |e| matches!(e, KernelEvent::PromptFailed { message } if message.contains("32768")),
+    );
+    let first = body(&bodies, 0);
+    let retry = body(&bodies, 1);
+    assert!(first.get("output_config").is_none());
+    assert_eq!(retry["output_config"]["effort"], "low");
+    assert_eq!(retry["max_tokens"], first["max_tokens"]);
+    assert_eq!(retry["messages"], first["messages"]);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn empty_output_limit_reduces_effort_once_and_preserves_the_session_setting() {
+    let empty = || Reply::Sse {
+        lines: vec![delta("reasoning_content", "思考"), finish("length"), "data: [DONE]".into()],
+        gap_ms: 0,
+    };
+    let (base_url, bodies) = serve(vec![empty(), empty(), happy_stream("新一轮")]);
+    let h = Harness::with_config(
+        ProviderConfig {
+            model: "o3".into(),
+            base_url,
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        },
+        empty_dir(),
+    );
+    let sid = h.start();
+    h.kernel.set_thinking(&sid, Some("high")).unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    h.wait(
+        "empty length failed",
+        |e| matches!(e, KernelEvent::PromptFailed { message } if message.contains("用尽输出额度")),
+    );
+    assert_eq!(bodies.lock().unwrap().len(), 2);
+    assert_eq!(body(&bodies, 0)["reasoning_effort"], "high");
+    assert_eq!(body(&bodies, 1)["reasoning_effort"], "low");
+    h.kernel.send_prompt(&sid, UserPrompt::text("接着查")).unwrap();
+    h.wait("next turn", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+    let next = body(&bodies, 2);
+    assert_eq!(next["reasoning_effort"], "high");
+    assert!(!system_text(&next).contains("Keep reasoning brief"));
+    h.kernel.shutdown();
+}
+
 #[test]
 fn subagent_output_limit_returns_an_explicit_partial_report() {
     let (base, arrivals) = serve_routed(
@@ -7275,4 +7373,218 @@ fn rewind_drops_tools_loaded_in_rewound_turns() {
     h.wait_n("turn 2", 2, |e| matches!(e, KernelEvent::TurnEnded { .. }));
     let tools = tool_names(&body(&bodies, 2));
     assert!(!tools.contains(&"list_dir".to_string()), "{tools:?}");
+}
+
+#[test]
+fn goal_review_continue_places_guidance_on_latest_tool_result() {
+    let dir = workdir("goal-continue-guidance");
+    std::fs::write(dir.join("proof.txt"), "PROOF-99").unwrap();
+    let (base, requests) = serve(vec![
+        happy_stream("先核对文件"),
+        tool_call("r1", "read_file", serde_json::json!({ "path": "proof.txt" })),
+        happy_stream("候选答复"),
+        happy_stream(r#"{"status":"continue","message":"补充核对结果"}"#),
+        happy_stream("已完成补充核对"),
+        happy_stream(r#"{"status":"complete"}"#),
+    ]);
+    let h = Harness::configured(goal_config(base, dir.clone()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("核对 proof.txt"), "核对 proof.txt".into()).unwrap();
+    h.wait(
+        "goal complete",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    let retried = body(&requests, 4);
+    let msgs = retried["messages"].as_array().unwrap();
+    let first_user =
+        msgs.iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap();
+    let last_msg = msgs.last().unwrap();
+    assert_eq!(last_msg["role"], "tool", "{retried}");
+    let last_content = last_msg["content"].as_str().unwrap();
+    assert!(last_content.contains("补充核对结果"), "{last_content}");
+    assert!(!first_user.contains("补充核对结果"), "{first_user}");
+    h.kernel.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn goal_adopts_running_subagent_and_waits_for_its_report() {
+    let (gate_a, reply_a) = gated_report(happy_stream("ADOPTED-SUBAGENT-REPORT"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({"description": "查 A", "prompt": "Inspect A"}),
+            ),
+            happy_stream("先后台跑着"),
+            happy_stream("等待子任务完成后验收"),
+            happy_stream("等待子任务返回"),
+            happy_stream("已拿到子任务报告，目标完成"),
+            happy_stream(r#"{"status":"complete"}"#),
+        ],
+        vec![reply_a],
+    );
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("先派个后台子任务")).unwrap();
+    h.wait_n("normal turn parked", 1, parked);
+
+    h.kernel.send_goal(&sid, UserPrompt::text("完成整项验收"), "完成整项验收".into()).unwrap();
+    h.wait_n("goal parked on adopted subagent", 2, parked);
+    assert_eq!(h.count(ended), 0);
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+
+    gate_a.send(()).unwrap();
+    h.wait("adopted report ready", |e| matches!(e, KernelEvent::SubagentWaitReady));
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("goal reviewed and ended", 1, ended);
+    assert!(h.text(false).ends_with("已拿到子任务报告，目标完成"));
+    assert!(last_main_request(&arrivals).to_string().contains("ADOPTED-SUBAGENT-REPORT"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn goal_failure_keeps_running_subagent_and_task_send_reattaches_it() {
+    let (gate_a, reply_a) = gated_report(happy_stream("SURVIVED-REPORT"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            happy_stream("先派子任务"),
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({"description": "查 A", "prompt": "Inspect A"}),
+            ),
+            tool_call("l1", "list_dir", serde_json::json!({})),
+            tool_call(
+                "s1",
+                "task_send",
+                serde_json::json!({"child_id": "t1", "prompt": "补充检查"}),
+            ),
+            happy_stream("子任务仍在运行，继续等待"),
+            happy_stream("收到补充检查报告"),
+        ],
+        vec![reply_a, happy_stream("SURVIVED-REPORT")],
+    );
+    let mut config = goal_config(base, empty_dir());
+    config.max_steps = 3;
+    let h = Harness::configured(config);
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+
+    // 预算 3 步：plan(remaining 2) -> task(remaining 1) -> list_dir(remaining 0) -> 达步数上限触发 PromptFailed
+    h.kernel.send_goal(&sid, UserPrompt::text("派任务"), "派任务".into()).unwrap();
+    h.wait("first goal failed at max steps", |e| matches!(e, KernelEvent::PromptFailed { .. }));
+
+    // 下一轮普通会话中 `task_send` 纠偏该仍在运行的子任务，应能重新挂入等待并在完成时回报
+    h.kernel.send_prompt(&sid, UserPrompt::text("给刚才的子任务追加要求")).unwrap();
+    h.wait_n("steered turn parked", 1, parked);
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+
+    gate_a.send(()).unwrap();
+    h.wait("survived subagent ready", |e| matches!(e, KernelEvent::SubagentWaitReady));
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait(
+        "resumed after survived report",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    assert!(last_main_request(&arrivals).to_string().contains("SURVIVED-REPORT"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn normal_turn_does_not_steal_parked_goal_subagent_report() {
+    let (gate_a, reply_a) = gated_report(happy_stream("GOAL-ONLY-REPORT"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            happy_stream("派子任务"),
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({"description": "查 A", "prompt": "Inspect A"}),
+            ),
+            happy_stream("等待子任务"),
+            tool_call("sh1", "shell", serde_json::json!({"command": "echo normal-step"})),
+            happy_stream("普通提问已回答"),
+            happy_stream("已拿到报告并完成"),
+            happy_stream(r#"{"status":"complete"}"#),
+        ],
+        vec![reply_a],
+    );
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    h.kernel.send_goal(&sid, UserPrompt::text("完成验收"), "完成验收".into()).unwrap();
+    h.wait_n("goal parked", 1, parked);
+
+    // 插一轮普通会话，在 step 0 工具等待权限期间放行 Goal 的子任务
+    h.kernel.send_prompt(&sid, UserPrompt::text("顺便跑条命令")).unwrap();
+    let (perm_id, _) = h.permission(1);
+    gate_a.send(()).unwrap();
+    h.wait("goal subagent finished mid normal turn", |e| {
+        matches!(e, KernelEvent::SubagentWaitReady)
+    });
+    h.kernel.resolve_permission(perm_id, Some("allow_once".into())).unwrap();
+
+    h.wait_n("normal turn finished without stealing", 1, ended);
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::SubagentResumed { .. })), 0);
+    assert!(
+        !main_requests(&arrivals).last().unwrap().to_string().contains("GOAL-ONLY-REPORT"),
+        "普通轮不应抢先领取 parked goal 的子任务报告"
+    );
+
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("goal resumed and completed", 2, ended);
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::SubagentResumed { .. })), 1);
+    assert!(last_main_request(&arrivals).to_string().contains("GOAL-ONLY-REPORT"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn transient_stream_disconnect_retries_before_visible_text() {
+    let err = serde_json::json!({
+        "type": "error",
+        "error": {
+            "message": "ChatGPT: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusServiceRestart and reason = \"\")"
+        }
+    });
+    let (base, bodies) = serve(vec![
+        Reply::Sse { lines: vec![format!("data: {err}")], gap_ms: 0 },
+        happy_stream("重试后正常返回"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("继续")).unwrap();
+    h.wait(
+        "turn end",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::Retrying { status: 0, attempt: 1, .. })), 1);
+    assert_eq!(h.text(false), "重试后正常返回");
+    assert_eq!(bodies.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn goal_mode_retries_mid_reply_stream_disconnect_without_duplicating_text() {
+    let (base, bodies) = serve(vec![
+        happy_stream("先执行目标"),
+        Reply::Sse { lines: vec![delta("content", "半截内容")], gap_ms: 0 },
+        happy_stream("完整回复"),
+        happy_stream(r#"{"status":"complete"}"#),
+    ]);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("完成目标"), "完成目标".into()).unwrap();
+    h.wait(
+        "goal complete",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::Retrying { status: 0, attempt: 1, .. })), 1);
+    assert_eq!(h.text(false), "完整回复");
+    assert_eq!(bodies.lock().unwrap().len(), 4);
 }

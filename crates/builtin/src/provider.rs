@@ -1422,6 +1422,61 @@ pub(crate) fn finish_stream(end: SseEnd, finish_reason: bool) -> anyhow::Result<
     }
 }
 
+/// 流已建立后在中途发生的瞬断（如网关上游 WebSocket 重启、对端提前关闭、服务端 5xx/过载事件）
+/// 可以按 [`BACKOFF_MS`] 退避重连；连接本身连不上（`请求 … 失败:`）、鉴权失败或推理占满输出额度不走这里。
+pub(crate) fn is_transient_stream_error(message: &str) -> bool {
+    let Some(rest) = message.strip_prefix("读取流失败:") else {
+        return false;
+    };
+    let rest = rest.trim();
+    let Some(provider_msg) = rest.strip_prefix("provider 错误:") else {
+        return true;
+    };
+    let lower = provider_msg.to_ascii_lowercase();
+    if lower.contains("whole output spent on reasoning") {
+        return false;
+    }
+    const TRANSIENT_MARKERS: [&str; 22] = [
+        "connection lost",
+        "statusservicerestart",
+        "service restart",
+        "statusgoingaway",
+        "going away",
+        "unexpected eof",
+        "broken pipe",
+        "connection reset",
+        "connection closed",
+        "stream closed",
+        "closed before",
+        "failed to get reader",
+        "overloaded",
+        "rate limit",
+        "too many requests",
+        "temporarily unavailable",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "server_error",
+        "timed out",
+    ];
+    TRANSIENT_MARKERS.iter().any(|marker| lower.contains(marker)) || lower.contains("timeout")
+}
+
+/// 分段睡眠等待退避，期间用户请求停止时立即返回 `false`。
+pub(crate) fn sleep_with_stop(delay_ms: u64, should_stop: &dyn Fn() -> bool) -> bool {
+    let mut left = delay_ms;
+    while left > 0 {
+        if should_stop() {
+            return false;
+        }
+        let step = left.min(50);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+    !should_stop()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2079,5 +2134,26 @@ mod tests {
         assert!(parse_thinking_level("极高").is_err());
         assert!(parse_thinking_level("ultra").is_err());
         assert!(parse_thinking_level("").is_err());
+    }
+
+    #[test]
+    fn transient_stream_disconnect_classification() {
+        assert!(is_transient_stream_error(
+            r#"读取流失败: provider 错误: ChatGPT: connection lost mid-reply (codex websocket: failed to get reader: received close frame: status = StatusServiceRestart and reason = "")"#
+        ));
+        assert!(is_transient_stream_error("读取流失败: 连接在回复结束前断开了"));
+        assert!(is_transient_stream_error("读取流失败: connection reset by peer"));
+        assert!(is_transient_stream_error(
+            "读取流失败: provider 错误: upstream server_error: please retry"
+        ));
+
+        assert!(!is_transient_stream_error(
+            "请求 http://127.0.0.1:1/v1/chat/completions 失败: connection refused"
+        ));
+        assert!(!is_transient_stream_error(
+            "读取流失败: provider 错误: empty reply — whole output spent on reasoning"
+        ));
+        assert!(!is_transient_stream_error("读取流失败: provider 错误: invalid_api_key provided"));
+        assert!(!is_transient_stream_error("读取流失败: provider 错误: context_length_exceeded"));
     }
 }

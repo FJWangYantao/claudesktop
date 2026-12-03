@@ -451,7 +451,9 @@ fn working_label(s: &Session) -> Cow<'static, str> {
 
 /// 自动重试时状态行的文字：「网关限流，3 秒后第 1 次重试」，倒计时走完是「正在第 1 次重试」。
 fn retry_label(status: u16, attempt: usize, remaining: Duration) -> String {
-    let cause = if status == 429 {
+    let cause = if status == 0 {
+        "连接中断".to_string()
+    } else if status == 429 {
         "网关限流".to_string()
     } else {
         format!("网关出错（HTTP {status}）")
@@ -529,6 +531,7 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn retry_label_counts_down() {
+        assert_eq!(retry_label(0, 1, Duration::from_millis(900)), "连接中断，1 秒后第 1 次重试");
         assert_eq!(retry_label(429, 1, Duration::from_millis(2100)), "网关限流，3 秒后第 1 次重试");
         assert_eq!(retry_label(502, 2, Duration::ZERO), "网关出错（HTTP 502），正在第 2 次重试");
     }

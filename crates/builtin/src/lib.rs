@@ -798,8 +798,11 @@ impl Inner {
                     }
                     KernelEvent::Retrying { status, attempt, delay_ms, reason } => {
                         run.last_activity_at = Some(now);
-                        let msg =
-                            format!("HTTP {status} retry #{attempt} in {delay_ms}ms: {reason}");
+                        let msg = if *status == 0 {
+                            format!("stream retry #{attempt} in {delay_ms}ms: {reason}")
+                        } else {
+                            format!("HTTP {status} retry #{attempt} in {delay_ms}ms: {reason}")
+                        };
                         run.retrying = Some(msg.clone());
                         run.push_activity(msg);
                     }

@@ -18,6 +18,7 @@ use claudesktop_core::UserPrompt;
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -139,6 +140,9 @@ struct FilePreview {
     error: Option<String>,
     list: Option<ListState>,
     scroll_top: ListOffset,
+    target_line: Option<usize>,
+    markdown: Option<Entity<TextViewState>>,
+    markdown_source: bool,
 }
 
 impl FilePreview {
@@ -746,7 +750,13 @@ impl RightPanelState {
         scroll.set_offset(point(px(0.), -row_height * offset));
     }
 
-    fn toggle_entry(&mut self, path: PathBuf, directory: bool, rem_size: Pixels) {
+    fn toggle_entry(
+        &mut self,
+        path: PathBuf,
+        directory: bool,
+        rem_size: Pixels,
+        cx: &mut Context<ChatApp>,
+    ) {
         if directory {
             if self.file_tree.expanded.remove(&path) {
                 self.rebuild_file_rows(rem_size, Some(&path));
@@ -756,15 +766,286 @@ impl RightPanelState {
                 self.rebuild_file_rows(rem_size, None);
             }
         } else {
-            self.open_file(path);
+            self.open_file_at(path, None, cx);
         }
     }
 
-    fn open_file(&mut self, path: PathBuf) {
-        let preview = read_preview(&path);
+    fn open_file_at(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<ChatApp>) {
+        let mut preview = read_preview(&path);
+        if preview.error.is_none() && is_markdown_path(&path) {
+            let normalized = super::chat::reading_markdown(&preview.text, false);
+            preview.markdown = Some(cx.new(|cx| TextViewState::markdown(&normalized, cx)));
+            preview.markdown_source = line.is_some();
+        }
+        if let Some(line_no) = line
+            && !preview.line_starts.is_empty()
+        {
+            let idx = line_no.saturating_sub(1).min(preview.line_starts.len() - 1);
+            preview.target_line = Some(idx);
+            preview.scroll_top = ListOffset { item_ix: idx, offset_in_item: px(0.) };
+        }
         self.selected_file = Some(path);
         self.preview = Some(preview);
     }
+
+    fn reveal_in_tree(&mut self, path: &Path) {
+        if !path.starts_with(&self.root) || path == self.root {
+            return;
+        }
+        let target_dir = if path.is_dir() { Some(path) } else { path.parent() };
+        let Some(target_dir) = target_dir else { return };
+        if let Ok(rel) = target_dir.strip_prefix(&self.root) {
+            let mut cursor = self.root.clone();
+            self.file_tree.load_dir(&cursor);
+            for comp in rel.components() {
+                cursor.push(comp);
+                self.file_tree.load_dir(&cursor);
+                self.file_tree.expanded.insert(cursor.clone());
+            }
+        }
+        self.file_tree.rebuild(&self.root);
+        if let Some(index) = self.file_tree.position(path) {
+            self.file_scroll.scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
+pub(super) fn link_click_activates(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    External(String),
+    Local { path: PathBuf, line: Option<usize> },
+    AnchorOnly,
+}
+
+fn parse_link_target(raw: &str, base_dirs: &[&Path]) -> LinkTarget {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return LinkTarget::AnchorOnly;
+    }
+    if has_prefix_ignore_ascii_case(trimmed, "http://")
+        || has_prefix_ignore_ascii_case(trimmed, "https://")
+        || has_prefix_ignore_ascii_case(trimmed, "mailto:")
+        || has_prefix_ignore_ascii_case(trimmed, "tel:")
+    {
+        return LinkTarget::External(trimmed.to_owned());
+    }
+    if has_prefix_ignore_ascii_case(trimmed, "file://") {
+        return parse_file_url(trimmed);
+    }
+    if has_uri_scheme(trimmed) {
+        return LinkTarget::External(trimmed.to_owned());
+    }
+    let (without_frag, frag) = match trimmed.split_once('#') {
+        Some((path, frag)) => (path, Some(frag)),
+        None => (trimmed, None),
+    };
+    let frag_line = frag.and_then(parse_fragment_line);
+    if without_frag.is_empty() {
+        return LinkTarget::AnchorOnly;
+    }
+    let direct_candidates = decode_candidates(without_frag);
+    if let Some(existing) = find_existing_local(&direct_candidates, base_dirs) {
+        return LinkTarget::Local { path: existing, line: frag_line };
+    }
+    if frag_line.is_none()
+        && let Some((stripped, colon_line)) = split_colon_line(without_frag)
+    {
+        let stripped_candidates = decode_candidates(stripped);
+        let path = find_existing_local(&stripped_candidates, base_dirs)
+            .unwrap_or_else(|| resolve_fallback(&stripped_candidates, base_dirs));
+        return LinkTarget::Local { path, line: Some(colon_line) };
+    }
+    let path = resolve_fallback(&direct_candidates, base_dirs);
+    LinkTarget::Local { path, line: frag_line }
+}
+
+fn has_prefix_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let head = s.split(['/', '\\', '?', '#']).next().unwrap_or(s);
+    let Some((scheme, _)) = head.split_once(':') else { return false };
+    scheme.len() >= 2
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn parse_file_url(trimmed: &str) -> LinkTarget {
+    let after = &trimmed[7..];
+    let (without_frag, frag) = match after.split_once('#') {
+        Some((path, frag)) => (path, Some(frag)),
+        None => (after, None),
+    };
+    let (without_query, _) = without_frag.split_once('?').unwrap_or((without_frag, ""));
+    let frag_line = frag.and_then(parse_fragment_line);
+    let raw_path = if without_query.starts_with('/') {
+        let rest = strip_windows_leading_slash(without_query);
+        rest.to_owned()
+    } else if has_prefix_ignore_ascii_case(without_query, "localhost/")
+        || has_prefix_ignore_ascii_case(without_query, "localhost\\")
+    {
+        let rest = &without_query["localhost".len()..];
+        strip_windows_leading_slash(rest).to_owned()
+    } else if let Some((host, share)) = without_query.split_once(['/', '\\'])
+        && !host.is_empty()
+    {
+        format!("\\\\{host}\\{}", share.replace('/', "\\"))
+    } else {
+        strip_windows_leading_slash(without_query).to_owned()
+    };
+    let decoded = percent_decode_utf8(&raw_path);
+    if frag_line.is_none()
+        && !Path::new(&decoded).exists()
+        && let Some((stripped, colon_line)) = split_colon_line(&decoded)
+    {
+        return LinkTarget::Local { path: normalize_path(stripped), line: Some(colon_line) };
+    }
+    LinkTarget::Local { path: normalize_path(&decoded), line: frag_line }
+}
+
+fn strip_windows_leading_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        &path[1..]
+    } else {
+        path
+    }
+}
+
+fn parse_fragment_line(frag: &str) -> Option<usize> {
+    let trimmed = frag.trim();
+    let rest = trimmed.strip_prefix(['L', 'l']).unwrap_or(trimmed);
+    let digits = rest.split(['-', ':']).next().unwrap_or(rest);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+fn split_colon_line(s: &str) -> Option<(&str, usize)> {
+    let (head, tail) = s.rsplit_once(':')?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some((head2, line_str)) = head.rsplit_once(':')
+        && !head2.is_empty()
+        && !(head2.len() == 1 && head2.as_bytes()[0].is_ascii_alphabetic())
+        && !line_str.is_empty()
+        && line_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        let line = line_str.parse::<usize>().ok().filter(|&n| n > 0)?;
+        return Some((head2, line));
+    }
+    if head.is_empty() || (head.len() == 1 && head.as_bytes()[0].is_ascii_alphabetic()) {
+        return None;
+    }
+    let line = tail.parse::<usize>().ok().filter(|&n| n > 0)?;
+    Some((head, line))
+}
+
+fn decode_candidates(raw: &str) -> Vec<String> {
+    let decoded = percent_decode_utf8(raw);
+    if decoded == raw { vec![raw.to_owned()] } else { vec![raw.to_owned(), decoded] }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            changed = true;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if !changed {
+        return input.to_owned();
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_path(raw: &str) -> PathBuf {
+    Path::new(raw).components().collect()
+}
+
+fn find_existing_local(candidates: &[String], base_dirs: &[&Path]) -> Option<PathBuf> {
+    for cand in candidates {
+        let p = Path::new(cand);
+        if p.is_absolute() {
+            if p.exists() {
+                return Some(normalize_path(cand));
+            }
+            continue;
+        }
+        if cand.starts_with('/') && !cand.starts_with("//") {
+            let trimmed = cand.trim_start_matches('/');
+            for base in base_dirs {
+                let joined = base.join(trimmed);
+                if joined.exists() {
+                    return Some(joined.components().collect());
+                }
+            }
+        }
+        for base in base_dirs {
+            let joined = base.join(cand);
+            if joined.exists() {
+                return Some(joined.components().collect());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_fallback(candidates: &[String], base_dirs: &[&Path]) -> PathBuf {
+    let preferred = candidates.last().map_or("", String::as_str);
+    let p = Path::new(preferred);
+    if p.is_absolute() {
+        return normalize_path(preferred);
+    }
+    if let Some(base) = base_dirs.first() {
+        let rel = if preferred.starts_with('/') && !preferred.starts_with("//") {
+            preferred.trim_start_matches('/')
+        } else {
+            preferred
+        };
+        return base.join(rel).components().collect();
+    }
+    normalize_path(preferred)
 }
 
 fn read_preview(path: &Path) -> FilePreview {
@@ -876,10 +1157,21 @@ impl ChatApp {
         cx.notify();
     }
 
-    /// 在右侧「文件」工作区直接打开指定文件预览（先 sync_session 再 open_file，避免首次绑定被清空）。
+    /// 在右侧「文件」工作区直接打开指定文件预览（先 sync_session 再 open_file_at，避免首次绑定被清空）。
     pub(crate) fn open_right_file(
         &mut self,
         path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_right_file_at(path, None, window, cx);
+    }
+
+    /// 在右侧「文件」工作区打开文件并按需定位到指定 1-based 行号。
+    pub(crate) fn open_right_file_at(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -892,9 +1184,66 @@ impl ChatApp {
         panel.sync_session(token, &cwd);
         panel.open = true;
         panel.tab = RightTab::Files;
-        panel.open_file(path);
+        panel.open_file_at(path.clone(), line, cx);
+        panel.reveal_in_tree(&path);
         self.open_pane(RightTab::Files.pane_kind(), window, cx);
         cx.notify();
+    }
+
+    /// 处理 Markdown 正文中的链接点击：外链交由系统打开，本地文件在应用内右侧面板预览。
+    pub(crate) fn open_markdown_link(
+        &mut self,
+        raw_url: &str,
+        extra_base: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_chat, cwd, worktree_repo, token) = {
+            let s = &self.sessions[self.active];
+            (s.is_chat(), s.cwd.clone(), s.worktree.as_ref().map(|w| w.repo.clone()), s.token)
+        };
+        let mut base_dirs: Vec<&Path> = Vec::new();
+        if let Some(extra) = extra_base.filter(|p| !p.as_os_str().is_empty()) {
+            base_dirs.push(extra);
+        }
+        if !is_chat && !cwd.as_os_str().is_empty() {
+            base_dirs.push(cwd.as_path());
+        }
+        if let Some(repo) = worktree_repo.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            base_dirs.push(repo);
+        }
+        match parse_link_target(raw_url, &base_dirs) {
+            LinkTarget::AnchorOnly => {}
+            LinkTarget::External(url) => cx.open_url(&url),
+            LinkTarget::Local { path, line } => {
+                if path.is_dir() {
+                    if !is_chat && path.starts_with(&cwd) {
+                        self.settings_open = false;
+                        let panel = &mut self.right_panel;
+                        panel.sync_session(token, &cwd);
+                        panel.selected_file = None;
+                        panel.open = true;
+                        panel.tab = RightTab::Files;
+                        panel.reveal_in_tree(&path);
+                        self.open_pane(RightTab::Files.pane_kind(), window, cx);
+                        cx.notify();
+                    } else {
+                        cx.reveal_path(&path);
+                    }
+                } else if path.is_file() {
+                    if !is_chat {
+                        self.open_right_file_at(path, line, window, cx);
+                    } else {
+                        cx.reveal_path(&path);
+                    }
+                } else {
+                    self.toast(
+                        Notification::warning(format!("找不到文件：{}", path.display())),
+                        cx,
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn render_sidebar_handle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1299,16 +1648,20 @@ impl ChatApp {
                     .child(node.name.clone()),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.right_panel.toggle_entry(path.clone(), directory, window.rem_size());
+                this.right_panel.toggle_entry(path.clone(), directory, window.rem_size(), cx);
                 cx.notify();
             }))
     }
 
     fn render_file_preview(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let split = self.panel_split();
+        let app = cx.entity().downgrade();
         let Some(preview) = &mut self.right_panel.preview else {
             return panel_note("选择一个文件查看内容").into_any_element();
         };
+        let has_markdown = preview.markdown.is_some() && preview.error.is_none();
+        let markdown_source = preview.markdown_source;
+        let reveal_path = preview.path.clone();
         let header = div()
             .h_flex()
             .items_center()
@@ -1340,9 +1693,64 @@ impl ChatApp {
                     .text_size(TEXT_SMALL)
                     .text_color(rgb(INK_SOFT))
                     .child(preview.path.display().to_string()),
+            )
+            .when(has_markdown, |d| {
+                let (icon, tip) = if markdown_source {
+                    (IconAll::FileText, "Markdown 预览")
+                } else {
+                    (IconAll::CodeXml, "查看源码")
+                };
+                d.child(
+                    Self::quiet_button("file-preview-mode", icon, Surface::Paper, cx)
+                        .small()
+                        .tooltip(tip)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(preview) = &mut this.right_panel.preview {
+                                preview.markdown_source = !preview.markdown_source;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                Self::quiet_button("file-preview-reveal", IconAll::FolderOpen, Surface::Paper, cx)
+                    .small()
+                    .tooltip("在资源管理器中显示")
+                    .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
             );
         let body = if let Some(error) = &preview.error {
             panel_note(error).into_any_element()
+        } else if !preview.markdown_source
+            && let Some(md_state) = preview.markdown.clone()
+        {
+            let base_dir = preview.path.parent().map(Path::to_path_buf);
+            let truncated = preview.truncated;
+            div()
+                .id("file-preview-markdown")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .child(
+                    TextView::new(&md_state)
+                        .style(super::chat::markdown_style())
+                        .markdown_extensions(super::math::extensions())
+                        .text_size(TEXT_BODY)
+                        .text_color(rgb(INK))
+                        .line_height(LEADING)
+                        .on_link_click(move |url, event, window, cx| {
+                            if !link_click_activates(event) {
+                                return;
+                            }
+                            let url = url.to_string();
+                            let base = base_dir.clone();
+                            let _ = app.update(cx, |this, cx| {
+                                this.open_markdown_link(&url, base.as_deref(), window, cx);
+                            });
+                        }),
+                )
+                .when(truncated, |d| d.child(panel_note("只显示前 256 KiB")))
+                .into_any_element()
         } else {
             let rem = window.rem_size();
             let font_size = TEXT_SMALL.to_pixels(rem);
@@ -1356,7 +1764,8 @@ impl ChatApp {
                         return div().into_any_element();
                     };
                     if let Some(line) = preview.line(index) {
-                        preview_row(index, line, gutter)
+                        let highlighted = preview.target_line == Some(index);
+                        preview_row(index, line, gutter, highlighted)
                             .when(index == 0, |row| row.pt_2())
                             .when(
                                 !preview.truncated && index + 1 == preview.line_starts.len(),
@@ -1621,7 +2030,7 @@ impl ChatApp {
                 let path = self.session().cwd.join("apps/desktop/src/main.rs");
                 self.right_panel.open = true;
                 self.right_panel.tab = RightTab::Files;
-                self.right_panel.open_file(path);
+                self.right_panel.open_file_at(path, None, cx);
                 cx.notify();
             }
             _ => {
@@ -1629,7 +2038,7 @@ impl ChatApp {
                 self.right_panel.tab = RightTab::Files;
                 if preview == "file-preview" {
                     let path = self.session().cwd.join("apps/desktop/src/main.rs");
-                    self.right_panel.open_file(path);
+                    self.right_panel.open_file_at(path, None, cx);
                 }
                 cx.notify();
             }
@@ -1637,11 +2046,12 @@ impl ChatApp {
     }
 }
 
-fn preview_row(index: usize, line: &str, gutter: Pixels) -> Div {
+fn preview_row(index: usize, line: &str, gutter: Pixels, highlighted: bool) -> Div {
     div()
         .w_full()
         .h_flex()
         .items_start()
+        .when(highlighted, |d| d.bg(rgb(SELECTED)))
         .text_size(TEXT_SMALL)
         .font_family(MONO)
         .line_height(LEADING)
@@ -2180,5 +2590,92 @@ mod tests {
                 (0..preview.line_starts.len()).map(|i| preview.line(i).unwrap()).collect();
             assert!(lines.into_iter().eq(text.lines()), "{text:?}");
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn parse_link_target_classifies_external_anchors_and_local_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("claudesktop-link-parse-{}", std::process::id()));
+        let sub = dir.join("docs");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(repo.join("notes")).unwrap();
+        let report = sub.join("花园 复验记录.md");
+        std::fs::write(&report, "# ok\n").unwrap();
+        let repo_note = repo.join("notes/status.md");
+        std::fs::write(&repo_note, "# status\n").unwrap();
+
+        assert_eq!(parse_link_target("", &[&dir]), LinkTarget::AnchorOnly);
+        assert_eq!(parse_link_target("#section-1", &[&dir]), LinkTarget::AnchorOnly);
+        assert_eq!(
+            parse_link_target("https://example.com/a#L3", &[&dir]),
+            LinkTarget::External("https://example.com/a#L3".into())
+        );
+        assert_eq!(
+            parse_link_target("mailto:test@example.com", &[&dir]),
+            LinkTarget::External("mailto:test@example.com".into())
+        );
+        assert_eq!(
+            parse_link_target("vscode://file/C:/a.rs:1", &[&dir]),
+            LinkTarget::External("vscode://file/C:/a.rs:1".into())
+        );
+
+        assert_eq!(
+            parse_link_target(
+                "docs/%E8%8A%B1%E5%9B%AD%20%E5%A4%8D%E9%AA%8C%E8%AE%B0%E5%BD%95.md#L12-L20",
+                &[&dir]
+            ),
+            LinkTarget::Local { path: report.clone(), line: Some(12) }
+        );
+        assert_eq!(
+            parse_link_target("/docs/花园 复验记录.md:42:5", &[&dir]),
+            LinkTarget::Local { path: report.clone(), line: Some(42) }
+        );
+        assert_eq!(
+            parse_link_target("notes/status.md#L7", &[&dir, &repo]),
+            LinkTarget::Local { path: repo_note.clone(), line: Some(7) }
+        );
+
+        let url = format!(
+            "file:///{}#L15",
+            report.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+        assert_eq!(
+            parse_link_target(&url, &[&dir]),
+            LinkTarget::Local { path: report.clone(), line: Some(15) }
+        );
+        let localhost_url = format!(
+            "file://localhost/{}:9",
+            report.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+        assert_eq!(
+            parse_link_target(&localhost_url, &[&dir]),
+            LinkTarget::Local { path: report, line: Some(9) }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[core::prelude::v1::test]
+    fn link_click_activates_ignores_right_click() {
+        let click = |button| {
+            ClickEvent::Mouse(MouseClickEvent {
+                down: MouseDownEvent {
+                    button,
+                    position: point(px(0.), px(0.)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                },
+                up: MouseUpEvent {
+                    button,
+                    position: point(px(0.), px(0.)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                },
+            })
+        };
+        assert!(link_click_activates(&click(MouseButton::Left)));
+        assert!(link_click_activates(&click(MouseButton::Middle)));
+        assert!(!link_click_activates(&click(MouseButton::Right)));
     }
 }

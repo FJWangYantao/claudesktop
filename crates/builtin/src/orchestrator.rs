@@ -395,12 +395,47 @@ impl Planner {
             turn,
         );
         let mut text = String::new();
-        let result =
-            self.provider.stream_chat(&self.model, &messages, &[], stopped, &mut |event| {
-                if let StreamEvent::Text(chunk) = event {
-                    text.push_str(&chunk);
+        let mut result = Err(anyhow::anyhow!("未发起请求"));
+        for stream_attempt in 0..=crate::provider::BACKOFF_MS.len() {
+            text.clear();
+            result =
+                self.provider.stream_chat(&self.model, &messages, &[], stopped, &mut |event| {
+                    match event {
+                        StreamEvent::Text(chunk) => text.push_str(&chunk),
+                        StreamEvent::Retrying { status, attempt, delay_ms, reason } => inner.emit(
+                            Some(session),
+                            KernelEvent::Retrying { status, attempt, delay_ms, reason },
+                        ),
+                        StreamEvent::Reasoning(_) => {}
+                    }
+                });
+            if stopped() {
+                anyhow::bail!("已停止");
+            }
+            if let Err(err) = &result {
+                let reason = format!("{err:#}");
+                if stream_attempt < crate::provider::BACKOFF_MS.len()
+                    && crate::provider::is_transient_stream_error(&reason)
+                {
+                    let delay_ms = crate::provider::BACKOFF_MS[stream_attempt];
+                    inner.emit(
+                        Some(session),
+                        KernelEvent::Retrying {
+                            status: 0,
+                            attempt: stream_attempt + 1,
+                            delay_ms,
+                            reason,
+                        },
+                    );
+                    if !crate::provider::sleep_with_stop(delay_ms, stopped) {
+                        anyhow::bail!("已停止");
+                    }
+                    continue;
                 }
-            })?;
+            }
+            break;
+        }
+        let result = result?;
         anyhow::ensure!(!stopped(), "已停止");
         if let Some(usage) = result.usage {
             inner.report_usage(session, usage, 0);

@@ -1186,6 +1186,27 @@ impl ChatApp {
         };
         let running = card.phase == ToolPhase::Running;
         let failed = card.phase == ToolPhase::Failed;
+        let child_cwd = (!run.child_id.is_empty())
+            .then(|| {
+                self.sessions
+                    .iter()
+                    .find(|session| session.acp_id.as_deref() == Some(run.child_id.as_ref()))
+                    .map(|session| session.cwd.clone())
+            })
+            .flatten();
+        let link_handler = |base: Option<std::path::PathBuf>, cx: &Context<Self>| {
+            let app = cx.entity().downgrade();
+            move |url: &SharedString, event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                if !super::right_panel::link_click_activates(event) {
+                    return;
+                }
+                let url = url.to_string();
+                let base = base.clone();
+                let _ = app.update(cx, |this, cx| {
+                    this.open_markdown_link(&url, base.as_deref(), window, cx);
+                });
+            }
+        };
         let first = ix == 0;
         let last = ix + 1 == self.task_view.rows.len();
 
@@ -1221,7 +1242,8 @@ impl ChatApp {
                                 .markdown_extensions(crate::app::math::extensions())
                                 .text_size(TEXT_BODY)
                                 .text_color(rgb(INK))
-                                .line_height(LEADING),
+                                .line_height(LEADING)
+                                .on_link_click(link_handler(child_cwd.clone(), cx)),
                         ),
                 ),
             ),
@@ -1245,7 +1267,8 @@ impl ChatApp {
                                 .markdown_extensions(crate::app::math::extensions())
                                 .text_size(TEXT_BODY)
                                 .text_color(rgb(INK))
-                                .line_height(LEADING),
+                                .line_height(LEADING)
+                                .on_link_click(link_handler(child_cwd.clone(), cx)),
                         )
                     }
                     _ => div(),
@@ -1276,7 +1299,8 @@ impl ChatApp {
                                 .markdown_extensions(crate::app::math::extensions())
                                 .text_size(TEXT_BODY)
                                 .text_color(rgb(INK))
-                                .line_height(LEADING),
+                                .line_height(LEADING)
+                                .on_link_click(link_handler(child_cwd, cx)),
                         ),
                 ),
                 _ => row,

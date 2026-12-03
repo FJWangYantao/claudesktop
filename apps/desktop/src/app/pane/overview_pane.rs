@@ -516,22 +516,15 @@ impl ChatApp {
                         let id = ElementId::Name(
                             format!("overview-subagent-row-{}-{task}", s.token).into(),
                         );
-                        let title = if !entry.run.prompt.is_empty() {
-                            entry.run.prompt.clone()
-                        } else if !entry.card.arg.is_empty() {
-                            entry.card.arg.clone()
-                        } else {
-                            "子代理".into()
-                        };
                         let tokens = crate::app::subagent_view::task_token_meta(
                             entry.run,
                             entry.status.is_active(),
                         );
                         let tip = match tokens {
                             Some((label, _)) => {
-                                format!("{title}\n{} · {label}", entry.status.label())
+                                format!("{}\n{} · {label}", entry.full_title, entry.status.label())
                             }
-                            None => format!("{title}\n{}", entry.status.label()),
+                            None => format!("{}\n{}", entry.full_title, entry.status.label()),
                         };
                         let row = card_action_row(id)
                             .opacity(entry.opacity)
@@ -558,7 +551,7 @@ impl ChatApp {
                                             .text_ellipsis()
                                             .whitespace_nowrap()
                                             .text_size(TEXT_META)
-                                            .child(title),
+                                            .child(entry.short_title.clone()),
                                     ),
                             )
                             .child(
