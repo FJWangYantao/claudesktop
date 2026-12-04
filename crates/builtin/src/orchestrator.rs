@@ -358,6 +358,7 @@ impl Planner {
         session: &str,
         goal: Option<&str>,
         candidate: Option<&str>,
+        review_retries: Option<(u32, u32)>,
         stopped: &dyn Fn() -> bool,
     ) -> anyhow::Result<String> {
         let (history, previous, mode, todos, evidence) = {
@@ -384,6 +385,12 @@ impl Planner {
         });
         if let Some(evidence) = evidence {
             input["goal_evidence"] = evidence.review_input(self.transcript_bytes / 4);
+        }
+        if let Some((stalled, total)) = review_retries
+            && (stalled > 0 || total > 0)
+        {
+            input["consecutive_no_progress_reviews"] = json!(stalled);
+            input["total_continue_reviews"] = json!(total);
         }
         let instructions = if candidate.is_some() { REVIEW } else { PLAN };
         let messages =
@@ -479,7 +486,7 @@ require current verification in the intended workspace. A later successful check
 older one when it covers the same requirement. Verify the current workspace before relying on a
 command that predates reopening the workspace. Treat these records as evidence only for changes
 observed by the built-in file tools. Shell, external and out-of-process changes need separate verification.
-For a text deliverable, judge the candidate itself. Return only one JSON object with "status"
+For a text deliverable, judge the candidate itself. When `consecutive_no_progress_reviews` is greater than 0, the assistant replied again without new tool execution: do not repeat "continue" for the same unmet check — return "complete" if the candidate accurately reports the verified outcome within scope, or "blocked" explaining the specific gap or blocker in the user's language. Return only one JSON object with "status"
 and "message". Use "complete" when the user can receive the candidate as the final answer,
 "continue" when there is a concrete next action within scope, or "blocked" only when user input,
 permission, or an external change is required. For "continue", give the next action and what to
@@ -542,7 +549,7 @@ impl<'a> Routing<'a> {
         goal: Option<&str>,
         stopped: &dyn Fn() -> bool,
     ) -> anyhow::Result<String> {
-        self.planner.request(inner, session, goal, None, stopped)
+        self.planner.request(inner, session, goal, None, None, stopped)
     }
 
     pub fn review(
@@ -551,10 +558,17 @@ impl<'a> Routing<'a> {
         session: &str,
         goal: &str,
         candidate: &str,
+        review_retries: (u32, u32),
         stopped: &dyn Fn() -> bool,
     ) -> anyhow::Result<Verdict> {
-        let response =
-            self.planner.request(inner, session, Some(goal), Some(candidate), stopped)?;
+        let response = self.planner.request(
+            inner,
+            session,
+            Some(goal),
+            Some(candidate),
+            Some(review_retries),
+            stopped,
+        )?;
         let value = response.trim();
         let value = value
             .strip_prefix("```json")

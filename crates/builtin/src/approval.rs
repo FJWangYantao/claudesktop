@@ -241,9 +241,7 @@ impl Inner {
             return Verdict::AutoDeny { reason, summary: "自动模式已暂停" };
         }
         let inputs = self.user_inputs(session);
-        let failed = |v: &Verdict| {
-            matches!(v, Verdict::AutoDeny { summary, .. } if *summary == CLASSIFIER_FAILED)
-        };
+        let failed = |v: &Verdict| matches!(v, Verdict::AutoDeny { summary, .. } if *summary == CLASSIFIER_FAILED);
         let mut verdict = self.classify(session, auto, cwd, action, title, &inputs, stopped);
         // 分类器没回话 / 回复读不出来：多半是端点抖动，先重试一次
         if failed(&verdict) && !stopped() {

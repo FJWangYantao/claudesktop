@@ -50,6 +50,29 @@ fn subagent_model_menu(
     menu
 }
 
+fn subagent_thinking_menu(
+    app: &ChatApp,
+    handle: &Entity<ChatApp>,
+    popover: &Entity<PopoverState>,
+) -> MenuList {
+    let f = &app.settings_form;
+    let protocol = f.profiles.get(f.active).map_or(Protocol::OpenAiCompat, |p| p.protocol);
+    let options = subagent_thinking_options(protocol, &f.subagent_model, f.subagent_thinking);
+    let current = active_subagent_thinking(protocol, &f.subagent_model, f.subagent_thinking);
+    let mut menu = MenuList::new("subagent-thinking-list", handle, popover).without_shortcuts();
+    for (i, (level, label)) in options.into_iter().enumerate() {
+        menu = menu.pick(
+            menu_text_item(("subagent-thinking", i), label, current == level),
+            move |this, cx| {
+                this.settings_form.subagent_thinking = level;
+                this.settings_form.message = None;
+                cx.notify();
+            },
+        );
+    }
+    menu
+}
+
 impl ChatApp {
     /// 「内核与模型」拆页后的「内核」：本机内核清单 + 自研内核的选项（自动模式、运行参数）。
     pub(super) fn render_kernel_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -62,6 +85,15 @@ impl ChatApp {
         if !builtin_options {
             return body.child(self.render_advanced(window, cx));
         }
+        let protocol = f.profiles.get(f.active).map_or(Protocol::OpenAiCompat, |p| p.protocol);
+        let subagent_thinking_opts =
+            subagent_thinking_options(protocol, &f.subagent_model, f.subagent_thinking);
+        let subagent_thinking_active =
+            active_subagent_thinking(protocol, &f.subagent_model, f.subagent_thinking);
+        let subagent_thinking_label = subagent_thinking_opts
+            .iter()
+            .find(|(level, _)| *level == subagent_thinking_active)
+            .map_or("跟随主会话", |(_, label)| *label);
         body.child(self.render_auto_mode(window, cx))
             .child(self.render_orchestrator(cx))
             .child(self.render_suggest(cx))
@@ -96,6 +128,18 @@ impl ChatApp {
                                 )
                                 .shrink(),
                                 subagent_model_menu,
+                            )),
+                        ),
+                        setting_row(
+                            "子任务思考强度",
+                            div().h_flex().min_w_0().child(menu_popover(
+                                "subagent-thinking-menu",
+                                Anchor::BottomLeft,
+                                rems(12.),
+                                &cx.entity(),
+                                &self.menu_focus,
+                                MenuChip::new(IconAll::Brain, subagent_thinking_label),
+                                subagent_thinking_menu,
                             )),
                         ),
                         setting_row(

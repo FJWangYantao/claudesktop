@@ -516,16 +516,15 @@ impl ChatApp {
                         let id = ElementId::Name(
                             format!("overview-subagent-row-{}-{task}", s.token).into(),
                         );
-                        let tokens = crate::app::subagent_view::task_token_meta(
+                        let ctx_label = super::subagent_pane::subagent_context_label(
                             entry.run,
                             entry.status.is_active(),
                         );
-                        let tip = match tokens {
-                            Some((label, _)) => {
-                                format!("{}\n{} · {label}", entry.full_title, entry.status.label())
-                            }
-                            None => format!("{}\n{}", entry.full_title, entry.status.label()),
-                        };
+                        let tip = super::subagent_pane::subagent_row_tooltip(
+                            &entry.full_title,
+                            entry.status,
+                            entry.run,
+                        );
                         let row = card_action_row(id)
                             .opacity(entry.opacity)
                             .tooltip(move |window, cx| {
@@ -555,9 +554,20 @@ impl ChatApp {
                                     ),
                             )
                             .child(
-                                Icon::new(IconAll::ChevronRight)
-                                    .size_3()
-                                    .text_color(rgb(INK_FAINT)),
+                                div()
+                                    .h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(TEXT_META)
+                                    .text_color(rgb(INK_SOFT))
+                                    .font_features(tabular_nums())
+                                    .when_some(ctx_label, |d, label| d.child(label))
+                                    .child(
+                                        Icon::new(IconAll::ChevronRight)
+                                            .size_3()
+                                            .text_color(rgb(INK_FAINT)),
+                                    ),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_task(task.clone(), cx);

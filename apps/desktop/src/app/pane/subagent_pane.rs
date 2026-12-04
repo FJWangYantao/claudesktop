@@ -64,14 +64,13 @@ fn clean_task_card_title(card: &ToolCard, agent: &str) -> String {
     }
 }
 
-fn normalize_single_line(text: &str) -> String {
-    let Some(raw) = text.lines().map(str::trim).find(|line| {
-        !(line.is_empty()
-            || (line.chars().count() >= 3
-                && line.chars().all(|ch| matches!(ch, '-' | '=' | '*' | '_'))))
-    }) else {
-        return String::new();
-    };
+fn normalize_line(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || (raw.chars().count() >= 3 && raw.chars().all(|ch| matches!(ch, '-' | '=' | '*' | '_')))
+    {
+        return None;
+    }
     let mut line = raw.trim_start_matches('#').trim_start();
     for prefix in ["- ", "* ", "> "] {
         if let Some(rest) = line.strip_prefix(prefix) {
@@ -86,7 +85,12 @@ fn normalize_single_line(text: &str) -> String {
     }
     let cleaned: String = line.chars().filter(|&ch| ch != '`').collect();
     let cleaned = cleaned.replace("**", "").replace("__", "");
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn normalize_single_line(text: &str) -> String {
+    text.lines().find_map(normalize_line).unwrap_or_default()
 }
 
 fn trim_leading_connectors(s: &str) -> &str {
@@ -316,22 +320,65 @@ fn truncate_display_width(s: &str, max_width: usize) -> String {
     if prefix.is_empty() { s.to_string() } else { format!("{prefix}…") }
 }
 
+fn card_copies_prompt(clean_card: &str, first_prompt_line: &str) -> bool {
+    if first_prompt_line.starts_with(clean_card) {
+        return true;
+    }
+    if let Some(stem) = clean_card.strip_suffix('…').or_else(|| clean_card.strip_suffix("...")) {
+        let stem = stem.trim_end();
+        if stem.chars().count() >= 4 && first_prompt_line.starts_with(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_distinct_prompt_line(
+    idx: usize,
+    prompt_indices: &[usize],
+    prompt_lines: &[Vec<String>],
+) -> String {
+    let lines = &prompt_lines[idx];
+    let Some(first) = lines.first() else {
+        return String::new();
+    };
+    if prompt_indices.len() < 2 {
+        return first.clone();
+    }
+    for (line_ix, line) in lines.iter().enumerate() {
+        let all_same = prompt_indices
+            .iter()
+            .filter(|&&other| other != idx)
+            .all(|&other| prompt_lines[other].get(line_ix) == Some(line));
+        if !all_same {
+            return line.clone();
+        }
+    }
+    first.clone()
+}
+
 /// 为右侧栏并行子代理生成简短、互异且不超宽的标题，并返回 `(short_title, full_title)`。
 pub(super) fn compose_sidebar_titles(
     entries: &[(&ToolCard, &SubagentRun)],
     plan_rows: &[PlanRow],
 ) -> Vec<(SharedString, SharedString)> {
+    let prompt_lines: Vec<Vec<String>> = entries
+        .iter()
+        .map(|(_, run)| run.prompt.lines().filter_map(normalize_line).take(16).collect())
+        .collect();
     let mut fulls = Vec::with_capacity(entries.len());
-    let mut tags: Vec<Option<String>> = Vec::with_capacity(entries.len());
-    let mut bodies: Vec<String> = Vec::with_capacity(entries.len());
+    let mut candidates: Vec<Option<String>> = Vec::with_capacity(entries.len());
+    let mut prompt_indices = Vec::new();
 
-    for &(card, run) in entries {
-        let clean_card = clean_task_card_title(card, &run.agent);
+    for (i, &(card, run)) in entries.iter().enumerate() {
+        let clean_card = normalize_single_line(&clean_task_card_title(card, &run.agent));
+        let first_prompt_line = prompt_lines[i].first().map(String::as_str).unwrap_or("");
+        let card_is_distinct = !clean_card.is_empty()
+            && (first_prompt_line.is_empty()
+                || !card_copies_prompt(&clean_card, first_prompt_line));
+
         let full = if !run.prompt.trim().is_empty() {
-            if !clean_card.is_empty()
-                && !run.prompt.trim_start().starts_with(&clean_card)
-                && display_width(&clean_card) <= 32
-            {
+            if card_is_distinct {
                 format!("{clean_card} — {}", run.prompt.trim())
             } else {
                 run.prompt.trim().to_string()
@@ -345,27 +392,34 @@ pub(super) fn compose_sidebar_titles(
         };
         fulls.push(SharedString::from(full));
 
-        let norm_prompt = normalize_single_line(&run.prompt);
-        let candidate = if !clean_card.is_empty()
-            && (norm_prompt.is_empty()
-                || (!norm_prompt.starts_with(&clean_card) && display_width(&clean_card) <= 32))
-        {
-            clean_card
-        } else if let Some(todo) = run
+        let todo_text = run
             .todo_id
             .as_deref()
             .and_then(|id| plan_rows.iter().find(|row| row.id.as_deref() == Some(id)))
-        {
-            normalize_single_line(&todo.text)
-        } else if !norm_prompt.is_empty() {
-            norm_prompt
-        } else if !clean_card.is_empty() {
-            clean_card
-        } else {
-            "子代理".to_string()
-        };
+            .map(|todo| normalize_single_line(&todo.text))
+            .filter(|text| !text.is_empty());
 
-        let (tag, body) = strip_boilerplate_prefix(&candidate);
+        let candidate = if card_is_distinct {
+            Some(clean_card)
+        } else if let Some(text) = todo_text {
+            Some(text)
+        } else if !prompt_lines[i].is_empty() {
+            prompt_indices.push(i);
+            None
+        } else if !clean_card.is_empty() {
+            Some(clean_card)
+        } else {
+            Some("子代理".to_string())
+        };
+        candidates.push(candidate);
+    }
+
+    let mut tags: Vec<Option<String>> = Vec::with_capacity(entries.len());
+    let mut bodies: Vec<String> = Vec::with_capacity(entries.len());
+    for (i, candidate) in candidates.into_iter().enumerate() {
+        let raw = candidate
+            .unwrap_or_else(|| pick_distinct_prompt_line(i, &prompt_indices, &prompt_lines));
+        let (tag, body) = strip_boilerplate_prefix(&raw);
         tags.push(tag);
         bodies.push(body);
     }
@@ -662,6 +716,31 @@ impl Render for SubagentPane {
     }
 }
 
+pub(super) fn subagent_context_label(run: &SubagentRun, active: bool) -> Option<String> {
+    let (tokens, reported) = run.live_context_tokens(active);
+    if tokens == 0 {
+        return None;
+    }
+    let short = crate::usage::short_tokens(tokens);
+    Some(if reported { short } else { format!("~{short}") })
+}
+
+pub(super) fn subagent_row_tooltip(
+    full_title: &str,
+    status: TaskStatus,
+    run: &SubagentRun,
+) -> String {
+    let active = status.is_active();
+    let mut meta = vec![status.label().to_string()];
+    if let Some(ctx) = subagent_context_label(run, active) {
+        meta.push(format!("上下文 {ctx}"));
+    }
+    if let Some((total, _)) = task_token_meta(run, active) {
+        meta.push(format!("累计 {total}"));
+    }
+    format!("{full_title}\n{}", meta.join(" · "))
+}
+
 impl ChatApp {
     /// 子代理 Pane 的正文：点一条在对话区打开它的过程。
     ///
@@ -697,11 +776,8 @@ impl ChatApp {
              }| {
                 let task = id.to_owned();
                 let id = ElementId::Name(format!("subagent-row-{}-{id}", session.token).into());
-                let tokens = task_token_meta(run, status.is_active());
-                let tip = match &tokens {
-                    Some((label, _)) => format!("{full_title}\n{} · {label}", status.label()),
-                    None => format!("{full_title}\n{}", status.label()),
-                };
+                let ctx_label = subagent_context_label(run, status.is_active());
+                let tip = subagent_row_tooltip(&full_title, status, run);
                 div()
                     .id(id)
                     .h_flex()
@@ -726,17 +802,22 @@ impl ChatApp {
                             .font_weight(FontWeight::MEDIUM)
                             .child(short_title),
                     )
-                    .when_some(tokens, |d, (label, _)| {
-                        d.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(TEXT_SMALL)
-                                .text_color(rgb(INK_SOFT))
-                                .font_features(tabular_nums())
-                                .child(label),
-                        )
-                    })
-                    .child(Icon::new(IconAll::ChevronRight).size_3().text_color(rgb(INK_FAINT)))
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .text_size(TEXT_META)
+                            .text_color(rgb(INK_SOFT))
+                            .font_features(tabular_nums())
+                            .when_some(ctx_label, |d, label| d.child(label))
+                            .child(
+                                Icon::new(IconAll::ChevronRight)
+                                    .size_3()
+                                    .text_color(rgb(INK_FAINT)),
+                            ),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.open_task(task.clone(), cx)))
             },
         );
@@ -903,5 +984,114 @@ mod tests {
         assert!(!titles[1].0.starts_with("请帮我"), "应剥离通用套话前缀: {}", titles[1].0);
         assert!(titles[1].0.starts_with("全面排查并重构"), "{}", titles[1].0);
         assert!(display_width(titles[1].0.as_ref()) <= SIDEBAR_TITLE_MAX_WIDTH, "{}", titles[1].0);
+    }
+
+    #[core::prelude::v1::test]
+    fn short_title_keeps_long_explicit_card_descriptions_over_shared_prompt_header() {
+        let shared_header = "项目路径：D:/360MoveData/Users/asus/Desktop/reverse_plantvszoombie";
+        let descs = [
+            "组A：花园剩余场景补基准（蘑菇园/水族馆/智慧树）",
+            "组B：挑战模式C类道具逐项取证 0x25/0x26/0x27/0x29/0x2A",
+            "组B：挑战模式C类道具逐项取证 0x2C/0x2F/0x31/0x47/0x48",
+            "组C：战斗内视觉验收可复现重放机制",
+        ];
+        let cards =
+            [test_card(descs[0]), test_card(descs[1]), test_card(descs[2]), test_card(descs[3])];
+        let runs = [
+            test_run(
+                "general-purpose",
+                &format!("{shared_header}\n补齐花园其余场景基线截图"),
+                None,
+            ),
+            test_run(
+                "general-purpose",
+                &format!("{shared_header}\n核对挑战模式 C 类道具前五项"),
+                None,
+            ),
+            test_run(
+                "general-purpose",
+                &format!("{shared_header}\n核对挑战模式 C 类道具后五项"),
+                None,
+            ),
+            test_run(
+                "general-purpose",
+                &format!("{shared_header}\n搭建战斗内可复现重放验收"),
+                None,
+            ),
+        ];
+        let entries: Vec<_> = cards.iter().zip(runs.iter()).collect();
+        let titles = compose_sidebar_titles(&entries, &[]);
+        let shorts: Vec<&str> = titles.iter().map(|(s, _)| s.as_ref()).collect();
+
+        let unique: HashSet<&str> = shorts.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "4 个子代理短标题应互不相同: {shorts:?}");
+        for (idx, (short, full)) in titles.iter().enumerate() {
+            assert!(!short.starts_with("项目路径"), "不应回退到共享项目路径首行: {short}");
+            assert!(
+                display_width(short.as_ref()) <= SIDEBAR_TITLE_MAX_WIDTH,
+                "超出侧栏宽度限制: {short}"
+            );
+            assert!(full.contains(descs[idx]), "完整标题应包含 description: {full}");
+        }
+        assert!(shorts[0].starts_with("组A"), "{shorts:?}");
+        assert!(shorts[1].contains("0x25"), "{shorts:?}");
+        assert!(shorts[2].contains("0x2C"), "{shorts:?}");
+        assert!(shorts[3].starts_with("组C"), "{shorts:?}");
+    }
+
+    #[core::prelude::v1::test]
+    fn short_title_skips_shared_leading_prompt_lines_when_card_has_no_distinct_description() {
+        let cards = [test_card(""), test_card("子代理"), test_card("")];
+        let runs = [
+            test_run(
+                "general-purpose",
+                "项目路径：D:/360MoveData/Users/asus/Desktop/demo\n请遵守约定\n排查音频解码卡顿",
+                None,
+            ),
+            test_run(
+                "general-purpose",
+                "项目路径：D:/360MoveData/Users/asus/Desktop/demo\n请遵守约定\n修复存档读写校验",
+                None,
+            ),
+            test_run(
+                "general-purpose",
+                "项目路径：D:/360MoveData/Users/asus/Desktop/demo\n请遵守约定\n补充战斗结算单测",
+                None,
+            ),
+        ];
+        let entries: Vec<_> = cards.iter().zip(runs.iter()).collect();
+        let titles = compose_sidebar_titles(&entries, &[]);
+        let shorts: Vec<&str> = titles.iter().map(|(s, _)| s.as_ref()).collect();
+        assert_eq!(shorts, vec!["排查音频解码卡顿", "修复存档读写校验", "补充战斗结算单测"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_context_label_formats_estimated_reported_and_completed_states() {
+        let mut run = SubagentRun::default();
+        assert_eq!(subagent_context_label(&run, true), None);
+
+        // 尚未收到端点上报时，用流式估算并带 `~` 前缀
+        run.streamed.push(&"a".repeat(1_680));
+        assert_eq!(subagent_context_label(&run, true).as_deref(), Some("~420"));
+
+        // 收到端点准数后在当前上下文上继续累加未结算的流式估算，且不再带 `~`
+        run.streamed.clear();
+        run.context_tokens = 86_000;
+        run.streamed.push(&"a".repeat(400));
+        assert_eq!(subagent_context_label(&run, true).as_deref(), Some("86.1K"));
+
+        // 结束后不再附加流式估算
+        assert_eq!(subagent_context_label(&run, false).as_deref(), Some("86K"));
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_row_tooltip_combines_status_context_and_total_usage() {
+        let mut run = SubagentRun::default();
+        run.context_tokens = 12_400;
+        run.usage.input = 30_000;
+        run.usage.output = 2_500;
+        run.usage.reported = true;
+        let tip = subagent_row_tooltip("组A：补基准", TaskStatus::Running, &run);
+        assert_eq!(tip, "组A：补基准\n进行中 · 上下文 12.4K · 累计 32.5K token");
     }
 }

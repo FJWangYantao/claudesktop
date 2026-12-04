@@ -212,6 +212,7 @@ impl ChatApp {
                 .zip(&self.settings.builtin.profiles)
                 .any(|(a, b)| a.params.thinking != b.params.thinking)
             || new.subagent_model != self.settings.subagent_model
+            || new.subagent_thinking != self.settings.subagent_thinking
             || new.chat.model != self.settings.chat.model
             || new.orchestrator != self.settings.orchestrator;
         let restart_builtin = builtin_restart_needed(&self.settings, &new);
@@ -461,6 +462,7 @@ impl ChatApp {
         s.memory_suggest = f.memory_suggest;
         s.suggest_model = value(&f.suggest_model, cx);
         s.subagent_model = f.subagent_model.clone();
+        s.subagent_thinking = f.subagent_thinking;
         s.subagent_concurrency = clamp_subagent_concurrency(
             value(&f.subagent_concurrency, cx).parse().unwrap_or(DEFAULT_SUBAGENT_CONCURRENCY),
         );
@@ -693,8 +695,15 @@ impl ChatApp {
                             if let Some(p) = app.settings_form.profiles.get_mut(i) {
                                 p.set_models(&models);
                             }
-                            app.settings_form.fetch_result =
-                                Some((false, format!("连上了，获取到 {n} 个模型").into(), None));
+                            app.settings_form.fetch_result = Some(if n == 0 {
+                                (
+                                    true,
+                                    "端点连上了，但没返回可识别的模型；可在清单里手填模型名".into(),
+                                    None,
+                                )
+                            } else {
+                                (false, format!("连上了，获取到 {n} 个模型").into(), None)
+                            });
                         }
                         if why == Fetch::Verify {
                             let profile = app.settings.builtin.current();
@@ -756,7 +765,7 @@ impl ChatApp {
         .detach();
     }
 
-    /// 只替换新会话的模型配置，已有会话继续持有原档案。
+    /// 替换新会话的模型配置；子任务模型（按端点规则）和思考强度同步到已有会话，其余配置仍由原会话持有。
     fn refresh_builtin_models(&mut self) -> bool {
         let Some(slot) = self.slot("builtin").filter(|s| s.started) else { return true };
         let Some(kernel) = slot.builtin.upgrade() else { return false };

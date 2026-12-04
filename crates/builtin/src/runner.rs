@@ -104,13 +104,7 @@ pub(super) fn run_background(
     for receipt in other_receipts {
         inner.emit(Some(&session), receipt);
     }
-    let goal = inner.sessions.lock().unwrap().get_mut(&session).and_then(|state| {
-        state.waiting_goal.take_if(|(origin, _)| Arc::ptr_eq(origin, &flag)).map(|(_, goal)| goal)
-    });
-    if goal.is_some() {
-        let waiting = bgtasks::has_followup(inner.kernel_id, &session, &flag);
-        inner.checkpoint_goal(&session, &flag, None, Some(waiting));
-    }
+    let goal = inner.resume_waiting_goal(&session, &flag);
     run_turn(inner, session, flag, goal);
 }
 
@@ -141,6 +135,7 @@ pub(super) fn run_recovered_goal(
     inner.reset_denials(&session);
     inner.emit(Some(&session), KernelEvent::GoalResumed { context });
     inner.mark_goal_evidence_reopened(&session);
+    inner.adopt_active_goal_background(&session, &flag);
     run_turn(inner, session, flag, Some(goal));
 }
 
@@ -195,11 +190,21 @@ impl Drop for HistoryActivityGuard {
     }
 }
 
+/// 连续没有新工具/子任务进展却被验收打回的次数上限（允许最多 2 次重试，第 3 次直接熔断）。
+const MAX_STALLED_GOAL_REVIEWS: u32 = 3;
+/// 单次目标累计被验收打回 `continue` 的总上限（即便中间穿插工具调用也封顶防空转）。
+const MAX_GOAL_CONTINUE_REVIEWS: u32 = 8;
+/// 单轮内自动压缩的最大次数；失败或压完仍超阈值也会直接停止本轮继续自动压缩。
+const MAX_AUTO_COMPACTS_PER_TURN: u32 = 3;
+/// 连续全部工具调用都失败的步数上限（涵盖主会话和子会话，防 500 步空烧）。
+const MAX_CONSECUTIVE_FAILED_STEPS: u32 = 8;
+
 /// 目标和剩余请求预算。命令等待期间随发起轮保存，结果回来后继续消耗同一份预算。
 pub(super) struct Goal {
     pub(super) guidance: Option<String>,
     pub(super) objective: String,
     pub(super) remaining: usize,
+    pub(super) continue_reviews: u32,
 }
 
 /// 跑工具循环，当场报用量；收尾后再跑钩子、标题和记忆。
@@ -343,12 +348,15 @@ fn run_steps_with_goal(
     // 上一步刚压缩过（不连着压两次）/ 这一轮已经因为超限报错压缩过（只压一次）
     let mut just_compacted = false;
     let mut overflow_compacted = false;
+    let mut auto_compacts: u32 = 0;
+    let mut auto_compact_disabled = false;
     let mut retrying_empty_length = false;
     // 连着几步的回复被输出上限截断（中间只要有一整步正常就清零）
     let mut truncated_steps: u32 = 0;
     // 连着几步没对用户说话 / 连着几步工具调用全失败（只给主会话的 Code 会话提醒，见下）
     let mut silent_steps: u32 = 0;
     let mut failed_steps: u32 = 0;
+    let mut consecutive_failed_steps: u32 = 0;
     // 会话级档位（输入框下拉选的）按轮取：一轮中途换了档，后面的步骤仍用开头那一档
     //（工具循环中途开 / 关思考，Anthropic 会因上一条助手消息没有 thinking 块报 400）
     let Some((models, session_model, thinking)) = inner
@@ -362,9 +370,15 @@ fn run_steps_with_goal(
     };
     let mut normal_budget = inner.max_steps;
     let mut normal_guidance = None;
-    let (objective, remaining, guidance) = match goal {
-        Some(goal) => (Some(goal.objective.as_str()), &mut goal.remaining, &mut goal.guidance),
-        None => (None, &mut normal_budget, &mut normal_guidance),
+    let mut normal_continue_reviews = 0u32;
+    let (objective, remaining, guidance, continue_reviews) = match goal {
+        Some(goal) => (
+            Some(goal.objective.as_str()),
+            &mut goal.remaining,
+            &mut goal.guidance,
+            &mut goal.continue_reviews,
+        ),
+        None => (None, &mut normal_budget, &mut normal_guidance, &mut normal_continue_reviews),
     };
     let routing = Routing::new(&models, &session_model, thinking, session, objective);
     let restrict_subagents = routing.is_some() && objective.is_none();
@@ -389,7 +403,7 @@ fn run_steps_with_goal(
         }
     }
     let mut previous_candidate = String::new();
-    let mut repeated_reviews = 0;
+    let mut stalled_reviews: u32 = 0;
     let mut goal_waiting = false;
     let config = executor.map_or(&models.provider_config, |route| &route.executor.provider);
     let mut request_thinking = thinking;
@@ -418,12 +432,16 @@ fn run_steps_with_goal(
         // 第 0 步不收：用户消息刚由 `prepare_prompt` 提交，紧跟着再来一条会变成连续两条 user
         // （严格校验角色交替的端点直接 400）；留到第 1 步，或在收尾处继续跑一步。
         if step > 0 {
-            if !child {
-                inner.deliver_ready_subagents(session, flag);
+            if !child && inner.deliver_ready_subagents(session, flag) {
+                previous_candidate.clear();
+                stalled_reviews = 0;
+                consecutive_failed_steps = 0;
             }
             for steer in inner.take_steer(session) {
                 previous_candidate.clear();
-                repeated_reviews = 0;
+                stalled_reviews = 0;
+                *continue_reviews = 0;
+                consecutive_failed_steps = 0;
                 let full = if steer.attachments.is_empty() {
                     steer.text.clone()
                 } else {
@@ -434,7 +452,7 @@ fn run_steps_with_goal(
             }
         }
         // 用量快到窗口：先压缩再请求
-        if !just_compacted {
+        if !just_compacted && !auto_compact_disabled && auto_compacts < MAX_AUTO_COMPACTS_PER_TURN {
             let window = match executor {
                 Some(route) => route.executor.context_window,
                 None => models.window(&session_model),
@@ -451,10 +469,20 @@ fn run_steps_with_goal(
                     transcript_budget(Some(window)),
                 ) {
                     // 压缩本身的用量也并进这一轮（上下文大小由 `Compacted` 报，这里报 0）
-                    Ok(Some(u)) => inner.report_usage(session, u, 0),
+                    Ok(Some(u)) => {
+                        inner.report_usage(session, u, 0);
+                        auto_compacts += 1;
+                        if inner.context_estimate(session) * 100
+                            >= window * compact::AUTO_COMPACT_PERCENT
+                        {
+                            auto_compact_disabled = true;
+                        }
+                    }
                     Ok(None) => {}
-                    // 压缩失败（已报给界面）就带着原样的上下文接着请求
-                    Err(_) if !stopped() => {}
+                    // 压缩失败（已报给界面）就带着原样的上下文接着请求，本轮不再反复自动压
+                    Err(_) if !stopped() => {
+                        auto_compact_disabled = true;
+                    }
                     Err(_) => return Steps::Stopped,
                 }
                 just_compacted = true;
@@ -883,7 +911,14 @@ fn run_steps_with_goal(
                 }
                 *remaining -= 1;
                 inner.checkpoint_goal(session, flag, Some(*remaining), None);
-                let verdict = route.review(inner, session, objective, &text, &stopped);
+                let verdict = route.review(
+                    inner,
+                    session,
+                    objective,
+                    &text,
+                    (stalled_reviews, *continue_reviews),
+                    &stopped,
+                );
                 if stopped() {
                     return Steps::Stopped;
                 }
@@ -898,21 +933,40 @@ fn run_steps_with_goal(
                         return Steps::Failed("目标验收没有可交付的结果。".into());
                     }
                     Ok(Verdict::Continue { message: next }) => {
-                        repeated_reviews = if previous_candidate.trim() == text.trim() {
-                            repeated_reviews + 1
-                        } else {
-                            0
-                        };
-                        if repeated_reviews >= 2 {
+                        stalled_reviews += 1;
+                        *continue_reviews += 1;
+                        let same_candidate = !previous_candidate.is_empty()
+                            && previous_candidate.trim() == text.trim();
+                        if stalled_reviews >= MAX_STALLED_GOAL_REVIEWS
+                            || (stalled_reviews >= 2 && same_candidate)
+                        {
                             return Steps::Failed(format!(
                                 "目标尚未完成，连续多次没有新的执行进展。\n{next}"
                             ));
                         }
+                        if *continue_reviews >= MAX_GOAL_CONTINUE_REVIEWS {
+                            return Steps::Failed(format!(
+                                "目标多次未通过验收，已停止继续重试。\n{next}"
+                            ));
+                        }
+                        let notice = if stalled_reviews >= 2 {
+                            "目标验收仍未通过且无新的工具进展，正在做最后一次复核。"
+                        } else {
+                            "目标尚未通过验收，正在继续处理。"
+                        };
+                        inner.emit(Some(session), KernelEvent::Notice(notice.into()));
                         let excerpt = &text[..text.floor_char_boundary(12_000)];
-                        *guidance = Some(work_guidance(
-                            Some(objective),
-                            &format!("{next}\n\nPrevious candidate:\n{excerpt}"),
-                        ));
+                        let direction = if stalled_reviews >= 2 {
+                            format!(
+                                "Your previous candidate was rejected without any new tool execution. \
+                                 Run the required tool or verification now, or clearly explain the \
+                                 specific blocker instead of rephrasing the previous reply.\n\n\
+                                 {next}\n\nPrevious candidate:\n{excerpt}"
+                            )
+                        } else {
+                            format!("{next}\n\nPrevious candidate:\n{excerpt}")
+                        };
+                        *guidance = Some(work_guidance(Some(objective), &direction));
                         previous_candidate = text;
                         continue;
                     }
@@ -976,11 +1030,13 @@ fn run_steps_with_goal(
         // 「连续失败」按步数：同一步里只要有一个调用成功就清零，全部失败（用户叫停的不算）才加一。
         // 按单个调用数会把「一步里并行试探几条路径、都不存在」误判成卡住
         if outputs.iter().any(|o| !o.stop_turn) {
-            failed_steps = if outputs.iter().any(|o| o.ok) { 0 } else { failed_steps + 1 };
+            let any_ok = outputs.iter().any(|o| o.ok);
+            failed_steps = if any_ok { 0 } else { failed_steps + 1 };
+            consecutive_failed_steps = if any_ok { 0 } else { consecutive_failed_steps + 1 };
         }
         if outputs.iter().any(|o| o.ok) {
             previous_candidate.clear();
-            repeated_reviews = 0;
+            stalled_reviews = 0;
         }
         let results: Vec<_> = outcome
             .tool_calls
@@ -1031,6 +1087,14 @@ fn run_steps_with_goal(
             }
             stop = if objective.is_some() { "goal_blocked" } else { "end_turn" }.into();
             break;
+        }
+        if consecutive_failed_steps >= MAX_CONSECUTIVE_FAILED_STEPS {
+            if goal_waiting {
+                bgtasks::forget_followups(inner.kernel_id, session, Some(flag));
+            }
+            return Steps::Failed(format!(
+                "连续 {consecutive_failed_steps} 步工具调用全部失败，已自动停止。"
+            ));
         }
     }
     if objective.is_some() && stop == "max_turn_requests" {

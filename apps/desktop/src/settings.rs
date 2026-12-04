@@ -567,6 +567,9 @@ pub struct Settings {
     pub suggest_model: String,
     /// 子任务（自研内核的 `task`）用的模型（同一端点）；空 = 跟主会话。插件角色自己写了模型的以角色为准
     pub subagent_model: String,
+    /// 子任务思考强度；None = 跟随主会话
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_thinking: Option<claudesktop_builtin::ThinkingLevel>,
     /// 单个父会话同时运行的子任务上限。
     pub subagent_concurrency: usize,
     /// 一轮结束后让模型提炼「候选」记忆（只进设置页「待确认」，收下才落盘）。默认关：
@@ -709,6 +712,7 @@ impl Default for Settings {
             next_suggestion: false,
             suggest_model: String::new(),
             subagent_model: String::new(),
+            subagent_thinking: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             memory_suggest: false,
             auto_mode: AutoModeSettings::default(),
@@ -1440,9 +1444,10 @@ impl Settings {
         config.provider.deepseek_key = self.deepseek_search_key();
         // 每轮结束提炼候选记忆（默认关，见 `remember` 模块）
         config.memory_suggest = self.memory_suggest;
-        // 子任务用的模型（空 = 跟主会话）
+        // 子任务用的模型（空 = 跟主会话）与思考强度（None = 跟随主会话）
         config.subagent_model =
             Some(self.subagent_model.trim().to_string()).filter(|m| !m.is_empty());
+        config.subagent_thinking = self.subagent_thinking;
         config.subagent_concurrency = self.subagent_concurrency;
         config.orchestrator = self.orchestrator_config()?;
         // 「自动」模式没配好时不出现（设置页保存时会拦住，这里再兜一次）
@@ -2017,6 +2022,25 @@ mod tests {
         assert!(!s.next_suggestion);
         assert!(s.suggest_model.is_empty());
         assert!(s.subagent_model.is_empty());
+        assert_eq!(s.subagent_thinking, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_thinking_defaults_to_none_and_passes_to_builtin_config() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.subagent_thinking, None);
+
+        let mut s = Settings::default();
+        s.builtin.current_mut().base_url = "http://x/v1".into();
+        s.builtin.current_mut().model = "gpt-5.2".into();
+        s.subagent_thinking = Some(claudesktop_builtin::ThinkingLevel::Low);
+
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.subagent_thinking, Some(claudesktop_builtin::ThinkingLevel::Low));
+
+        let config = back.builtin_config(std::path::PathBuf::from(".")).unwrap();
+        assert_eq!(config.subagent_thinking, Some(claudesktop_builtin::ThinkingLevel::Low));
     }
 
     /// 「自动」模式：默认关；开着时必须配好（跟会话走 = 档案配好即可，自选模型 = 要填模型名），

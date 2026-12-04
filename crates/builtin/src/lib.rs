@@ -232,6 +232,8 @@ pub struct BuiltinConfig {
     pub chat_model: Option<String>,
     /// 子任务（`task`）用的模型（同一端点）；None = 跟主会话。角色自己写了模型的以角色为准
     pub subagent_model: Option<String>,
+    /// 子任务思考强度；None = 跟随主会话
+    pub subagent_thinking: Option<ThinkingLevel>,
     /// 主模型负责计划和验收，执行模型在同一会话调用工具。
     pub orchestrator: Option<OrchestratorConfig>,
     /// 每个父会话同时运行的子任务上限（新建与续跑共用）。
@@ -267,6 +269,7 @@ impl BuiltinConfig {
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            subagent_thinking: None,
             orchestrator: None,
             subagent_concurrency: DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
@@ -510,6 +513,7 @@ struct SessionModels {
     classifier: Option<ProviderConfig>,
     chat_model: Option<String>,
     subagent_model: Option<String>,
+    subagent_thinking: Option<ThinkingLevel>,
     context_windows: Arc<Mutex<HashMap<String, u64>>>,
     max_output_tokens: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -534,6 +538,7 @@ impl SessionModels {
             classifier: config.auto_mode.as_ref().and_then(|auto| auto.model.clone()),
             chat_model: config.chat_model.clone(),
             subagent_model: config.subagent_model.clone(),
+            subagent_thinking: config.subagent_thinking,
             context_windows: Arc::new(Mutex::new(config.context_windows.clone())),
             max_output_tokens: Arc::new(Mutex::new(config.max_output_tokens.clone())),
         })
@@ -1367,10 +1372,8 @@ impl Inner {
     ///
     /// 工具循环每走一步就报一次，输入框旁的用量圆环跑着的时候就跟着涨；
     /// `context` 是这次请求结束时上下文里有多少 token（输入 + 输出，缺输入时估算），不知道时报 0——
-    /// 界面把 0 当成「这次不更新上下文」，只并进本轮累计（压缩、子会话的用量都这样报）。
+    /// 界面把 0 当成「这次不更新上下文」，只并进本轮累计（压缩请求传 0，子会话传自己的上下文大小）。
     fn report_usage(&self, session: &str, u: Usage, context: u64) {
-        // 子会话的用量转进主会话的累计里，但它自己的上下文大小和主会话无关
-        let context = if subagent::split_id(session).is_some() { 0 } else { context };
         self.emit(
             Some(session),
             KernelEvent::UsageUpdated {
@@ -1703,10 +1706,42 @@ impl BuiltinKernel {
             })
     }
 
-    /// 此后的新会话使用新档案。旧会话和它的子任务继续共享已有连接。
+    /// 此后的新会话使用新档案；若 `subagent_model` 或 `subagent_thinking` 变化，同步到已有主会话
+    /// （`subagent_model` 设为 `None` 时所有已有主会话生效，指定模型时仅同服务商端点的主会话生效；
+    /// `subagent_thinking` 对所有已有主会话生效）。已在途的父 / 子回合继续持有原快照，不中断当前请求。
     pub fn set_default_models(&self, config: &BuiltinConfig) {
-        *self.inner.default_models.lock().unwrap() =
-            (SessionModels::new(config), config.provider.model.clone());
+        let next = SessionModels::new(config);
+        let (prev_subagent_model, prev_subagent_thinking) = {
+            let mut defaults = self.inner.default_models.lock().unwrap();
+            let prev = (defaults.0.subagent_model.clone(), defaults.0.subagent_thinking);
+            *defaults = (next, config.provider.model.clone());
+            prev
+        };
+        let model_changed = prev_subagent_model != config.subagent_model;
+        let thinking_changed = prev_subagent_thinking != config.subagent_thinking;
+        if model_changed || thinking_changed {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            for (id, state) in sessions.iter_mut() {
+                if subagent::split_id(id).is_some() {
+                    continue;
+                }
+                let update_model = model_changed
+                    && (config.subagent_model.is_none()
+                        || state.models.provider_config.same_endpoint(&config.provider))
+                    && state.models.subagent_model != config.subagent_model;
+                let update_thinking =
+                    thinking_changed && state.models.subagent_thinking != config.subagent_thinking;
+                if update_model || update_thinking {
+                    let models = Arc::make_mut(&mut state.models);
+                    if update_model {
+                        models.subagent_model = config.subagent_model.clone();
+                    }
+                    if update_thinking {
+                        models.subagent_thinking = config.subagent_thinking;
+                    }
+                }
+            }
+        }
     }
 
     /// 创建内核。进程内无握手，立即报告 `Connected`。

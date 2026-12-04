@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod blocks;
 pub(crate) mod cache;
 pub(crate) mod layout;
+pub(crate) mod nav;
 pub(crate) mod replay;
 pub(crate) mod wheel;
 pub(crate) mod wheel_trace;
@@ -27,6 +28,7 @@ pub use layout::{
     Activity, LIVE_CMD_PREVIEW_LINES, LIVE_PARALLEL_MAX, LIVE_THINK_LINES, ListMetrics,
     LivePreview, LivePreviewContent, Row, RowLayout, StepGroup, TurnSummary, TurnUsage,
 };
+pub use nav::{RAIL_MAX_BARS, active_bar_for_turn, sample_rail_indices};
 
 pub use wheel::{DEFAULT_FRAME_DT, WheelInput, WheelScroll};
 
@@ -258,6 +260,9 @@ pub struct Session {
     pub wheel: Option<WheelInput>,
     /// 跟随状态机（滞回 + 方向 + 强制跟随窗口，见 [`ScrollFollow`]）
     pub follow: ScrollFollow,
+    /// 对话区导航缓存（用户消息锚点）与上滑提示状态
+    pub(crate) nav_anchors: nav::UserAnchorCache,
+    pub(crate) nav: nav::ScrollNavState,
     /// 展开 / 收起卡片时把被点的那一行钉在屏幕原位（GPUI 版的 `pinNode`）
     pub pin: Option<RowPin>,
     /// 刚在权限卡上「拒绝并说明」或提问面板「自己说」：输入框的占位文字提示，用户输入或发送时清掉
@@ -364,6 +369,9 @@ pub struct SubagentRun {
     /// 本子任务累计消耗的 token（实时来自 `UsageUpdated { task: Some(..) }`，重放来自 `SubagentFinished`）
     #[serde(default)]
     pub usage: TurnUsage,
+    /// 子任务最近一次请求结束时的上下文 token
+    #[serde(default)]
+    pub context_tokens: u64,
     /// 端点尚未上报本步用量时的流式输出估算（只在内存里）
     #[serde(skip)]
     pub streamed: Streamed,
@@ -398,6 +406,18 @@ impl SubagentRun {
         if self.usage.reported || reported_total > 0 {
             let extra = if running { self.streamed.tokens() } else { 0 };
             (reported_total.saturating_add(extra), true)
+        } else if running {
+            (self.streamed.tokens(), false)
+        } else {
+            (0, false)
+        }
+    }
+
+    /// 子任务当前上下文大小及是否为端点准数（`false` = 仅流式估算）。
+    pub fn live_context_tokens(&self, running: bool) -> (u64, bool) {
+        if self.context_tokens > 0 {
+            let extra = if running { self.streamed.tokens() } else { 0 };
+            (self.context_tokens.saturating_add(extra), true)
         } else if running {
             (self.streamed.tokens(), false)
         } else {
@@ -708,6 +728,8 @@ impl Session {
             reveal: None,
             wheel: None,
             follow: ScrollFollow::default(),
+            nav_anchors: nav::UserAnchorCache::default(),
+            nav: nav::ScrollNavState::default(),
             pin: None,
             stopping: false,
             steering: None,
@@ -1391,6 +1413,7 @@ impl Session {
     pub fn follow_tail(&mut self) {
         self.display_scroll = None;
         self.wheel = None;
+        self.nav.disarm();
         self.follow.follow_tail(&self.list);
     }
 
@@ -6382,13 +6405,14 @@ mod tests {
             None,
         );
         assert_eq!(s.subagents["t1"].live_total_tokens(true), (2, false));
+        assert_eq!(s.subagents["t1"].live_context_tokens(true), (2, false));
 
         s.apply_event(
             KernelEvent::UsageUpdated {
                 input_tokens: 100,
                 output_tokens: 40,
                 reasoning_tokens: 10,
-                context_tokens: 0,
+                context_tokens: 18_600,
                 cache_read_tokens: 0,
                 task: Some("t1".into()),
             },
@@ -6397,6 +6421,45 @@ mod tests {
         assert_eq!(s.context_tokens, 2_500);
         assert_eq!(s.cache_hit, Some(75));
         assert_eq!(s.subagents["t1"].live_total_tokens(true), (140, true));
+        assert_eq!(s.subagents["t1"].live_context_tokens(true), (18_600, true));
+
+        // 下一步流式输出期间，子任务上下文在已有基准上实时递增
+        s.apply_event(
+            KernelEvent::SubagentChunk {
+                task: "t1".into(),
+                text: "12345678".into(),
+                thought: false,
+            },
+            None,
+        );
+        assert_eq!(s.subagents["t1"].live_context_tokens(true), (18_602, true));
+
+        // 压缩摘要等 context_tokens == 0 的请求不覆盖已有上下文；压缩后报出新上下文时覆盖更新
+        s.apply_event(
+            KernelEvent::UsageUpdated {
+                input_tokens: 200,
+                output_tokens: 50,
+                reasoning_tokens: 0,
+                context_tokens: 0,
+                cache_read_tokens: 0,
+                task: Some("t1".into()),
+            },
+            None,
+        );
+        assert_eq!(s.subagents["t1"].live_context_tokens(true), (18_600, true));
+        s.apply_event(
+            KernelEvent::UsageUpdated {
+                input_tokens: 4_000,
+                output_tokens: 200,
+                reasoning_tokens: 0,
+                context_tokens: 4_200,
+                cache_read_tokens: 0,
+                task: Some("t1".into()),
+            },
+            None,
+        );
+        assert_eq!(s.subagents["t1"].live_context_tokens(true), (4_200, true));
+        assert_eq!(s.context_tokens, 2_500);
 
         // 结束事件带总用量：覆盖而不是二次累加
         s.apply_event(

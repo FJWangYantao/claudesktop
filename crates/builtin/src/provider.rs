@@ -890,6 +890,17 @@ impl ProviderConfig {
         };
         format!("builtin:{proto}{base_url}#{model}")
     }
+
+    /// 同一协议、同一端点地址（忽略首尾空白、末尾斜杠与大小写）且同一 API Key 视为同一服务商端点。
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self
+                .base_url
+                .trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(other.base_url.trim().trim_end_matches('/'))
+            && self.api_key == other.api_key
+    }
 }
 
 /// 消息内容的一段：文本或图片（base64）。
@@ -1235,7 +1246,19 @@ pub(crate) fn parse_model_list(data: &[Value]) -> Vec<ModelInfo> {
     ];
     data.iter()
         .filter_map(|m| {
-            let id = m.get("id")?.as_str()?.to_owned();
+            // 有的中转站条目直接是字符串、只给 `name`/`model`，或 `id` 是数字
+            if let Some(id) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(ModelInfo {
+                    id: id.to_owned(),
+                    context_window: None,
+                    max_output_tokens: None,
+                });
+            }
+            let id = ["id", "name", "model"].iter().find_map(|k| match m.get(*k)? {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })?;
             let num = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|n| *n > 0);
             let context_window = WINDOW_KEYS.iter().find_map(|k| num(m.get(*k)));
             let max_output_tokens = OUTPUT_KEYS
@@ -1245,6 +1268,19 @@ pub(crate) fn parse_model_list(data: &[Value]) -> Vec<ModelInfo> {
             Some(ModelInfo { id, context_window, max_output_tokens })
         })
         .collect()
+}
+
+/// `GET /models` 响应正文 → 模型条目。认 `{"data":[…]}`、`{"models":[…]}` 和顶层直接是数组；
+/// 都不是就报错（别悄悄当成空列表，用户会以为获取成功了）。
+pub(crate) fn parse_models_response(text: &str) -> anyhow::Result<Vec<ModelInfo>> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| anyhow::anyhow!("模型列表不是 JSON: {e}"))?;
+    let data = value
+        .as_array()
+        .or_else(|| value.get("data").and_then(Value::as_array))
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .ok_or_else(|| anyhow::anyhow!("模型列表缺少 data / models 数组"))?;
+    Ok(parse_model_list(data))
 }
 
 /// 一次流式补全的结果（协议无关；`finish_reason` 用 OpenAI 词汇）。
@@ -2235,5 +2271,35 @@ mod tests {
         ));
         assert!(!is_transient_stream_error("读取流失败: provider 错误: invalid_api_key provided"));
         assert!(!is_transient_stream_error("读取流失败: provider 错误: context_length_exceeded"));
+    }
+
+    #[test]
+    fn same_endpoint_normalizes_url_and_checks_protocol_and_key() {
+        let base = ProviderConfig {
+            protocol: Protocol::OpenAiCompat,
+            base_url: "https://api.example.com/v1".into(),
+            api_key: Some("k1".into()),
+            model: "m1".into(),
+            ..Default::default()
+        };
+        let normalized = ProviderConfig {
+            base_url: "  HTTPS://API.EXAMPLE.COM/v1/ ".into(),
+            model: "m2".into(),
+            ..base.clone()
+        };
+        assert!(base.same_endpoint(&normalized));
+
+        let diff_proto = ProviderConfig { protocol: Protocol::Anthropic, ..base.clone() };
+        assert!(!base.same_endpoint(&diff_proto));
+
+        let diff_url =
+            ProviderConfig { base_url: "https://other.example.com/v1".into(), ..base.clone() };
+        assert!(!base.same_endpoint(&diff_url));
+
+        let diff_key = ProviderConfig { api_key: Some("k2".into()), ..base.clone() };
+        assert!(!base.same_endpoint(&diff_key));
+
+        let no_key = ProviderConfig { api_key: None, ..base.clone() };
+        assert!(!base.same_endpoint(&no_key));
     }
 }

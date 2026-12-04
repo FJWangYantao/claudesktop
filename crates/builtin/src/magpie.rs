@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::provider::{ModelInfo, parse_model_list};
+use crate::provider::ModelInfo;
 
 /// 自研内核连网关用的 key：`magpie-<应用名>`，magpie 按它把用量记到我们名下。
 pub const GATEWAY_KEY: &str = "magpie-claudesktop";
@@ -87,8 +87,7 @@ pub fn models(port: u16) -> anyhow::Result<Vec<ModelInfo>> {
 
 /// `/v1/models` 的应答 → 模型条目（复用 provider 的解析，窗口字段各家都认）。
 fn parse_models(text: &str) -> anyhow::Result<Vec<ModelInfo>> {
-    let value: Value = serde_json::from_str(text)?;
-    Ok(parse_model_list(value.get("data").and_then(Value::as_array).map_or(&[], Vec::as_slice)))
+    crate::provider::parse_models_response(text)
 }
 
 /// `/api/hello` 的应答 → 版本号；`name` 不是 `magpie` 的不算（端口被别家占了）。

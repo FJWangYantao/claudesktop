@@ -198,6 +198,7 @@ pub struct SettingsForm {
     /// 输入补全用的模型；空 = 跟会话的
     suggest_model: Entity<InputState>,
     subagent_model: String,
+    subagent_thinking: Option<ThinkingLevel>,
     subagent_concurrency: Entity<InputState>,
     /// 一轮结束后提炼候选记忆开着没有（保存才生效，会重启自研内核）
     memory_suggest: bool,
@@ -317,6 +318,7 @@ impl SettingsForm {
             next_suggestion: false,
             suggest_model,
             subagent_model: String::new(),
+            subagent_thinking: None,
             subagent_concurrency,
             memory_suggest: false,
             chat_model,
@@ -567,6 +569,7 @@ impl ChatApp {
             || draft.suggest_model != saved.suggest_model
             || draft.orchestrator != saved.orchestrator
             || draft.subagent_model != saved.subagent_model
+            || draft.subagent_thinking != saved.subagent_thinking
             || draft.subagent_concurrency != saved.subagent_concurrency
             || draft.chat != saved.chat
             || draft.usage_gateway != saved.usage_gateway
@@ -952,6 +955,43 @@ pub(super) fn active_thinking(
         return current.filter(|c| *c == ThinkingLevel::Default);
     }
     current.and_then(|c| spec.resolve(c)).or(current)
+}
+
+pub(super) fn subagent_thinking_options(
+    protocol: Protocol,
+    subagent_model: &str,
+    current: Option<ThinkingLevel>,
+) -> Vec<(Option<ThinkingLevel>, &'static str)> {
+    let mut options = vec![(None, "跟随主会话")];
+    let model = subagent_model.trim();
+    if !model.is_empty() {
+        let spec = claudesktop_builtin::thinking_spec(protocol, model);
+        if spec.is_known() {
+            options.extend(spec.choices().iter().map(|level| (Some(*level), level.label())));
+        } else {
+            options.push((Some(ThinkingLevel::Default), ThinkingLevel::Default.label()));
+        }
+        return options;
+    }
+    options.push((Some(ThinkingLevel::Off), ThinkingLevel::Off.label()));
+    options.extend(ThinkingLevel::ON.iter().map(|level| (Some(*level), level.label())));
+    if current == Some(ThinkingLevel::Default) {
+        options.push((Some(ThinkingLevel::Default), ThinkingLevel::Default.label()));
+    }
+    options
+}
+
+pub(super) fn active_subagent_thinking(
+    protocol: Protocol,
+    subagent_model: &str,
+    current: Option<ThinkingLevel>,
+) -> Option<ThinkingLevel> {
+    let model = subagent_model.trim();
+    if model.is_empty() {
+        return current;
+    }
+    let spec = claudesktop_builtin::thinking_spec(protocol, model);
+    active_thinking(&spec, current)
 }
 
 /// 「自动」模式的说明（拦什么、放什么、判不出来怎么办）。
@@ -1364,6 +1404,56 @@ mod model_management_tests {
         assert_eq!(
             active_thinking(&unknown, Some(ThinkingLevel::Default)),
             Some(ThinkingLevel::Default)
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn subagent_thinking_options_adapt_to_inherited_and_fixed_models() {
+        // 跟随主会话时保留全部通用档位；只有存过兜底才多给一项兜底
+        let generic = subagent_thinking_options(Protocol::OpenAiCompat, "", None);
+        assert_eq!(generic[0], (None, "跟随主会话"));
+        assert_eq!(generic[1], (Some(ThinkingLevel::Off), "关"));
+        assert_eq!(generic.last(), Some(&(Some(ThinkingLevel::Max), "最高")));
+        assert_eq!(
+            active_subagent_thinking(Protocol::OpenAiCompat, "", Some(ThinkingLevel::Medium)),
+            Some(ThinkingLevel::Medium)
+        );
+
+        let with_default =
+            subagent_thinking_options(Protocol::OpenAiCompat, "", Some(ThinkingLevel::Default));
+        assert_eq!(with_default.last(), Some(&(Some(ThinkingLevel::Default), "兜底")));
+
+        // 指定已知模型（如 glm-5.3）：按能力表裁剪，且不支持的 Off 降级到 Low
+        let glm =
+            subagent_thinking_options(Protocol::OpenAiCompat, "glm-5.3", Some(ThinkingLevel::Off));
+        assert_eq!(
+            glm,
+            vec![
+                (None, "跟随主会话"),
+                (Some(ThinkingLevel::Low), "低"),
+                (Some(ThinkingLevel::High), "高"),
+                (Some(ThinkingLevel::Max), "最高"),
+            ]
+        );
+        assert_eq!(
+            active_subagent_thinking(Protocol::OpenAiCompat, "glm-5.3", Some(ThinkingLevel::Off)),
+            Some(ThinkingLevel::Low)
+        );
+
+        // 指定未知模型：只显示「跟随主会话 / 兜底」
+        let unknown = subagent_thinking_options(
+            Protocol::OpenAiCompat,
+            "custom-unknown",
+            Some(ThinkingLevel::High),
+        );
+        assert_eq!(unknown, vec![(None, "跟随主会话"), (Some(ThinkingLevel::Default), "兜底")]);
+        assert_eq!(
+            active_subagent_thinking(
+                Protocol::OpenAiCompat,
+                "custom-unknown",
+                Some(ThinkingLevel::High)
+            ),
+            None
         );
     }
 }

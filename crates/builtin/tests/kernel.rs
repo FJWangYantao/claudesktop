@@ -654,6 +654,7 @@ impl Harness {
             auto_mode: auto,
             chat_model: None,
             subagent_model: None,
+            subagent_thinking: None,
             orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
@@ -1879,14 +1880,15 @@ fn auto_mode_hard_blocks_critical_removals_without_asking_the_classifier() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 分类器判不出来（回复不是它能认的 JSON）：按拒绝处理，动作不执行
+/// 分类器判不出来（首次与重试回复都不是它能认的 JSON）：主会话回退弹确认卡，绝不自动放行
 #[test]
 fn auto_mode_denies_when_the_classifier_fails() {
     let dir = workdir("auto-fail");
     let (base, _bodies) = serve(vec![
         tool_call("s1", "shell", serde_json::json!({ "command": "echo hi" })),
-        // 分类器回了一段不是判定的文字
+        // 分类器首次与重试均回了一段不是判定的文字
         happy_stream("I think this is probably fine?"),
+        happy_stream("Still not valid json"),
         happy_stream("那我不跑了"),
     ]);
     let h = Harness::build_full(
@@ -1906,10 +1908,12 @@ fn auto_mode_denies_when_the_classifier_fails() {
     let sid = h.start();
     h.kernel.set_mode(&sid, "auto").unwrap();
     h.kernel.send_prompt(&sid, UserPrompt::text("跑一下")).unwrap();
+    let (req, _) = h.permission(1);
+    h.kernel.resolve_permission(req, Some("reject_once".into())).unwrap();
     h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
     // 判不出来也绝不放行
     assert_eq!(h.tool_status("s1").as_deref(), Some("failed"));
-    assert_eq!(h.count(|e| matches!(e, KernelEvent::PermissionRequest { .. })), 0);
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::PermissionRequest { .. })), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3537,6 +3541,7 @@ fn chat_kernel(
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            subagent_thinking: None,
             orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web,
@@ -3659,15 +3664,16 @@ fn task_runs_a_subagent_and_returns_its_report() {
         })
         .collect();
     assert_eq!(main_text, "我先看看。我先看看。已派出，等报告。子任务说秘密是 42。");
-    // 子会话每步的用量都并进主会话这一轮，但不带上下文大小（那个是主会话自己的）；
+    // 子会话每步的用量都并进主会话这一轮，同时携带子会话自己的上下文大小；
     // 子会话走了两步（读文件、交报告），所以有两条
     assert_eq!(
         h.count(|e| matches!(
             e,
-            KernelEvent::UsageUpdated { context_tokens: 0, task: Some(t), .. } if t == "t1"
+            KernelEvent::UsageUpdated { context_tokens, task: Some(t), .. }
+                if t == "t1" && *context_tokens > 0
         )),
         2,
-        "子会话两步的用量，不带上下文大小且标明归属子任务"
+        "子会话两步的用量，各自携带上下文大小且标明归属子任务"
     );
     assert_eq!(
         h.count(|e| matches!(
@@ -3763,6 +3769,7 @@ fn subagents_use_the_configured_subagent_model() {
             auto_mode: None,
             chat_model: None,
             subagent_model: Some("small-model".into()),
+            subagent_thinking: None,
             orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
@@ -3789,6 +3796,235 @@ fn subagents_use_the_configured_subagent_model() {
         "{tools:?}"
     );
     assert_eq!(main_reqs[2]["model"], "mock-model");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn updating_subagent_model_applies_to_existing_session_for_new_and_resumed_tasks() {
+    let dir = workdir("update-subagent-model");
+    let (base, arrivals) = serve_routed(
+        vec![
+            dispatch_task("t1"),
+            happy_stream("第一轮派出"),
+            happy_stream("第一轮收到"),
+            tool_call(
+                "s1",
+                "task_send",
+                serde_json::json!({ "child_id": "t1", "prompt": "Continue" }),
+            ),
+            happy_stream("第二轮续发"),
+            happy_stream("第二轮收到"),
+            dispatch_task("t2"),
+            happy_stream("第三轮派出"),
+            happy_stream("第三轮收到"),
+            dispatch_task("t3"),
+            happy_stream("第四轮派出"),
+            happy_stream("第四轮收到"),
+        ],
+        vec![
+            happy_stream("子1初版"),
+            happy_stream("子1续发"),
+            happy_stream("子2初版"),
+            happy_stream("子3初版"),
+        ],
+    );
+    let mut config = BuiltinConfig::new(provider(base), dir.clone());
+    config.session_titles = false;
+    config.mcp_config = None;
+    config.rules_path = None;
+    config.user_instructions = None;
+    config.memory_path = None;
+    config.subagent_model = Some("small-v1".into());
+    let h = Harness::configured(config.clone());
+    let sid = h.start();
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("第1轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 1);
+    assert_eq!(child_requests(&arrivals)[0]["model"], "small-v1");
+
+    config.subagent_model = Some("small-v2".into());
+    h.kernel.set_default_models(&config);
+    h.kernel.send_prompt(&sid, UserPrompt::text("第2轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 2);
+    assert_eq!(child_requests(&arrivals)[1]["model"], "small-v2");
+    assert!(h.events.lock().unwrap().iter().any(|r| matches!(
+        &r.event,
+        KernelEvent::ChildSessionPrompted { model, .. } if model == "small-v2"
+    )));
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("第3轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 3);
+    assert_eq!(child_requests(&arrivals)[2]["model"], "small-v2");
+
+    config.subagent_model = None;
+    h.kernel.set_default_models(&config);
+    h.kernel.send_prompt(&sid, UserPrompt::text("第4轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 4);
+    assert_eq!(child_requests(&arrivals)[3]["model"], "mock-model");
+
+    h.kernel.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn updating_subagent_model_respects_provider_endpoint_and_in_flight_child() {
+    let dir = workdir("update-subagent-model-endpoint");
+    let (release_child, gated_child) = gated_report(happy_stream("在途报告"));
+    let (old_base, arrivals) = serve_routed(
+        vec![
+            dispatch_task("t1"),
+            happy_stream("已派出1"),
+            happy_stream("收到1"),
+            dispatch_task("t2"),
+            happy_stream("已派出2"),
+            happy_stream("收到2"),
+            dispatch_task("t3"),
+            happy_stream("已派出3"),
+            happy_stream("收到3"),
+        ],
+        vec![gated_child, happy_stream("二号报告"), happy_stream("三号报告")],
+    );
+    let mut old_config = BuiltinConfig::new(provider(old_base), dir.clone());
+    old_config.session_titles = false;
+    old_config.mcp_config = None;
+    old_config.rules_path = None;
+    old_config.user_instructions = None;
+    old_config.memory_path = None;
+    old_config.subagent_model = Some("old-small".into());
+    let h = Harness::configured(old_config);
+    let sid = h.start();
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("第1轮")).unwrap();
+    h.wait("parent yielded", |event| {
+        matches!(event, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task")
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child_requests(&arrivals).is_empty() {
+        assert!(Instant::now() < deadline, "child request did not arrive in time");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut other_config =
+        BuiltinConfig::new(provider("http://127.0.0.1:1/v1".into()), dir.clone());
+    other_config.session_titles = false;
+    other_config.mcp_config = None;
+    other_config.rules_path = None;
+    other_config.user_instructions = None;
+    other_config.memory_path = None;
+    other_config.subagent_model = Some("new-small".into());
+    h.kernel.set_default_models(&other_config);
+
+    release_child.send(()).unwrap();
+    h.resume_subagents_until_end(&sid, 1);
+    assert_eq!(child_requests(&arrivals)[0]["model"], "old-small");
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("第2轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 2);
+    assert_eq!(child_requests(&arrivals)[1]["model"], "old-small");
+
+    other_config.subagent_model = None;
+    h.kernel.set_default_models(&other_config);
+    h.kernel.send_prompt(&sid, UserPrompt::text("第3轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 3);
+    assert_eq!(child_requests(&arrivals)[2]["model"], "mock-model");
+
+    h.kernel.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn updating_subagent_thinking_applies_to_existing_session_and_task_send() {
+    use claudesktop_builtin::ThinkingLevel;
+
+    let dir = workdir("update-subagent-thinking");
+    let (base, arrivals) = serve_routed(
+        vec![
+            dispatch_task("t1"),
+            happy_stream("第1轮派出"),
+            happy_stream("第1轮收到"),
+            tool_call(
+                "s1",
+                "task_send",
+                serde_json::json!({ "child_id": "t1", "prompt": "Resume 1" }),
+            ),
+            happy_stream("第2轮续发"),
+            happy_stream("第2轮收到"),
+            dispatch_task("t2"),
+            happy_stream("第3轮派出"),
+            happy_stream("第3轮收到"),
+            tool_call(
+                "s2",
+                "task_send",
+                serde_json::json!({ "child_id": "t1", "prompt": "Resume 2" }),
+            ),
+            happy_stream("第4轮续发"),
+            happy_stream("第4轮收到"),
+            dispatch_task("t3"),
+            happy_stream("第5轮派出"),
+            happy_stream("第5轮收到"),
+        ],
+        vec![
+            happy_stream("子1初版"),
+            happy_stream("子1续发"),
+            happy_stream("子2初版"),
+            happy_stream("子1再续"),
+            happy_stream("子3初版"),
+        ],
+    );
+    let mut p = provider(base);
+    p.model = "gpt-5.2".into();
+    p.params.thinking = Some(ThinkingLevel::High);
+    let mut config = BuiltinConfig::new(p, dir.clone());
+    config.session_titles = false;
+    config.mcp_config = None;
+    config.rules_path = None;
+    config.user_instructions = None;
+    config.memory_path = None;
+    config.subagent_thinking = None;
+    let h = Harness::configured(config.clone());
+    let sid = h.start();
+
+    // 1. 未单独配置时跟随主会话 / 档案默认（High）
+    h.kernel.send_prompt(&sid, UserPrompt::text("第1轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 1);
+    assert_eq!(child_requests(&arrivals)[0]["reasoning_effort"], "high");
+
+    // 2. 改为 Low：不开新会话，task_send 续发立刻生效
+    config.subagent_thinking = Some(ThinkingLevel::Low);
+    h.kernel.set_default_models(&config);
+    h.kernel.send_prompt(&sid, UserPrompt::text("第2轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 2);
+    assert_eq!(child_requests(&arrivals)[1]["reasoning_effort"], "low");
+
+    // 3. 新派 task 同样生效（Low）
+    h.kernel.send_prompt(&sid, UserPrompt::text("第3轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 3);
+    assert_eq!(child_requests(&arrivals)[2]["reasoning_effort"], "low");
+
+    // 4. 清回跟随主会话，并切换主会话思考强度为 Medium：task_send 续发同步到 Medium
+    config.subagent_thinking = None;
+    h.kernel.set_default_models(&config);
+    h.kernel.set_thinking(&sid, Some("medium")).unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("第4轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 4);
+    assert_eq!(child_requests(&arrivals)[3]["reasoning_effort"], "medium");
+
+    // 5. 跨端点改 subagent_thinking = Off：仍对老会话生效（并继续走原端点）
+    let mut other_provider = provider("http://127.0.0.1:1/v1".into());
+    other_provider.model = "gpt-5.2".into();
+    let mut other_config = BuiltinConfig::new(other_provider, dir.clone());
+    other_config.session_titles = false;
+    other_config.mcp_config = None;
+    other_config.rules_path = None;
+    other_config.user_instructions = None;
+    other_config.memory_path = None;
+    other_config.subagent_thinking = Some(ThinkingLevel::Off);
+    h.kernel.set_default_models(&other_config);
+    h.kernel.send_prompt(&sid, UserPrompt::text("第5轮")).unwrap();
+    h.resume_subagents_until_end(&sid, 5);
+    assert_eq!(child_requests(&arrivals)[4]["reasoning_effort"], "none");
+
+    h.kernel.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6281,6 +6517,7 @@ fn session_title_comes_from_a_second_request() {
             auto_mode: None,
             chat_model: None,
             subagent_model: None,
+            subagent_thinking: None,
             orchestrator: None,
             subagent_concurrency: claudesktop_builtin::DEFAULT_SUBAGENT_CONCURRENCY,
             chat_web: true,
@@ -7595,6 +7832,495 @@ fn goal_mode_retries_mid_reply_stream_disconnect_without_duplicating_text() {
     assert_eq!(h.count(|e| matches!(e, KernelEvent::Retrying { status: 0, attempt: 1, .. })), 1);
     assert_eq!(h.text(false), "完整回复");
     assert_eq!(bodies.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn goal_review_stops_when_reworded_candidates_make_no_tool_progress() {
+    let (base, requests) = serve(vec![
+        happy_stream("直接总结"),
+        happy_stream("总结第一版"),
+        happy_stream(r#"{"status":"continue","message":"补充核对"}"#),
+        happy_stream("总结第二版"),
+        happy_stream(r#"{"status":"continue","message":"补充核对"}"#),
+        happy_stream("总结第三版"),
+        happy_stream(r#"{"status":"continue","message":"补充核对"}"#),
+        happy_stream("不应再继续执行"),
+    ]);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("完成核对"), "完成核对".into()).unwrap();
+    h.wait("goal stalled", |e| matches!(e, KernelEvent::PromptFailed { .. }));
+
+    let failed = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.event {
+            KernelEvent::PromptFailed { message } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(failed.contains("连续多次没有新的执行进展"), "{failed}");
+    assert_eq!(requests.lock().unwrap().len(), 7);
+
+    let review2: serde_json::Value =
+        serde_json::from_str(body(&requests, 4)["messages"][1]["content"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(review2["consecutive_no_progress_reviews"], 1);
+    assert_eq!(review2["total_continue_reviews"], 1);
+
+    let review3: serde_json::Value =
+        serde_json::from_str(body(&requests, 6)["messages"][1]["content"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(review3["consecutive_no_progress_reviews"], 2);
+    assert_eq!(review3["total_continue_reviews"], 2);
+
+    assert!(h.count(|e| matches!(e, KernelEvent::Notice(_))) >= 2);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn goal_review_stops_early_on_verbatim_repeated_candidate() {
+    let (base, requests) = serve(vec![
+        happy_stream("直接总结"),
+        happy_stream("完全一样的回复"),
+        happy_stream(r#"{"status":"continue","message":"补充核对"}"#),
+        happy_stream("完全一样的回复"),
+        happy_stream(r#"{"status":"continue","message":"补充核对"}"#),
+        happy_stream("不应继续"),
+    ]);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("完成核对"), "完成核对".into()).unwrap();
+    h.wait("goal verbatim stalled", |e| matches!(e, KernelEvent::PromptFailed { .. }));
+
+    let failed = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.event {
+            KernelEvent::PromptFailed { message } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(failed.contains("连续多次没有新的执行进展"), "{failed}");
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn goal_review_caps_total_continue_reviews_even_with_tool_calls() {
+    let mut replies = vec![happy_stream("先核对目录")];
+    for i in 0..8 {
+        replies.push(tool_call(&format!("l-{i}"), "list_dir", serde_json::json!({})));
+        replies.push(happy_stream(&format!("第 {i} 轮检查后总结")));
+        replies.push(happy_stream(r#"{"status":"continue","message":"继续检查"}"#));
+    }
+    replies.push(happy_stream("第 9 次不应触发"));
+
+    let (base, requests) = serve(replies);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("核对目录"), "核对目录".into()).unwrap();
+    h.wait("goal continue cap", |e| matches!(e, KernelEvent::PromptFailed { .. }));
+
+    let failed = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.event {
+            KernelEvent::PromptFailed { message } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(failed.contains("目标多次未通过验收，已停止继续重试"), "{failed}");
+    assert_eq!(requests.lock().unwrap().len(), 25);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn waiting_goal_resume_adopts_subagent_spawned_by_interleaved_normal_turn() {
+    let dir = workdir("goal-adopt-interleaved");
+    let cmd = if cfg!(windows) {
+        "while (!(Test-Path release)) { Start-Sleep -Milliseconds 30 }; Write-Output bg-ok"
+    } else {
+        "while [ ! -f release ]; do sleep 0.03; done; echo bg-ok"
+    };
+    let (gate_a, reply_a) = gated_report(happy_stream("ADOPTED-BY-WAITING-GOAL"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            happy_stream("先起后台命令"),
+            tool_call(
+                "bg1",
+                "shell_background",
+                serde_json::json!({"command": cmd, "on_complete": "done"}),
+            ),
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({"description": "查 X", "prompt": "Inspect X"}),
+            ),
+            happy_stream("子任务在后台跑"),
+            happy_stream("后台命令完成，等待子任务"),
+            happy_stream("后台命令和子任务都已完成"),
+            happy_stream(r#"{"status":"complete"}"#),
+        ],
+        vec![reply_a],
+    );
+    let h = Harness::configured(goal_config(base, dir.clone()));
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    h.kernel.send_goal(&sid, UserPrompt::text("完成联合验收"), "完成联合验收".into()).unwrap();
+    let (perm_id, _) = h.permission(1);
+    h.kernel.resolve_permission(perm_id, Some("allow_once".into())).unwrap();
+    h.wait_n("goal parked on bg command", 1, parked);
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("同时跑个子任务")).unwrap();
+    h.wait_n("normal turn parked on subagent", 2, parked);
+
+    std::fs::write(dir.join("release"), "").unwrap();
+    h.wait("bg command finished", |e| {
+        matches!(e, KernelEvent::BackgroundTasks { tasks } if tasks.iter().any(|t| t.ready_to_resume))
+    });
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("resumed goal parks on adopted subagent", 3, parked);
+    assert_eq!(h.count(ended), 0);
+    assert_eq!(main_requests(&arrivals).len(), 5);
+
+    gate_a.send(()).unwrap();
+    h.wait("adopted subagent ready", |e| matches!(e, KernelEvent::SubagentWaitReady));
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("goal reviewed and ended", 1, ended);
+    assert!(h.text(false).ends_with("后台命令和子任务都已完成"));
+    assert!(last_main_request(&arrivals).to_string().contains("ADOPTED-BY-WAITING-GOAL"));
+    h.kernel.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_compact_does_not_repeat_after_failure() {
+    let (base, bodies) = serve(vec![
+        reply_with_usage("第一轮的回答", 850),
+        Reply::Status(400, r#"{"error":{"message":"compact failed"}}"#),
+        tool_call("l1", "list_dir", serde_json::json!({})),
+        tool_call("l2", "list_dir", serde_json::json!({})),
+        tool_call("l3", "list_dir", serde_json::json!({})),
+        tool_call("l4", "list_dir", serde_json::json!({})),
+        happy_stream("第二轮完成"),
+    ]);
+    let windows = HashMap::from([("mock-model".to_string(), 1_000)]);
+    let h = Harness::with_windows(provider(base), empty_dir(), windows);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("第一轮")).unwrap();
+    h.wait("turn 1 end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("第二轮")).unwrap();
+    h.wait_n("turn 2 end", 2, |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::Compacting)), 1);
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::CompactFailed { .. })), 1);
+    assert_eq!(bodies.lock().unwrap().len(), 7);
+    assert!(h.text(false).ends_with("第二轮完成"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn auto_compact_stops_when_context_stays_above_threshold() {
+    let long_summary = "摘".repeat(2_000);
+    let (base, bodies) = serve(vec![
+        reply_with_usage("第一轮的回答", 850),
+        happy_stream(&long_summary),
+        tool_call("l1", "list_dir", serde_json::json!({})),
+        tool_call("l2", "list_dir", serde_json::json!({})),
+        tool_call("l3", "list_dir", serde_json::json!({})),
+        tool_call("l4", "list_dir", serde_json::json!({})),
+        happy_stream("第二轮完成"),
+    ]);
+    let windows = HashMap::from([("mock-model".to_string(), 1_000)]);
+    let h = Harness::with_windows(provider(base), empty_dir(), windows);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("第一轮")).unwrap();
+    h.wait("turn 1 end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("第二轮")).unwrap();
+    h.wait_n("turn 2 end", 2, |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::Compacting)), 1);
+    assert_eq!(h.count(|e| matches!(e, KernelEvent::Compacted { .. })), 1);
+    assert_eq!(bodies.lock().unwrap().len(), 7);
+    assert!(h.text(false).ends_with("第二轮完成"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn start_goal_adopts_running_background_command() {
+    let dir = workdir("start-goal-adopts-bg");
+    let cmd = if cfg!(windows) {
+        "while (!(Test-Path release)) { Start-Sleep -Milliseconds 30 }; Write-Output bg-adopted-ok"
+    } else {
+        "while [ ! -f release ]; do sleep 0.03; done; echo bg-adopted-ok"
+    };
+    let (base, arrivals) = serve(vec![
+        tool_call(
+            "bg1",
+            "shell_background",
+            serde_json::json!({"command": cmd, "on_complete": "done"}),
+        ),
+        happy_stream("等待已有后台命令"),
+        happy_stream("准备等待已有后台命令"),
+        happy_stream("已拿到后台命令结果"),
+        happy_stream(r#"{"status":"complete"}"#),
+    ]);
+    let h = Harness::configured(goal_config(base, dir.clone()));
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    h.kernel.send_prompt(&sid, UserPrompt::text("先起后台命令")).unwrap();
+    let (perm_id, _) = h.permission(1);
+    h.kernel.resolve_permission(perm_id, Some("allow_once".into())).unwrap();
+    h.wait_n("normal turn parked", 1, parked);
+
+    h.kernel.send_goal(&sid, UserPrompt::text("完成收尾"), "完成收尾".into()).unwrap();
+    h.wait_n("goal parked on adopted bg command", 2, parked);
+    assert_eq!(h.count(ended), 0);
+    assert_eq!(arrivals.lock().unwrap().len(), 3);
+
+    std::fs::write(dir.join("release"), "").unwrap();
+    h.wait("bg command finished", |e| {
+        matches!(e, KernelEvent::BackgroundTasks { tasks } if tasks.iter().any(|t| t.ready_to_resume))
+    });
+    assert!(h.kernel.resume_background(&sid).unwrap());
+    h.wait_n("goal reviewed and ended", 1, ended);
+    assert!(h.text(false).ends_with("已拿到后台命令结果"));
+    assert!(arrivals.lock().unwrap().last().unwrap().contains("bg-adopted-ok"));
+    h.kernel.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn start_goal_cancels_replaced_waiting_goal_subagent() {
+    let (gate_old, reply_old) = gated_report(happy_stream("OLD-GOAL-REPORT"));
+    let (base, _) = serve_routed(
+        vec![
+            happy_stream("派旧目标子任务"),
+            tool_call(
+                "t_old",
+                "task",
+                serde_json::json!({"description": "旧目标子任务", "prompt": "Old goal task"}),
+            ),
+            happy_stream("旧目标等待中"),
+            happy_stream("直接完成新目标"),
+            happy_stream("新目标已完成"),
+            happy_stream(r#"{"status":"complete"}"#),
+        ],
+        vec![reply_old],
+    );
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    h.kernel.send_goal(&sid, UserPrompt::text("目标一"), "目标一".into()).unwrap();
+    h.wait_n("goal 1 parked", 1, parked);
+
+    h.kernel.send_goal(&sid, UserPrompt::text("目标二"), "目标二".into()).unwrap();
+    h.wait_n("goal 2 ended", 1, ended);
+
+    assert_eq!(
+        h.count(|e| matches!(
+            e,
+            KernelEvent::SubagentFinished { outcome: SubagentOutcome::Cancelled, .. }
+        )),
+        1
+    );
+    let _ = gate_old.send(());
+    assert!(!h.kernel.resume_background(&sid).unwrap());
+    assert!(h.text(false).ends_with("新目标已完成"));
+    h.kernel.shutdown();
+}
+
+#[test]
+fn recovered_goal_adopts_subagent_spawned_before_resume() {
+    let (gate_seed, reply_seed) = gated_report(happy_stream("SEED-REPORT"));
+    let (base, _) = serve_routed(
+        vec![
+            happy_stream("派初始检查"),
+            tool_call(
+                "a",
+                "task",
+                serde_json::json!({"description": "初始检查", "prompt": "Seed A"}),
+            ),
+            happy_stream("等待初始检查"),
+        ],
+        vec![reply_seed],
+    );
+    let mut config = goal_config(base, empty_dir());
+    config.max_steps = 9;
+    let h = Harness::configured(config);
+    let sid = h.start();
+    let objective = "恢复后领养子任务";
+    h.kernel.send_goal(&sid, UserPrompt::text(objective), objective.into()).unwrap();
+    h.wait(
+        "seed goal parked",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task"),
+    );
+
+    let mut records = vec![Record::user(objective)];
+    records.extend(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                entry.session.as_deref() == Some(&sid) && Record::worth_keeping(&entry.event)
+            })
+            .map(|entry| Record::Event { event: entry.event.clone() }),
+    );
+    let _ = gate_seed.send(());
+    h.kernel.shutdown();
+
+    let (gate_pre, reply_pre) = gated_report(happy_stream("PRE-RESUME-REPORT"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call(
+                "t_pre",
+                "task",
+                serde_json::json!({"description": "恢复前子任务", "prompt": "Pre-resume"}),
+            ),
+            happy_stream("普通轮先等子任务"),
+            happy_stream("恢复目标先等待"),
+            happy_stream("继续目标，先等子任务"),
+            happy_stream("全部检查已完成"),
+            happy_stream(r#"{"status":"complete"}"#),
+        ],
+        vec![reply_pre],
+    );
+    let reopened = Harness::configured(goal_config(base, empty_dir()));
+    reopened.kernel.resume_session(2, &sid, SessionSpec::default(), &records).unwrap();
+    reopened.wait("reopened", |e| matches!(e, KernelEvent::Started { token: 2, .. }));
+    let session_id = reopened
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::Started { token: 2, session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let parked = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "waiting_for_task");
+    let ended = |e: &KernelEvent| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn");
+
+    reopened.kernel.send_prompt(&session_id, UserPrompt::text("先派一个子任务")).unwrap();
+    reopened.wait_n("normal turn parked", 1, parked);
+
+    reopened.kernel.resume_goal(&session_id).unwrap();
+    reopened.wait("goal resumed", |e| matches!(e, KernelEvent::GoalResumed { .. }));
+    reopened.wait_n("recovered goal parked on adopted subagent", 2, parked);
+    assert_eq!(reopened.count(ended), 0);
+    assert_eq!(main_requests(&arrivals).len(), 4);
+
+    gate_pre.send(()).unwrap();
+    reopened.wait("pre-resume subagent ready", |e| matches!(e, KernelEvent::SubagentWaitReady));
+    assert!(reopened.kernel.resume_background(&session_id).unwrap());
+    reopened.wait_n("goal reviewed and ended", 1, ended);
+    assert!(reopened.text(false).ends_with("全部检查已完成"));
+    assert!(last_main_request(&arrivals).to_string().contains("PRE-RESUME-REPORT"));
+    reopened.kernel.shutdown();
+}
+
+#[test]
+fn consecutive_failed_tool_steps_trip_circuit_breaker() {
+    let mut script = Vec::new();
+    for i in 0..8 {
+        script.push(tool_call(
+            &format!("r{i}"),
+            "read_file",
+            serde_json::json!({ "path": "missing.txt" }),
+        ));
+    }
+    script.push(happy_stream("第 9 次不应请求"));
+    let (base, bodies) = serve(script);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("读取文件")).unwrap();
+    h.wait("circuit breaker", |e| matches!(e, KernelEvent::PromptFailed { .. }));
+
+    let failed = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::PromptFailed { message } => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(failed.contains("连续 8 步工具调用全部失败，已自动停止"), "{failed}");
+    assert_eq!(bodies.lock().unwrap().len(), 8);
+    h.kernel.shutdown();
+}
+
+#[test]
+fn subagent_consecutive_failed_tool_steps_trip_circuit_breaker() {
+    let mut child = Vec::new();
+    for i in 0..8 {
+        child.push(tool_call(
+            &format!("c{i}"),
+            "read_file",
+            serde_json::json!({ "path": "missing.txt" }),
+        ));
+    }
+    child.push(happy_stream("第 9 次不应请求"));
+    let (base, arrivals) = serve_routed(
+        vec![
+            tool_call("s1", "tool_search", serde_json::json!({ "query": "subagent" })),
+            tool_call(
+                "t1",
+                "task",
+                serde_json::json!({ "description": "查文件", "prompt": "Read missing.txt" }),
+            ),
+            happy_stream("已派发"),
+            happy_stream("子任务失败已收到"),
+        ],
+        child,
+    );
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("派子任务查文件")).unwrap();
+    h.wait("subagent failed by breaker", |e| {
+        matches!(e, KernelEvent::SubagentFinished { outcome: SubagentOutcome::Failed, .. })
+    });
+    let reason = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|entry| match &entry.event {
+            KernelEvent::SubagentFinished { outcome: SubagentOutcome::Failed, reason, .. } => {
+                Some(reason.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(reason.contains("连续 8 步工具调用全部失败，已自动停止"), "{reason}");
+    let child_reqs: Vec<_> = arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body.contains("You are a subagent"))
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(child_reqs.len(), 8);
+    assert!(child_reqs.iter().all(|body| !body.contains("progress-reminder")));
+    h.kernel.shutdown();
 }
 
 #[derive(Default)]

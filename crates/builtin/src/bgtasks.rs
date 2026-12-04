@@ -638,6 +638,27 @@ pub fn has_followup(kernel: u64, session: &str, origin: &Arc<AtomicBool>) -> boo
     })
 }
 
+/// 把同会话里仍在活跃的待续办命令划归当前目标（返回该目标是否仍有待完成命令）。
+pub fn adopt_followups(kernel: u64, session: &str, origin: &Arc<AtomicBool>) -> bool {
+    let mut has_any = false;
+    for task in table()
+        .tasks
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|t| t.kernel == kernel && t.session == session)
+    {
+        let mut slot = task.followup.lock().unwrap();
+        if let Some(followup) = slot.as_mut().filter(|f| f.active()) {
+            if !Arc::ptr_eq(&followup.origin, origin) {
+                followup.origin = origin.clone();
+            }
+            has_any = true;
+        }
+    }
+    has_any
+}
+
 pub fn forget_followups(kernel: u64, session: &str, origin: Option<&Arc<AtomicBool>>) {
     for task in table()
         .tasks

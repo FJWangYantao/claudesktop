@@ -10,8 +10,7 @@ impl Inner {
         flag: &Arc<AtomicBool>,
         objective: String,
     ) -> Option<runner::Goal> {
-        let _events = self.goal_events.lock().unwrap();
-        let goal = {
+        let old_origin = {
             let mut sessions = self.sessions.lock().unwrap();
             let state = sessions.get_mut(session)?;
             if flag.load(Ordering::SeqCst)
@@ -19,31 +18,38 @@ impl Inner {
             {
                 return None;
             }
-            if let Some((origin, _)) = state.waiting_goal.take() {
-                state.pending_subagents.retain(|item| !item.belongs_to(&origin));
-                origin.store(true, Ordering::SeqCst);
+            state.waiting_goal.take().map(|(origin, _)| origin)
+        };
+        if let Some(old_origin) = old_origin {
+            self.cancel_origin_subagents(session, &old_origin);
+        }
+        let waiting_background = bgtasks::adopt_followups(self.kernel_id, session, flag);
+        let _events = self.goal_events.lock().unwrap();
+        let goal = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(state) = sessions.get_mut(session) else {
+                drop(sessions);
+                drop(_events);
+                bgtasks::forget_followups(self.kernel_id, session, Some(flag));
+                return None;
+            };
+            if flag.load(Ordering::SeqCst)
+                || state.turn.as_ref().is_none_or(|turn| !Arc::ptr_eq(turn, flag))
+            {
+                drop(sessions);
+                drop(_events);
+                bgtasks::forget_followups(self.kernel_id, session, Some(flag));
+                return None;
             }
             let mut goal = GoalProgress {
                 id: format!("{session}-{}-{}", state.turns, claudesktop_core::memory::now_ms()),
                 objective,
                 remaining: self.max_steps,
                 child_tasks: Vec::new(),
-                waiting_background: false,
+                waiting_background,
             };
-            for item in &mut state.pending_subagents {
-                item.set_origin(flag.clone());
-                if let Some((_, call_id)) = subagent::split_id(item.round_id()) {
-                    let call_id = call_id.to_owned();
-                    if let Some(run) = state.subagents.get_mut(&call_id)
-                        && run.running
-                    {
-                        run.origin = Some(flag.clone());
-                    }
-                    if !goal.child_tasks.iter().any(|id| id == &call_id) {
-                        goal.child_tasks.push(call_id);
-                    }
-                }
-            }
+            let adopted = adopt_pending_subagents(state, flag, &mut goal);
+            let _ = adopted;
             state.active_goal = Some(flag.clone());
             state.goal_progress = Some(goal.clone());
             state.goal_evidence = Default::default();
@@ -53,6 +59,7 @@ impl Inner {
             guidance: None,
             objective: goal.objective.clone(),
             remaining: goal.remaining,
+            continue_reviews: 0,
         };
         self.emit(Some(session), KernelEvent::GoalChanged { goal: Some(goal) });
         Some(run)
@@ -128,6 +135,79 @@ impl Inner {
         self.emit(Some(session), KernelEvent::GoalChanged { goal: None });
     }
 
+    pub(super) fn resume_waiting_goal(
+        &self,
+        session: &str,
+        flag: &Arc<AtomicBool>,
+    ) -> Option<runner::Goal> {
+        let (goal, adopted_children) = {
+            let _events = self.goal_events.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            let state = sessions.get_mut(session)?;
+            let goal = state
+                .waiting_goal
+                .take_if(|(origin, _)| Arc::ptr_eq(origin, flag))
+                .map(|(_, goal)| goal)?;
+            let adopted = state
+                .goal_progress
+                .take()
+                .map(|mut progress| {
+                    let adopted = adopt_pending_subagents(state, flag, &mut progress);
+                    state.goal_progress = Some(progress);
+                    adopted
+                })
+                .unwrap_or(false);
+            (goal, adopted)
+        };
+        self.sync_adopted_goal_background(session, flag, adopted_children);
+        Some(goal)
+    }
+
+    pub(super) fn adopt_active_goal_background(&self, session: &str, flag: &Arc<AtomicBool>) {
+        let adopted_children = {
+            let _events = self.goal_events.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(state) = sessions.get_mut(session) else { return };
+            if flag.load(Ordering::SeqCst)
+                || state.active_goal.as_ref().is_none_or(|active| !Arc::ptr_eq(active, flag))
+            {
+                return;
+            }
+            let Some(mut progress) = state.goal_progress.take() else { return };
+            let adopted = adopt_pending_subagents(state, flag, &mut progress);
+            state.goal_progress = Some(progress);
+            adopted
+        };
+        self.sync_adopted_goal_background(session, flag, adopted_children);
+    }
+
+    fn sync_adopted_goal_background(
+        &self,
+        session: &str,
+        flag: &Arc<AtomicBool>,
+        adopted_children: bool,
+    ) {
+        let waiting = bgtasks::adopt_followups(self.kernel_id, session, flag);
+        let updated = {
+            let _events = self.goal_events.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.get_mut(session).and_then(|state| {
+                if flag.load(Ordering::SeqCst)
+                    || !state.active_goal.as_ref().is_some_and(|active| Arc::ptr_eq(active, flag))
+                {
+                    return None;
+                }
+                let progress = state.goal_progress.as_mut()?;
+                let changed = adopted_children || progress.waiting_background != waiting;
+                progress.waiting_background = waiting;
+                changed.then(|| progress.clone())
+            })
+        };
+        if let Some(goal) = updated {
+            self.emit(Some(session), KernelEvent::GoalChanged { goal: Some(goal) });
+        }
+    }
+
     pub(super) fn resume_recovered_goal(self: &Arc<Self>, session: &str) -> anyhow::Result<()> {
         let mut sessions = self.sessions.lock().unwrap();
         let state = sessions.get_mut(session).ok_or_else(|| anyhow::anyhow!("未知会话"))?;
@@ -141,6 +221,7 @@ impl Inner {
             guidance: None,
             objective: goal.objective.clone(),
             remaining: goal.remaining,
+            continue_reviews: 0,
         };
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = flag.clone();
@@ -154,6 +235,32 @@ impl Inner {
         state.active_goal = Some(flag);
         Ok(())
     }
+}
+
+fn adopt_pending_subagents(
+    state: &mut SessionState,
+    flag: &Arc<AtomicBool>,
+    goal: &mut GoalProgress,
+) -> bool {
+    let mut changed = false;
+    for item in &mut state.pending_subagents {
+        if !item.belongs_to(flag) {
+            item.set_origin(flag.clone());
+        }
+        if let Some((_, call_id)) = subagent::split_id(item.round_id()) {
+            let call_id = call_id.to_owned();
+            if let Some(run) = state.subagents.get_mut(&call_id)
+                && run.running
+            {
+                run.origin = Some(flag.clone());
+            }
+            if !goal.child_tasks.iter().any(|id| id == &call_id) {
+                goal.child_tasks.push(call_id);
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn recovery_context(

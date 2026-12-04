@@ -190,14 +190,14 @@ impl Resume {
 
 impl super::Inner {
     /// 工具结果已经整批提交，在下一次请求前一起领取已结束的子任务。
-    pub(super) fn deliver_ready_subagents(&self, session: &str, flag: &Arc<AtomicBool>) {
+    pub(super) fn deliver_ready_subagents(&self, session: &str, flag: &Arc<AtomicBool>) -> bool {
         let event = {
             let mut sessions = self.sessions.lock().unwrap();
-            let Some(state) = sessions.get_mut(session) else { return };
+            let Some(state) = sessions.get_mut(session) else { return false };
             if flag.load(Ordering::SeqCst)
                 || !state.turn.as_ref().is_some_and(|turn| Arc::ptr_eq(turn, flag))
             {
-                return;
+                return false;
             }
             let parked_goal = state.waiting_goal.as_ref().map(|(origin, _)| origin);
             let eligible = |item: &PendingReport| {
@@ -206,7 +206,7 @@ impl super::Inner {
                         .is_none_or(|goal| Arc::ptr_eq(goal, flag) || !item.belongs_to(goal))
             };
             if !state.pending_subagents.iter().any(eligible) {
-                return;
+                return false;
             }
             let (ready, pending): (Vec<_>, Vec<_>) =
                 state.pending_subagents.iter().cloned().partition(eligible);
@@ -217,6 +217,7 @@ impl super::Inner {
             event
         };
         self.emit(Some(session), event);
+        true
     }
 
     pub(super) fn has_pending_subagents(&self, session: &str, flag: &Arc<AtomicBool>) -> bool {
@@ -370,6 +371,96 @@ impl super::Inner {
             super::bgtasks::stop_session(self.kernel_id, &child);
         }
         (cancelled, dropped)
+    }
+
+    /// 新目标接管旧的挂起目标时，中止旧目标名下仍在跑的子任务线程并撤掉它的后台续办。
+    pub(super) fn cancel_origin_subagents(&self, session: &str, origin: &Arc<AtomicBool>) {
+        origin.store(true, Ordering::SeqCst);
+        let (done, children) = {
+            let _write = super::dispatch::FILE_WRITES.lock().unwrap();
+            let _events = self.subagent_events.lock().unwrap();
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(parent) = sessions.get_mut(session) else {
+                drop(sessions);
+                drop(_events);
+                drop(_write);
+                super::bgtasks::forget_followups(self.kernel_id, session, Some(origin));
+                return;
+            };
+            parent.pending_subagents.retain(|item| !item.belongs_to(origin));
+            let stopped_children: std::collections::HashSet<_> = parent
+                .subagents
+                .iter()
+                .filter(|(_, run)| run.origin.as_ref().is_some_and(|o| Arc::ptr_eq(o, origin)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let children: Vec<(String, String)> = sessions
+                .iter()
+                .filter_map(|(child, state)| {
+                    let (owner, task) = split_id(child)?;
+                    if owner != session || !stopped_children.contains(task) {
+                        return None;
+                    }
+                    state.turn.as_ref()?.store(true, Ordering::SeqCst);
+                    Some((child.clone(), task.to_owned()))
+                })
+                .collect();
+            let mut done = Vec::new();
+            if let Some(parent) = sessions.get_mut(session) {
+                for (child, task) in &children {
+                    let Some(run) = parent.subagents.get_mut(task) else { continue };
+                    if !std::mem::replace(&mut run.running, false) {
+                        continue;
+                    }
+                    run.closed = true;
+                    run.finished = true;
+                    run.reason = "cancelled".into();
+                    run.mark_ended();
+                    if let Some(round) = &run.round {
+                        round.complete(run.reason.clone(), None);
+                    }
+                    done.push((
+                        child.clone(),
+                        task.clone(),
+                        (run.input_tokens, run.output_tokens, run.reasoning_tokens),
+                    ));
+                }
+            }
+            drop(sessions);
+            self.close_histories(children.iter().map(|(child, _)| child.as_str()));
+            (done, children)
+        };
+        for (child, task, (input_tokens, output_tokens, reasoning_tokens)) in done {
+            self.emit(
+                Some(session),
+                KernelEvent::SubagentFinished {
+                    task: task.clone(),
+                    outcome: SubagentOutcome::Cancelled,
+                    reason: "cancelled".into(),
+                    report: None,
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                },
+            );
+            self.emit(
+                Some(session),
+                KernelEvent::ChildSessionClosed {
+                    child_session_id: child,
+                    call_id: task,
+                    outcome: SubagentOutcome::Cancelled,
+                    reason: "cancelled".into(),
+                    report: None,
+                    input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                },
+            );
+        }
+        for (child, _) in children {
+            super::bgtasks::stop_session(self.kernel_id, &child);
+        }
+        super::bgtasks::forget_followups(self.kernel_id, session, Some(origin));
     }
 }
 

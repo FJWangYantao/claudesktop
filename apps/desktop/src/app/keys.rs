@@ -70,6 +70,9 @@ actions!(
         /// 跳到对话开头 / 回到底部
         ScrollToTop,
         ScrollToBottom,
+        /// 跳到上一条 / 下一条用户消息
+        PrevUserMessage,
+        NextUserMessage,
     ]
 );
 
@@ -115,6 +118,8 @@ pub(super) const PAGE_DOWN_KEY: &str = "pagedown";
 /// 输入框把 Home / End 绑成了行首 / 行尾，带 Ctrl 的才空出来
 pub(super) const SCROLL_TOP_KEY: &str = "secondary-home";
 pub(super) const SCROLL_BOTTOM_KEY: &str = "secondary-end";
+pub(super) const PREV_USER_MSG_KEY: &str = "alt-up";
+pub(super) const NEXT_USER_MSG_KEY: &str = "alt-down";
 /// 输入框里展开 / 收起 `/` `@` 补全（在输入框卡片上处理，见 `complete_view.rs`）。
 /// 不用裸 ← / →（那是移光标），也不用 Ctrl+← / →（输入框自己绑了按词移动）；
 /// macOS 上 Alt+← / → 被输入框占了按词移动，退到 Ctrl+Alt+← / →
@@ -167,6 +172,8 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new(PAGE_DOWN_KEY, ScrollPageDown, Some(CONTEXT)),
         KeyBinding::new(SCROLL_TOP_KEY, ScrollToTop, Some(CONTEXT)),
         KeyBinding::new(SCROLL_BOTTOM_KEY, ScrollToBottom, Some(CONTEXT)),
+        KeyBinding::new(PREV_USER_MSG_KEY, PrevUserMessage, Some(CONTEXT)),
+        KeyBinding::new(NEXT_USER_MSG_KEY, NextUserMessage, Some(CONTEXT)),
     ]);
 }
 
@@ -244,6 +251,12 @@ impl ChatApp {
             .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| this.scroll_page(1, cx)))
             .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| this.scroll_to_top(cx)))
             .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| this.start_jump_to_bottom(cx)))
+            .on_action(
+                cx.listener(|this, _: &PrevUserMessage, _, cx| this.step_user_message(-1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextUserMessage, _, cx| this.step_user_message(1, cx)),
+            )
     }
 
     /// Alt+数字：按下权限卡上的第 `n` 个按钮（最早一条待定的请求；按钮顺序见 `chat.rs` 的

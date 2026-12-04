@@ -1224,9 +1224,9 @@ impl Session {
                 task,
             } => {
                 // 端点不报缓存时是 0，和「一点没命中」分不开，所以 0 也当不知道。
-                // 只看主会话自己的请求（带上下文大小的那种）：压缩、子会话的请求是另一份上下文，
-                // 它们的命中率不该顶掉主会话的
-                if context_tokens > 0 {
+                // 只看主会话自己的请求（task 为 None 且带上下文大小）：压缩、子会话的请求是另一份上下文，
+                // 它们的命中率和上下文大小不该顶掉主会话的
+                if task.is_none() && context_tokens > 0 {
                     self.cache_hit =
                         crate::usage::cache_hit_percent(cache_read_tokens, input_tokens);
                 }
@@ -1238,7 +1238,7 @@ impl Session {
                     self.turn_usage.output += output_tokens;
                     self.turn_usage.reasoning += reasoning_tokens;
                 }
-                if context_tokens > 0 {
+                if task.is_none() && context_tokens > 0 {
                     self.context_tokens = context_tokens;
                 }
                 if let Some(task) = task {
@@ -1248,6 +1248,11 @@ impl Session {
                     run.usage.input = run.usage.input.saturating_add(input_tokens);
                     run.usage.output = run.usage.output.saturating_add(output_tokens);
                     run.usage.reasoning = run.usage.reasoning.saturating_add(reasoning_tokens);
+                    if context_tokens > 0 {
+                        run.context_tokens = context_tokens;
+                    } else if run.context_tokens == 0 && (input_tokens > 0 || output_tokens > 0) {
+                        run.context_tokens = input_tokens.saturating_add(output_tokens);
+                    }
                 }
             }
         }

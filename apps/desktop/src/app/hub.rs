@@ -270,6 +270,15 @@ impl super::ChatApp {
             run.outcome.map(|status| status as u8).hash(&mut hasher);
             run.activity.map(|status| status as u8).hash(&mut hasher);
             run.finished_at.hash(&mut hasher);
+            let (live_ctx, live_reported) = run.live_context_tokens(run.outcome.is_none());
+            let ctx_bucket = match live_ctx {
+                0..10_000 => live_ctx,
+                10_000..1_000_000 => live_ctx / 50,
+                _ => live_ctx / 50_000,
+            };
+            ctx_bucket.hash(&mut hasher);
+            live_reported.hash(&mut hasher);
+            run.usage.input.saturating_add(run.usage.output).hash(&mut hasher);
         }
         hasher.finish()
     }

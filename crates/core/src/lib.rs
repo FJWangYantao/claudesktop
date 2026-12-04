@@ -678,7 +678,7 @@ pub enum KernelEvent {
         /// 其中思考消耗的 token（不报告为 0）
         reasoning_tokens: u64,
         /// 最近一次请求结束时上下文里的 token（输入 + 输出），即下一次请求大约要带上的量；
-        /// 0 = 这次不更新（压缩、子会话的用量只并进累计）
+        /// `task: Some(..)` 时携带的是该子代理自己的上下文大小，`0` = 这次不更新上下文（如压缩请求）
         #[serde(default)]
         context_tokens: u64,
         /// 本轮输入里命中提示缓存的部分（包含在 `input_tokens` 里；不报告为 0）
@@ -932,13 +932,14 @@ impl KernelEvent {
                 input_tokens,
                 output_tokens,
                 reasoning_tokens,
+                context_tokens,
                 cache_read_tokens,
                 ..
             } => Self::UsageUpdated {
                 input_tokens,
                 output_tokens,
                 reasoning_tokens,
-                context_tokens: 0,
+                context_tokens,
                 cache_read_tokens,
                 task: Some(task.to_owned()),
             },
@@ -1548,7 +1549,7 @@ mod tests {
                 input_tokens: 120,
                 output_tokens: 45,
                 reasoning_tokens: 15,
-                context_tokens: 0,
+                context_tokens: 999,
                 cache_read_tokens: 80,
                 task: Some("t1".into()),
             })

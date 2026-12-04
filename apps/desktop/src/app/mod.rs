@@ -6,6 +6,7 @@ pub(crate) mod body_cache;
 pub(crate) mod browser_bridge;
 mod catalog_view;
 mod chat;
+mod chat_nav;
 mod chrome;
 mod companion;
 mod complete_view;
@@ -269,6 +270,8 @@ pub struct ChatApp {
     transcript_scrolling: bool,
     /// 「回到底部」的平滑滚动进行中（见 `chat.rs` 的 `step_jump_to_bottom`）
     jump: Option<motion::JumpAnim>,
+    /// 离开左侧跳转短条后的防抖收起任务
+    rail_close_task: Option<Task<()>>,
     /// 所有会话的每轮统计（首页用量概览）
     usage: Vec<TurnStat>,
     usage_index_generation: u64,
@@ -937,6 +940,7 @@ impl ChatApp {
             hover_settle_task: None,
             transcript_scrolling: false,
             jump: None,
+            rail_close_task: None,
             usage: Vec::new(),
             usage_index_generation: 0,
             usage_indexing: false,

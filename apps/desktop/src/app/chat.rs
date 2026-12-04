@@ -2081,6 +2081,7 @@ impl ChatApp {
         let s = &mut self.sessions[self.active];
         s.release_pin();
         s.wheel = None;
+        s.nav.disarm();
         s.note_input(false);
         s.list.pause_following_tail();
         s.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
@@ -2097,6 +2098,7 @@ impl ChatApp {
         }
         let s = &mut self.sessions[self.active];
         s.release_pin();
+        s.nav.disarm();
         // 用户自己点了「回到底部」：发消息后的强跟随窗口作废，按普通跳转走
         s.drop_force_follow();
         start_jump_list(
@@ -2126,6 +2128,7 @@ impl ChatApp {
         let s = &mut self.sessions[self.active];
         // 用户自己滚了：展开 / 收起时钉住的那一行不用再补偿
         s.release_pin();
+        s.nav.on_user_scroll_delta(delta);
         let moved =
             push_wheel_list(&s.list, &mut s.follow, &mut s.wheel, delta, motion, Some(s.token));
         if moved {

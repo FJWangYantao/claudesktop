@@ -9,7 +9,7 @@
 use crate::provider::{
     ChatMessage, ChatProvider, ModelInfo, ProviderConfig, RequestParams, StreamEvent,
     StreamOutcome, ToolCall, ToolSpec, Usage, debug_http, finish_stream, get_json,
-    parse_model_list, post_sse_with_retry, read_sse,
+    post_sse_with_retry, read_sse,
 };
 use crate::request::CacheControl;
 use serde::Serialize;
@@ -59,9 +59,7 @@ impl AnthropicProvider {
 impl ChatProvider for AnthropicProvider {
     fn list_models(&self) -> anyhow::Result<Vec<ModelInfo>> {
         let text = get_json(&self.agent, &self.endpoint("/models?limit=1000"), &self.headers())?;
-        let value: Value =
-            serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("模型列表不是 JSON: {e}"))?;
-        Ok(parse_model_list(value.get("data").and_then(Value::as_array).map_or(&[], Vec::as_slice)))
+        crate::provider::parse_models_response(&text)
     }
 
     fn stream_chat(

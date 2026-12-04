@@ -923,6 +923,13 @@ impl Inner {
         role_model.or(models.subagent_model.as_deref()).unwrap_or(parent_model).to_owned()
     }
 
+    fn child_thinking(
+        models: &super::SessionModels,
+        parent_thinking: Option<crate::ThinkingLevel>,
+    ) -> Option<crate::ThinkingLevel> {
+        models.subagent_thinking.or(parent_thinking)
+    }
+
     /// 子任务后台执行，工具回执带回子会话 ID。
     pub(super) fn run_task(
         &self,
@@ -1045,8 +1052,8 @@ impl Inner {
                     // 角色写了模型 → 设置里的子任务模型 → 跟主会话
                     models: parent.models.clone(),
                     model: Self::child_model(&parent.models, agent.model.as_deref(), &parent.model),
-                    // 子任务跟主会话的档位走（用户中途换档也跟上）
-                    thinking: parent.thinking,
+                    // 子任务跟设置的子任务思考强度走，未配置时跟随主会话
+                    thinking: Self::child_thinking(&parent.models, parent.thinking),
                     history: vec![ChatMessage::new("user", request)],
                     history_storage: HistoryStorage::Resident,
                     history_generation: 0,
@@ -1704,6 +1711,7 @@ impl Inner {
                 );
             }
             let parent_model = sessions[session].model.clone();
+            let parent_thinking = sessions[session].thinking;
             let models = sessions[session].models.clone();
             let Some(state) = sessions.get_mut(&child) else {
                 return ToolOutput::fail(
@@ -1721,6 +1729,7 @@ impl Inner {
                 &parent_model,
             );
             state.model.clone_from(&model);
+            state.thinking = Self::child_thinking(&state.models, parent_thinking);
             let flag = Arc::new(AtomicBool::new(false));
             state.turn = Some(flag.clone());
             state.turns += 1;

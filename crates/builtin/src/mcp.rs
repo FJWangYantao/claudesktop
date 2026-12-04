@@ -1073,16 +1073,29 @@ impl Server {
     }
 }
 
+const MAX_TOOL_LIST_PAGES: usize = 64;
+
 /// `tools/list`（按 `nextCursor` 翻页）。
 fn list_tools(client: &Client) -> Result<Vec<McpTool>, String> {
-    let mut tools = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let params = match &cursor {
+    list_tools_with(|cursor| {
+        let params = match cursor {
             Some(c) => json!({ "cursor": c }),
             None => json!({}),
         };
-        let page = client.request("tools/list", params, LIST_TIMEOUT, &|| false)?;
+        client.request("tools/list", params, LIST_TIMEOUT, &|| false)
+    })
+}
+
+fn list_tools_with(
+    mut fetch_page: impl FnMut(Option<&str>) -> Result<Value, String>,
+) -> Result<Vec<McpTool>, String> {
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        let page = fetch_page(cursor.as_deref())?;
         for t in page.get("tools").and_then(Value::as_array).into_iter().flatten() {
             let Some(name) = t.get("name").and_then(Value::as_str) else {
                 continue;
@@ -1104,10 +1117,18 @@ fn list_tools(client: &Client) -> Result<Vec<McpTool>, String> {
                     .unwrap_or(false),
             });
         }
-        cursor = page.get("nextCursor").and_then(Value::as_str).map(String::from);
-        if cursor.is_none() {
+        let next =
+            page.get("nextCursor").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty());
+        let Some(next) = next else {
             return Ok(tools);
+        };
+        if !seen_cursors.insert(next.to_owned()) {
+            return Err(format!("tools/list 返回了重复分页游标：{next}"));
         }
+        if pages >= MAX_TOOL_LIST_PAGES {
+            return Err(format!("tools/list 分页超过上限（{MAX_TOOL_LIST_PAGES} 页）"));
+        }
+        cursor = Some(next.to_owned());
     }
 }
 
@@ -1724,5 +1745,52 @@ mod tests {
         assert_eq!(err.summary, "出错：boom");
         let structured = render_result(&json!({ "content": [], "structuredContent": {"n": 1} }));
         assert_eq!(structured.content, r#"{"n":1}"#);
+    }
+
+    #[test]
+    fn list_tools_stops_on_empty_cursor() {
+        let mut calls = 0;
+        let tools = list_tools_with(|cursor| {
+            calls += 1;
+            assert!(cursor.is_none());
+            Ok(json!({
+                "tools": [{"name": "ping", "description": "pong"}],
+                "nextCursor": "   "
+            }))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "ping");
+    }
+
+    #[test]
+    fn list_tools_rejects_repeated_cursor() {
+        let mut calls = 0;
+        let err = list_tools_with(|_| {
+            calls += 1;
+            Ok(json!({
+                "tools": [{"name": "ping"}],
+                "nextCursor": "same-cursor"
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(err.contains("重复分页游标"), "{err}");
+    }
+
+    #[test]
+    fn list_tools_caps_max_pages() {
+        let mut calls = 0usize;
+        let err = list_tools_with(|_| {
+            calls += 1;
+            Ok(json!({
+                "tools": [{"name": format!("t{calls}")}],
+                "nextCursor": format!("c{calls}")
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(calls, MAX_TOOL_LIST_PAGES);
+        assert!(err.contains("分页超过上限"), "{err}");
     }
 }

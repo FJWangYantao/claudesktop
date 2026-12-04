@@ -330,6 +330,11 @@ fn main() {
                                 "sample-reply" => app.debug_sample_reply(cx),
                                 // 多语言代码块高亮样本，供无头截图验收。
                                 "sample-code" => app.debug_sample_code(cx),
+                                // 对话导航：左侧短条（可选展开目录）+ 上滑用户提示条
+                                #[cfg(feature = "headless-screenshot")]
+                                o if o == "chat-nav" || o.starts_with("chat-nav:") => {
+                                    app.debug_chat_nav(o.strip_prefix("chat-nav:").unwrap_or(""), cx)
+                                }
                                 // 待答的提问卡：question（单选）/ question:multi / question:many / question:picked
                                 o if o.starts_with("question") => {
                                     app.debug_question(o.strip_prefix("question:").unwrap_or(""), cx)

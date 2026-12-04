@@ -16,7 +16,7 @@ use crate::gateway::Route;
 use crate::provider::{
     ChatMessage, ChatProvider, ContentPart, FunctionCall, ModelInfo, RequestParams, StreamEvent,
     StreamOutcome, ToolCall, ToolSpec, Usage, debug_http, error_message, finish_stream, get_json,
-    parse_model_list, post_sse_with_retry, read_sse,
+    post_sse_with_retry, read_sse,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -54,13 +54,7 @@ impl ChatProvider for ResponsesProvider {
     fn list_models(&self) -> anyhow::Result<Vec<ModelInfo>> {
         let headers = self.auth_header().into_iter().collect::<Vec<_>>();
         let text = get_json(&self.agent, &self.endpoint("/models"), &headers)?;
-        let value: Value =
-            serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("模型列表不是 JSON: {e}"))?;
-        let data = value
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow::anyhow!("模型列表缺少 data 字段"))?;
-        Ok(parse_model_list(data))
+        crate::provider::parse_models_response(&text)
     }
 
     fn stream_chat(

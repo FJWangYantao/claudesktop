@@ -354,6 +354,7 @@ impl ChatApp {
             measured: list_w > px(0.),
         });
         self.sessions[active].sync_list(view);
+        self.sessions[active].sync_nav_anchors();
         let trace_wheel = !settling
             && self.sessions[active].wheel.is_some()
             && crate::session::wheel_trace::enabled();
@@ -382,6 +383,14 @@ impl ChatApp {
             }
         }
         // 这一帧还在滚（平滑余量 / 回底动画 / 正拖着滚动条）：悬停变化不再单独通知内容区
+        let dragging = self.sessions[active].list.is_scrollbar_dragging();
+        let scroll_top_y = -self.sessions[active].list.scroll_px_offset_for_scrollbar().y;
+        self.sessions[active].nav.sync_scrollbar_drag(dragging, scroll_top_y);
+        if self.sessions[active].nav.banner_armed
+            && let Some(turn) = self.sessions[active].above_viewport_user_turn()
+        {
+            self.sessions[active].remember_nav_banner(turn);
+        }
         let scroll_active = self.transcript_scroll_active();
         // 最后一步也沿用正文快照，输入事件仍可触发静态重排。
         self.transcript_scrolling = (moved_this_frame || scroll_active) && !settling;
@@ -550,6 +559,8 @@ impl ChatApp {
             .child(edge_fade(fade_top, paper, clear).top_0())
             .child(edge_fade(fade_bottom, clear, paper).bottom_0())
             .children(self.render_jump_to_bottom(window, cx))
+            .children(self.render_scroll_up_prompt(token, window, cx))
+            .children(self.render_message_rail(token, content_view, side_chat, list_w, window, cx))
             .children(trace_paint)
             .into_any_element()
     }
