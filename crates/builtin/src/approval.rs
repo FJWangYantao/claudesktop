@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// 分类器判不出来（端点出错 / 回复解析失败）时 `AutoDeny` 的 summary，用来和真拒绝区分。
+const CLASSIFIER_FAILED: &str = "自动模式拦下（分类器失败）";
+
 impl Inner {
     /// 有没有一条已保存的「总是拒绝」规则命中这个动作（聊天会话联网免问之前先看它）。
     pub(super) fn denied_rule_hits(&self, cwd: &Path, action: &Action) -> bool {
@@ -78,7 +81,7 @@ impl Inner {
                 {
                     return Verdict::Allow;
                 }
-                return self.auto_verdict(session, cwd, action, title, stopped);
+                return self.auto_verdict(session, cwd, action, title, tool, stopped);
             }
             _ => {}
         }
@@ -198,6 +201,7 @@ impl Inner {
         cwd: &Path,
         action: &Action,
         title: &str,
+        tool: &str,
         stopped: &dyn Fn() -> bool,
     ) -> Verdict {
         let Some(auto) = &self.auto_mode else {
@@ -237,9 +241,24 @@ impl Inner {
             return Verdict::AutoDeny { reason, summary: "自动模式已暂停" };
         }
         let inputs = self.user_inputs(session);
-        let verdict = self.classify(session, auto, cwd, action, title, &inputs, stopped);
+        let failed = |v: &Verdict| {
+            matches!(v, Verdict::AutoDeny { summary, .. } if *summary == CLASSIFIER_FAILED)
+        };
+        let mut verdict = self.classify(session, auto, cwd, action, title, &inputs, stopped);
+        // 分类器没回话 / 回复读不出来：多半是端点抖动，先重试一次
+        if failed(&verdict) && !stopped() {
+            verdict = self.classify(session, auto, cwd, action, title, &inputs, stopped);
+        }
         // 被取消：不算一次拒绝，也不再发事件（取消后不发任何事件）
         if matches!(&verdict, Verdict::Deny(reason) if reason == "cancelled") {
+            return verdict;
+        }
+        // 还是判不出来：这不是「判定危险」，不计入拒绝计数（否则白白触发暂停）。
+        // 主会话交给用户点确认卡；子会话没人可问，照旧拒绝
+        if failed(&verdict) {
+            if !self.is_subagent(session) {
+                return self.ask_permission(session, cwd, action, title, tool, false, stopped);
+            }
             return verdict;
         }
         self.note_verdict(session, &verdict);
@@ -374,14 +393,14 @@ impl Inner {
                 }
                 None => Verdict::AutoDeny {
                     reason: self.classifier_failed_text(session),
-                    summary: "自动模式拦下（分类器失败）",
+                    summary: CLASSIFIER_FAILED,
                 },
             },
             Err(err) => {
                 self.emit(None, KernelEvent::Status(format!("分类器请求失败：{err}")));
                 Verdict::AutoDeny {
                     reason: self.classifier_failed_text(session),
-                    summary: "自动模式拦下（分类器失败）",
+                    summary: CLASSIFIER_FAILED,
                 }
             }
         }
