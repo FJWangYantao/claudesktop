@@ -346,7 +346,14 @@ mod tests {
             assert!(!is_reasoning_model(name), "{name}");
         }
         // 能力表里关不掉思考的那一代也不补（以前只能靠名字猜，现在按表）
-        for name in ["claude-opus-5-5", "claude-fable-5", "glm-5.3", "gpt-5", "o4-mini"] {
+        for name in [
+            "claude-opus-5-5",
+            "claude-fable-5",
+            "glm-5.3",
+            "gpt-5",
+            "codex/gpt-6.1-sol",
+            "o4-mini",
+        ] {
             assert!(is_reasoning_model(name), "{name}");
         }
         // 表里能关的（GLM 4.x、Qwen、DeepSeek chat）照常补
@@ -364,6 +371,7 @@ mod tests {
         assert_eq!(short_thinking(openai, "qwen3-max"), Some(ThinkingLevel::Off));
         // 关不掉：最低的开档
         assert_eq!(short_thinking(anthropic, "claude-opus-5-5"), Some(ThinkingLevel::Low));
+        assert_eq!(short_thinking(anthropic, "codex/gpt-6.1-sol"), Some(ThinkingLevel::Low));
         assert_eq!(short_thinking(openai, "gpt-5"), Some(ThinkingLevel::Minimal));
         // GLM-5.2 起能分档了，最低是「低」（5.3 关不掉，也落到低）
         assert_eq!(short_thinking(openai, "glm-5.3"), Some(ThinkingLevel::Low));

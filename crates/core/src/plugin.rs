@@ -55,6 +55,36 @@ pub struct Plugin {
     pub problems: Vec<String>,
 }
 
+impl Plugin {
+    /// 卡片上展示的说明：优先用清单里的说明；没写且只有一个技能时，回退用该技能的 `SKILL.md` 说明。
+    pub fn display_description(&self) -> &str {
+        let desc = self.description.trim();
+        if !desc.is_empty() {
+            return desc;
+        }
+        if self.skills.len() == 1 {
+            let skill_desc = self.skills[0].description.trim();
+            if !skill_desc.is_empty() {
+                return skill_desc;
+            }
+        }
+        ""
+    }
+
+    /// 定位这个插件在 `plugins_dir` 下的直接子目录（删除 / 卸载时按它移除整个安装文件夹）。
+    pub fn install_dir(&self, plugins_dir: &Path) -> Option<PathBuf> {
+        if let Some(repo) = &self.repo
+            && repo.parent().is_some_and(|p| crate::git::same_dir(p, plugins_dir))
+        {
+            return Some(repo.clone());
+        }
+        self.root
+            .ancestors()
+            .find(|a| a.parent().is_some_and(|p| crate::git::same_dir(p, plugins_dir)))
+            .map(Path::to_path_buf)
+    }
+}
+
 /// 斜杠命令：用户输入 `/名字 参数`，发出去的是展开后的模板。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginCommand {
@@ -181,6 +211,135 @@ pub struct Hook {
 /// 默认插件目录：数据目录下的 `plugins/`。
 pub fn default_plugins_dir() -> Option<PathBuf> {
     crate::default_data_dir().ok().map(|d| d.join("plugins"))
+}
+
+/// 本地声明式插件要写入的文件（仅限 `skills/`、`commands/`、`agents/` 下）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarativeFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// 校验本地声明式插件名：单级文件夹名，不以点开头，不含路径分隔符与 Windows 非法字符。
+pub fn validate_plugin_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > 80
+        || name.starts_with('.')
+        || name.contains("..")
+        || name
+            .chars()
+            .any(|c| c == '\0' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Err(
+            "插件名不合法：只能用单级文件夹名，不能以点开头或包含路径分隔符/非法字符".into()
+        );
+    }
+    Ok(name)
+}
+
+/// 校验声明式插件内部文件的相对路径（仅允许 `skills/`、`commands/`、`agents/` 下子路径）。
+pub fn validate_declarative_file_path(path: &str) -> Result<PathBuf, String> {
+    let raw = path.trim().replace('\\', "/");
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains('\0')
+        || raw.chars().nth(1) == Some(':')
+    {
+        return Err(format!("插件文件路径不合法（必须是相对路径）：{path}"));
+    }
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments.len() < 2 || segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return Err(format!("插件文件路径必须落在 skills/、commands/ 或 agents/ 子路径下：{path}"));
+    }
+    if !matches!(segments[0], "skills" | "commands" | "agents") {
+        return Err(format!("声明式插件只允许写入 skills/、commands/ 或 agents/（不允许 {path}）"));
+    }
+    if segments.iter().any(|s| *s == ".git" || *s == ".claude-plugin") {
+        return Err(format!("插件文件路径不能包含 .git 或 .claude-plugin：{path}"));
+    }
+    let mut rel = PathBuf::new();
+    for seg in segments {
+        rel.push(seg);
+    }
+    Ok(rel)
+}
+
+/// 在 `plugins_dir/<name>` 创建或更新一个纯声明式本地插件（不含钩子与 MCP 配置）。
+///
+/// 先校验插件名和全部文件路径，任一不合法时在写盘前直接报错返回。
+pub fn create_local(
+    plugins_dir: &Path,
+    name: &str,
+    version: Option<&str>,
+    description: Option<&str>,
+    files: &[DeclarativeFile],
+    overwrite: bool,
+) -> Result<PathBuf, String> {
+    let name = validate_plugin_name(name)?;
+    let mut validated: Vec<(PathBuf, &str)> = Vec::with_capacity(files.len());
+    for file in files {
+        validated.push((validate_declarative_file_path(&file.path)?, file.content.as_str()));
+    }
+
+    let root = plugins_dir.join(name);
+    if root.exists() && !overwrite {
+        return Err(format!(
+            "插件目录里已经有 {} 了（如需覆盖请传 overwrite: true）",
+            root.display()
+        ));
+    }
+
+    let manifest_dir = root.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest_dir)
+        .map_err(|e| format!("建不了 {}：{e}", manifest_dir.display()))?;
+    let mut manifest = Map::new();
+    manifest.insert("name".into(), Value::String(name.to_string()));
+    if let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) {
+        manifest.insert("version".into(), Value::String(version.to_string()));
+    }
+    if let Some(description) = description.map(str::trim).filter(|d| !d.is_empty()) {
+        manifest.insert("description".into(), Value::String(description.to_string()));
+    }
+    let manifest_text = serde_json::to_string_pretty(&Value::Object(manifest))
+        .map_err(|e| format!("序列化 plugin.json 失败：{e}"))?;
+    std::fs::write(manifest_dir.join("plugin.json"), format!("{manifest_text}\n"))
+        .map_err(|e| format!("写不了 plugin.json：{e}"))?;
+
+    for (rel, content) in validated {
+        let dest = root.join(&rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("建不了 {}：{e}", parent.display()))?;
+        }
+        std::fs::write(&dest, content).map_err(|e| format!("写不了 {}：{e}", dest.display()))?;
+    }
+    Ok(root)
+}
+
+/// 删除插件目录下的一整个插件文件夹（支持 git 安装和手动放进来的文件夹）。
+/// 只删 `plugins_dir` 下的直接子目录，且不跟随符号链接深入目标目录。
+pub fn remove(plugins_dir: &Path, target: &Path) -> Result<(), String> {
+    if !target.parent().is_some_and(|p| crate::git::same_dir(p, plugins_dir)) {
+        return Err("只能删除插件目录里的直接子文件夹".into());
+    }
+    let Some(name) = target.file_name() else {
+        return Err("只能删除插件目录里的插件文件夹".into());
+    };
+    if name.to_string_lossy().starts_with('.') {
+        return Err("只能删除插件目录里的插件文件夹".into());
+    }
+    let meta = std::fs::symlink_metadata(target)
+        .map_err(|e| format!("找不到 {}：{e}", target.display()))?;
+    if meta.file_type().is_symlink() {
+        return std::fs::remove_dir(target)
+            .or_else(|_| std::fs::remove_file(target))
+            .map_err(|e| format!("删不掉 {}：{e}", target.display()));
+    }
+    if !meta.is_dir() {
+        return Err("只能删除插件目录里的文件夹".into());
+    }
+    std::fs::remove_dir_all(target).map_err(|e| format!("删不掉 {}：{e}", target.display()))
 }
 
 /// 列出 `dir` 下的全部插件（按名字排序）。目录不存在 = 没有插件。
@@ -963,5 +1122,143 @@ mod tests {
         }
         assert!(matches!(run_hook(&hook("exit 3"), &input, &dir), HookOutcome::Error(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_description_falls_back_to_single_skill_only() {
+        let skill = |name: &str, description: &str| Skill {
+            name: name.into(),
+            description: description.into(),
+            path: PathBuf::from("SKILL.md"),
+        };
+        let with_manifest = Plugin {
+            description: "  插件说明  ".into(),
+            skills: vec![skill("a", "技能说明")],
+            ..Plugin::default()
+        };
+        assert_eq!(with_manifest.display_description(), "插件说明");
+
+        let single_skill = Plugin {
+            description: "   ".into(),
+            skills: vec![skill("a", "  单个技能说明  ")],
+            ..Plugin::default()
+        };
+        assert_eq!(single_skill.display_description(), "单个技能说明");
+
+        let multi_skill = Plugin {
+            skills: vec![skill("a", "技能一"), skill("b", "技能二")],
+            ..Plugin::default()
+        };
+        assert_eq!(multi_skill.display_description(), "");
+
+        let empty = Plugin::default();
+        assert_eq!(empty.display_description(), "");
+    }
+
+    #[test]
+    fn install_dir_and_remove_cover_manual_and_nested_plugins() {
+        let base = temp("remove");
+        let plugins_dir = base.join("plugins");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 手动单插件与手动嵌套市场插件
+        write(&plugins_dir.join("magpie/skills/magpie-provider/SKILL.md"), "---\nname: m\n---\n");
+        write(
+            &plugins_dir.join("market/.claude-plugin/marketplace.json"),
+            r#"{"name": "m", "plugins": [{"name": "alpha", "source": "./plugins/alpha"}]}"#,
+        );
+        write(&plugins_dir.join("market/plugins/alpha/commands/go.md"), "出发");
+        write(&plugins_dir.join(".hidden/commands/x.md"), "隐藏");
+
+        let found = discover(&plugins_dir);
+        let magpie = found.iter().find(|p| p.name == "magpie").unwrap();
+        let alpha = found.iter().find(|p| p.name == "alpha").unwrap();
+        assert_eq!(magpie.install_dir(&plugins_dir), Some(plugins_dir.join("magpie")));
+        assert_eq!(alpha.install_dir(&plugins_dir), Some(plugins_dir.join("market")));
+
+        // 拒绝非法路径
+        assert!(remove(&plugins_dir, &plugins_dir).is_err());
+        assert!(remove(&plugins_dir, &outside).is_err());
+        assert!(remove(&plugins_dir, &plugins_dir.join(".hidden")).is_err());
+        assert!(remove(&plugins_dir, &plugins_dir.join("magpie/skills")).is_err());
+
+        // 正常删除手动放进来的插件文件夹
+        remove(&plugins_dir, &plugins_dir.join("magpie")).unwrap();
+        assert!(!plugins_dir.join("magpie").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn create_local_validates_paths_and_discovers_declarative_plugin() {
+        let base = temp("create-local");
+        let plugins_dir = base.join("plugins");
+
+        // 非法插件名和非法路径应在写盘前拒绝
+        assert!(create_local(&plugins_dir, "", None, None, &[], false).is_err());
+        assert!(create_local(&plugins_dir, ".hidden", None, None, &[], false).is_err());
+        assert!(create_local(&plugins_dir, "a/b", None, None, &[], false).is_err());
+        assert!(!plugins_dir.exists(), "插件名不合法时不该创建目录");
+
+        for bad_path in [
+            "../escape.md",
+            "/abs/SKILL.md",
+            "C:\\abs\\SKILL.md",
+            "hooks/hooks.json",
+            ".mcp.json",
+            "skills/.git/config",
+            "skills/.claude-plugin/plugin.json",
+            "skills",
+        ] {
+            let files = [DeclarativeFile { path: bad_path.into(), content: "x".into() }];
+            let err = create_local(&plugins_dir, "demo", None, None, &files, false).unwrap_err();
+            assert!(!err.is_empty(), "应拒绝路径：{bad_path}");
+            assert!(!plugins_dir.join("demo").exists(), "校验失败不应落盘：{bad_path}");
+        }
+
+        let files = [
+            DeclarativeFile {
+                path: "skills/my-skill/SKILL.md".into(),
+                content: "---\nname: my-skill\ndescription: 自动化技巧\n---\n步骤正文".into(),
+            },
+            DeclarativeFile {
+                path: "commands/check.md".into(),
+                content: "---\ndescription: 快速检查\n---\n请检查 $ARGUMENTS".into(),
+            },
+            DeclarativeFile {
+                path: "agents/reviewer.md".into(),
+                content: "---\nname: reviewer\ndescription: 审查\n---\n严格审查".into(),
+            },
+        ];
+        let root =
+            create_local(&plugins_dir, "demo", Some("0.1.0"), Some("本地扩展"), &files, false)
+                .unwrap();
+        assert_eq!(root, plugins_dir.join("demo"));
+
+        // 默认不覆盖已有目录
+        assert!(create_local(&plugins_dir, "demo", None, None, &[], false).is_err());
+        // overwrite = true 可更新
+        let updated = [DeclarativeFile {
+            path: "commands/check.md".into(),
+            content: "---\ndescription: 更新后的检查\n---\n新模板".into(),
+        }];
+        create_local(&plugins_dir, "demo", Some("0.2.0"), Some("新说明"), &updated, true).unwrap();
+
+        let found = discover(&plugins_dir);
+        assert_eq!(found.len(), 1);
+        let p = &found[0];
+        assert_eq!(p.name, "demo");
+        assert_eq!(p.version.as_deref(), Some("0.2.0"));
+        assert_eq!(p.description, "新说明");
+        assert_eq!(p.skills.len(), 1);
+        assert_eq!(p.commands.len(), 1);
+        assert_eq!(p.commands[0].description, "更新后的检查");
+        assert_eq!(p.agents.len(), 1);
+        assert!(p.hooks.is_empty());
+        assert!(p.mcp_servers.is_empty());
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

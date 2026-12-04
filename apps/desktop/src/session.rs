@@ -1993,9 +1993,13 @@ impl Session {
         if !self.stream_pending.is_empty() && self.stream_pending_thought != thought {
             self.flush_stream();
         }
+        let gpt_heading_mark = thought && self.uses_gpt_thinking_status() && text.contains('*');
         self.stream_pending_thought = thought;
         self.stream_pending.push_str(&text);
-        if self.replaying || self.stream_flushed_at.elapsed() >= self.stream_flush_interval() {
+        if self.replaying
+            || gpt_heading_mark
+            || self.stream_flushed_at.elapsed() >= self.stream_flush_interval()
+        {
             self.flush_stream();
         }
     }
@@ -3298,6 +3302,7 @@ mod tests {
                 output_tokens: 2,
                 elapsed_ms: Some(3),
                 context_tokens: Some(4),
+                forked: false,
             },
         ];
         let mut s = Session::from_records(9, meta(), records, &Default::default());
@@ -3399,6 +3404,7 @@ mod tests {
                 output_tokens: 80,
                 elapsed_ms: Some(6_000),
                 context_tokens: Some(520),
+                forked: false,
             },
             // 上次退出时没应答的请求；前面那段思考没记用时（旧日志）
             Record::user("再写个文件"),
@@ -5642,6 +5648,7 @@ mod tests {
                 output_tokens: 2,
                 elapsed_ms: Some(65_000),
                 context_tokens: None,
+                forked: false,
             },
         ];
         let s = Session::from_records(1, meta(), records, &Default::default());
@@ -5664,6 +5671,7 @@ mod tests {
                 output_tokens: 2,
                 elapsed_ms: None,
                 context_tokens: Some(1508),
+                forked: false,
             },
             Record::user("再问"),
             ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
@@ -5674,6 +5682,7 @@ mod tests {
                 output_tokens: 1,
                 elapsed_ms: None,
                 context_tokens: Some(2000),
+                forked: false,
             },
         ];
         let s = Session::from_records(1, meta(), records, &Default::default());
@@ -5691,6 +5700,7 @@ mod tests {
                 output_tokens: 2,
                 elapsed_ms: None,
                 context_tokens: Some(1508),
+                forked: false,
             },
         ];
         let s = Session::from_records(1, meta(), first, &Default::default());
@@ -5706,6 +5716,7 @@ mod tests {
                 output_tokens: 1,
                 elapsed_ms: None,
                 context_tokens: None,
+                forked: false,
             },
         ];
         let s = Session::from_records(1, meta(), none, &Default::default());
@@ -5962,6 +5973,34 @@ mod tests {
         s.expire_live_linger(ViewMode::Normal, Instant::now() + layout::LIVE_PREVIEW_LINGER);
         assert!(!s.has_live_linger());
         assert_eq!(s.live_preview_content(ViewMode::Normal), LivePreviewContent::None);
+    }
+
+    /// GPT 模型思考时流式标题直接进状态行扫光：拆包收到 `*` 立即落入摘要、不弹底部灰字预览盒，
+    /// 普通视图不重复画「思考中…」行，结束后仍收进过程组供展开。
+    #[core::prelude::v1::test]
+    fn gpt_thinking_summary_drives_status_without_live_preview_box() {
+        let mut s = live_test_session();
+        s.model_label = "codex/gpt-6.1-sol".into();
+        s.begin_turn();
+        s.apply_event(KernelEvent::AgentThoughtChunk { text: "**Checking ".into() }, None);
+        assert_eq!(s.live_thinking_summary(), None, "半截标题还没闭合");
+
+        s.apply_event(KernelEvent::AgentThoughtChunk { text: "build**".into() }, None);
+        assert_eq!(s.live_thinking_summary(), Some("Checking build"));
+        assert_eq!(s.live_preview(ViewMode::Normal), layout::LivePreview::None);
+        assert!(s.thinking_linger_snapshot().is_none());
+
+        let normal = s.compute_layout(ViewMode::Normal);
+        assert!(!normal[0].body, "普通视图流式期间不重复画上面那行思考中");
+        let verbose = s.compute_layout(ViewMode::Verbose);
+        assert!(verbose[0].body, "详细视图保留展开的思考块");
+
+        s.finish_thinking();
+        s.busy = false;
+        assert!(s.live_thinking_summary().is_none());
+        assert_eq!(s.live_preview_content(ViewMode::Normal), LivePreviewContent::None);
+        let settled = s.compute_layout(ViewMode::Normal);
+        assert!(settled[0].body, "思考结束后回到过程组里供展开");
     }
 
     /// 可预览的工具跑完在底部驻留 1.5 秒；运行中不在上面重复画，跑完立刻落进过程栏。

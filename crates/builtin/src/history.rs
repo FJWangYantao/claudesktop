@@ -741,4 +741,20 @@ mod tests {
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].text().as_deref(), Some("新问题"));
     }
+
+    #[test]
+    fn rebuilds_forked_prefix_without_later_turns() {
+        let records = vec![
+            Record::user("第一问"),
+            ev(KernelEvent::AgentMessageChunk { text: "第一答".into() }),
+            ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
+            Record::user("第二问"),
+            ev(KernelEvent::AgentMessageChunk { text: "第二答".into() }),
+            ev(KernelEvent::TurnEnded { stop_reason: "end_turn".into() }),
+        ];
+        let msgs = rebuild(claudesktop_core::prefix_turns(&records, 1)).messages;
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text().as_deref(), Some("第一问"));
+        assert_eq!(msgs[1].text().as_deref(), Some("第一答"));
+    }
 }

@@ -63,6 +63,11 @@ impl ChatApp {
         Self::quiet_button(id, icon, Surface::Paper, cx).xsmall().label(label).px_2()
     }
 
+    /// 消息下方的纯图标操作按钮（助手消息的复制 / 分叉）：透明底方形按钮，悬停出底色。
+    pub(super) fn message_icon_action(id: impl Into<ElementId>, icon: IconAll, cx: &App) -> Button {
+        Self::quiet_button(id, icon, Surface::Paper, cx).xsmall()
+    }
+
     /// 首页概览的分段切换底（点击逻辑在 overview 的 tab 里）。
     pub(super) fn seg(text: impl Into<SharedString>, active: bool) -> Div {
         div()

@@ -388,14 +388,6 @@ fn model_key(model: &str) -> String {
     name
 }
 
-/// 认得的、靠厂商字段「开 / 关」的模型：认得就返回它那份 spec（字段写法在 [`openai_spec`] 里
-/// 同一份定义）。Anthropic 格式的第三方端点照搬这个开关字段——它和协议无关
-/// （Qwen 的 `enable_thinking`、GLM / DeepSeek 的 `thinking.type` 两条线的端点都收）。
-fn vendor_toggle(name: &str) -> Option<ThinkingSpec> {
-    let spec = openai_spec(name);
-    spec.format.has_toggle().then_some(spec)
-}
-
 /// OpenAI 兼容 / Responses 协议下的能力表（按 [`model_key`] 后的名字匹配）。
 ///
 /// 各家厂商字段改得勤，**每一条都对着它当前的文档确认过**；确认不了的先不进表——
@@ -411,7 +403,7 @@ fn openai_spec(name: &str) -> ThinkingSpec {
         format: ThinkingFormat::effort(EffortField::TopLevel),
         accepts_temperature: true,
     };
-    // GPT-5 / o 系列：reasoning_effort 是官方参数
+    // GPT-5 / GPT-6 / o 系列：reasoning_effort 是官方参数
     let o_series =
         ["o1", "o3", "o4"].iter().any(|p| name == *p || name.starts_with(&format!("{p}-")));
     if let Some(rest) = name.strip_prefix("gpt-5") {
@@ -449,6 +441,24 @@ fn openai_spec(name: &str) -> ThinkingSpec {
             }
             // `gpt-50` 之类：不是这一家
             None => {}
+        }
+    }
+    if let Some(rest) = name.strip_prefix("gpt-6") {
+        if rest.contains("chat") {
+            return ThinkingSpec::NONE;
+        }
+        if gpt5_minor(rest).is_some() {
+            return ThinkingSpec {
+                levels: &[
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Medium,
+                    ThinkingLevel::High,
+                    ThinkingLevel::XHigh,
+                    ThinkingLevel::Max,
+                ],
+                format: ThinkingFormat::effort(EffortField::TopLevel),
+                accepts_temperature: false,
+            };
         }
     }
     if o_series {
@@ -548,8 +558,8 @@ fn is_deepseek_v4(name: &str) -> bool {
     ["deepseek-v4", "deepseek-flash", "deepseek-pro"].iter().any(|p| name.starts_with(p))
 }
 
-/// `gpt-5` 后面那截 → 小版本号：`""` / `-mini` / `-2025-08-07` 是 0，`.1` / `-1-codex` 是 1。
-/// 不是 `gpt-5` 系列（`gpt-50`）返回 None。
+/// `gpt-5` / `gpt-6` 后面那截 → 小版本号：`""` / `-mini` / `-luna` / `-2025-08-07` 是 0，`.1` / `.1-sol` / `-1-codex` 是 1。
+/// 不是该系列（如 `gpt-50` / `gpt-60`）返回 None。
 fn gpt5_minor(rest: &str) -> Option<u32> {
     let Some(tail) = rest.strip_prefix(['.', '-']) else {
         return rest.is_empty().then_some(0);
@@ -569,24 +579,24 @@ fn anthropic_spec(name: &str) -> ThinkingSpec {
         format: ThinkingFormat::effort(EffortField::OutputConfig),
         accepts_temperature,
     };
-    // 名字里不带 claude 的是 Anthropic 格式的第三方端点。认两种：
-    // - OpenAI 兼容表里认得的那几家（Qwen / GLM / DeepSeek）：照搬同一份 format；
+    // 名字里不带 claude 的是 Anthropic 格式的第三方端点（或经本地网关转发的模型）。认两类：
+    // - OpenAI 兼容表里认得的模型（Qwen / GLM / DeepSeek / GPT-5 / GPT-6 / o 系列）：
+    //   effort 落点改成 `output_config.effort`（纯 effort 型在 `apply_thinking` 走 `adaptive` + `display:"summarized"`）；
     // - 确认过收旧格式预算的 GLM。
     // 别的认不出，什么都不发
     if !name.contains("claude") {
         // 预算格式只留给 GLM：DeepSeek 的 Anthropic 兼容页明确写 `budget_tokens` is ignored、
-        // 只认 `output_config.effort`，所以它走上面的 `vendor_toggle`（带 effort），不能走预算
+        // 只认 `output_config.effort`，所以它走上面的 `openai_spec`（带 effort），不能走预算
         let budget_ok = name.starts_with("glm-");
         // 总要思考的模型（`deepseek-reasoner` / `*-r1`）：没有「关」这一档，
         // 连这一行都不给（OpenAI 兼容表里也是认不出的）
         let always_thinks = name.contains("reasoner") || name.contains("-r1");
-        let spec = if let Some(spec) = vendor_toggle(name)
-            && !budget_ok
-        {
+        let third_party = openai_spec(name);
+        let spec = if third_party.is_known() && !budget_ok {
             // 端点换成 Anthropic 格式照样发同一套字段，不能因为换了协议就没这一项。
             // 但 effort 的落点要按协议改：OpenAI 兼容是顶层 `reasoning_effort`，
-            // Anthropic 兼容是 `output_config.effort`（DeepSeek / MiniMax 的 Anthropic 端点都只认这个）
-            let mut spec = spec;
+            // Anthropic 兼容是 `output_config.effort`（DeepSeek / MiniMax 的 Anthropic 端点及 magpie 都认这个）
+            let mut spec = third_party;
             if spec.format.effort.is_some() {
                 spec.format.effort = Some(EffortField::OutputConfig);
             }
@@ -1805,6 +1815,30 @@ mod tests {
         assert!(!spec("gpt-5-chat-latest").is_known());
         assert!(!spec("gpt-50").is_known());
 
+        // GPT-6 系：low ~ max，关不掉，不吃非默认 temperature
+        for name in ["gpt-6-luna", "codex/gpt-6.1-sol", "gpt-6.2-sol"] {
+            let gpt6 = spec(name);
+            assert_eq!(
+                gpt6.levels,
+                &[
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Medium,
+                    ThinkingLevel::High,
+                    ThinkingLevel::XHigh,
+                    ThinkingLevel::Max,
+                ],
+                "{name}"
+            );
+            assert!(!gpt6.can_disable(), "{name}");
+            assert!(!gpt6.accepts_temperature, "{name}");
+        }
+        assert!(!spec("gpt-6-chat-latest").is_known());
+        assert!(!spec("gpt-60").is_known());
+        assert_eq!(
+            thinking_spec(Protocol::Responses, "codex/gpt-6.1-sol").format.effort,
+            Some(EffortField::Responses)
+        );
+
         assert!(spec("o3-mini").is_known());
         assert!(spec("o4-mini").is_known());
 
@@ -2092,6 +2126,52 @@ mod tests {
         let off = RequestParams { thinking: Some(ThinkingLevel::Off), ..Default::default() };
         let mut body = serde_json::json!({});
         apply_thinking(&mut body, Protocol::Anthropic, "deepseek-v4-pro", &off);
+        assert_eq!(body["thinking"], serde_json::json!({ "type": "disabled" }), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
+
+    /// 经 Anthropic 网关（如 magpie）转发的 GPT 模型：走 `adaptive` + `display: "summarized"` +
+    /// `output_config.effort`，否则上游的推理摘要会被省略。
+    #[test]
+    fn encodes_gpt_on_anthropic_endpoint() {
+        let high = RequestParams { thinking: Some(ThinkingLevel::High), ..Default::default() };
+        let mut body = serde_json::json!({"max_tokens": 16_384, "temperature": 0.4});
+        apply_thinking(&mut body, Protocol::Anthropic, "codex/gpt-6.1-sol", &high);
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({ "type": "adaptive", "display": "summarized" }),
+            "{body}"
+        );
+        assert_eq!(body["output_config"], serde_json::json!({ "effort": "high" }), "{body}");
+        assert!(body.get("temperature").is_none(), "{body}");
+
+        let max = RequestParams { thinking: Some(ThinkingLevel::Max), ..Default::default() };
+        let mut body = serde_json::json!({});
+        apply_thinking(&mut body, Protocol::Anthropic, "codex/gpt-6.1-sol", &max);
+        assert_eq!(body["output_config"]["effort"], "max", "{body}");
+
+        // gpt-6 关不掉，选 Off 落到最低的 Low
+        let off = RequestParams { thinking: Some(ThinkingLevel::Off), ..Default::default() };
+        let mut body = serde_json::json!({});
+        apply_thinking(&mut body, Protocol::Anthropic, "codex/gpt-6.1-sol", &off);
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({ "type": "adaptive", "display": "summarized" }),
+            "{body}"
+        );
+        assert_eq!(body["output_config"]["effort"], "low", "{body}");
+
+        // 默认（None）：仍清除不认的 temperature，但不加 thinking / output_config
+        let default_params = RequestParams::default();
+        let mut body = serde_json::json!({"temperature": 0.4});
+        apply_thinking(&mut body, Protocol::Anthropic, "codex/gpt-6.1-sol", &default_params);
+        assert!(body.get("temperature").is_none(), "{body}");
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+
+        // 可关闭的 gpt-5.2 在 Anthropic 协议下选 Off → disabled
+        let mut body = serde_json::json!({});
+        apply_thinking(&mut body, Protocol::Anthropic, "gpt-5.2", &off);
         assert_eq!(body["thinking"], serde_json::json!({ "type": "disabled" }), "{body}");
         assert!(body.get("output_config").is_none(), "{body}");
     }

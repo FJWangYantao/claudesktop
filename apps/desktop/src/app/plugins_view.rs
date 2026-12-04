@@ -6,7 +6,7 @@
 //! 斜杠命令在发消息时由界面展开（`submit_to`），所以对所有内核都管用。
 //!
 //! 也可以填 git 地址安装（`claudesktop_core::plugin_git`，克隆在后台线程跑）；
-//! 从 git 装的插件卡片上有「更新」「卸载」，手动放进来的没有。
+//! 从 git 装的插件卡片上有「版本」「更新」「卸载」，手动放进来的只有「删除」（确认后移除整个插件文件夹）。
 //!
 //! 分「已安装」「推荐」两栏，上面一个搜索框。推荐的是官方插件市场里跨平台、装完能用的几个
 //! （`claudesktop_core::catalog::PLUGIN_PICKS`），点「安装」只稀疏克隆那一个插件，装好直接启用
@@ -33,7 +33,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// 插件页自己的状态：安装地址输入框、进行中的 git 操作、等确认的卸载。
 pub(super) struct PluginsForm {
@@ -103,6 +104,18 @@ impl ChatApp {
             plugin::default_plugins_dir().map(|d| plugin::discover(&d)).unwrap_or_default();
         self.push_plugins();
         cx.notify();
+    }
+
+    /// 界面点击「重新扫描」：重扫插件目录并给出轻提示，避免没变化时看似没反应。
+    fn rescan_plugins_with_feedback(&mut self, cx: &mut Context<Self>) {
+        if plugin::default_plugins_dir().is_none() {
+            self.toast(Notification::error("找不到数据目录"), cx);
+            return;
+        }
+        let before: Vec<String> = self.plugins.iter().map(|p| p.name.clone()).collect();
+        self.rescan_plugins(cx);
+        let after: Vec<String> = self.plugins.iter().map(|p| p.name.clone()).collect();
+        self.toast(Notification::success(rescan_summary(&before, &after)), cx);
     }
 
     /// 把启用的插件交给已经起来的内核（没起来的启动时自己带上，见 `spawn_kernel`）。
@@ -255,13 +268,13 @@ impl ChatApp {
         .detach();
     }
 
-    /// 删掉克隆下来的仓库，它带来的插件一并从启用名单里拿掉。
-    fn uninstall_plugin(&mut self, repo: PathBuf, cx: &mut Context<Self>) {
+    /// 删掉插件目录下的整个插件文件夹，它带来的插件一并从启用名单里拿掉。
+    fn uninstall_plugin(&mut self, target: PathBuf, cx: &mut Context<Self>) {
         self.plugins_form.confirm_uninstall = None;
         let Some(dir) = plugin::default_plugins_dir() else {
             return;
         };
-        if let Err(err) = plugin_git::uninstall(&dir, &repo) {
+        if let Err(err) = plugin::remove(&dir, &target) {
             self.toast(Notification::error(err), cx);
             cx.notify();
             return;
@@ -269,7 +282,7 @@ impl ChatApp {
         let names: Vec<String> = self
             .plugins
             .iter()
-            .filter(|p| p.repo.as_ref() == Some(&repo))
+            .filter(|p| p.install_dir(&dir).as_ref() == Some(&target))
             .map(|p| p.name.clone())
             .collect();
         self.save_ui_pref(move |s| s.plugins_enabled.retain(|n| !names.contains(n)), cx);
@@ -290,8 +303,9 @@ impl ChatApp {
     }
 
     pub(super) fn render_plugins(&self, cx: &mut Context<Self>) -> Div {
-        let dir = plugin::default_plugins_dir()
-            .map_or_else(|| "plugins".into(), |p| p.display().to_string());
+        let plugins_dir = plugin::default_plugins_dir();
+        let dir =
+            plugins_dir.as_ref().map_or_else(|| "plugins".into(), |p| p.display().to_string());
         let actions = div()
             .h_flex()
             .gap_1p5()
@@ -304,7 +318,7 @@ impl ChatApp {
             .child(
                 Self::text_button("plugins-rescan", "重新扫描", false)
                     .small()
-                    .on_click(cx.listener(|this, _, _, cx| this.rescan_plugins(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.rescan_plugins_with_feedback(cx))),
             )
             .into_any_element();
         let busy = self.plugins_form.busy.clone();
@@ -336,13 +350,12 @@ impl ChatApp {
                 for (i, p) in self.plugins.iter().enumerate() {
                     let commands: Vec<&str> = p.commands.iter().map(|c| c.name.as_str()).collect();
                     let skills: Vec<&str> = p.skills.iter().map(|s| s.name.as_str()).collect();
-                    let fields =
-                        [&[p.name.as_str(), p.description.as_str()][..], &commands, &skills]
-                            .concat();
+                    let description = p.display_description();
+                    let fields = [&[p.name.as_str(), description][..], &commands, &skills].concat();
                     if !matches(&query, &fields) {
                         continue;
                     }
-                    list = list.child(self.plugin_card(i, p, cx));
+                    list = list.child(self.plugin_card(i, p, plugins_dir.as_deref(), cx));
                     shown += 1;
                 }
                 body.child(if shown == 0 { no_match(&query) } else { list })
@@ -463,9 +476,18 @@ impl ChatApp {
     }
 
     /// 一个插件：名字、版本、开关、说明，下面逐项列出它带来的东西（钩子和 MCP 要跑的命令写全）。
-    fn plugin_card(&self, i: usize, p: &Plugin, cx: &mut Context<Self>) -> Div {
+    fn plugin_card(
+        &self,
+        i: usize,
+        p: &Plugin,
+        plugins_dir: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let on = self.settings.plugins_enabled.contains(&p.name);
         let name = p.name.clone();
+        let description = p.display_description();
+        let remove_target = plugins_dir.and_then(|d| p.install_dir(d));
+        let remove_label = if p.repo.is_some() { "卸载" } else { "删除" };
         let line = |label: &'static str, text: String| {
             div()
                 .h_flex()
@@ -549,7 +571,7 @@ impl ChatApp {
                         )
                     })
                     .child(div().flex_1())
-                    // 从 git 装的：换版本（按 tag）、更新、卸载（卡片自带边框，按钮不描边）
+                    // 从 git 装的：换版本（按 tag）、更新（卡片自带边框，按钮不描边）
                     .when_some(p.repo.clone(), |d, repo| {
                         let update = repo.clone();
                         d.child(super::plugin_versions::version_chip(
@@ -567,10 +589,12 @@ impl ChatApp {
                                     this.update_plugin(update.clone(), cx)
                                 })),
                         )
-                        .child(
+                    })
+                    .when_some(remove_target, |d, target| {
+                        d.child(
                             Button::new(("plugin-uninstall", i))
                                 .small()
-                                .label("卸载")
+                                .label(remove_label)
                                 .cursor_pointer()
                                 .custom(
                                     ButtonCustomVariant::new(cx)
@@ -580,7 +604,7 @@ impl ChatApp {
                                 )
                                 .disabled(self.plugins_form.busy.is_some())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.plugins_form.confirm_uninstall = Some(repo.clone());
+                                    this.plugins_form.confirm_uninstall = Some(target.clone());
                                     cx.notify();
                                 })),
                         )
@@ -593,12 +617,12 @@ impl ChatApp {
                         ),
                     ),
             )
-            .when(!p.description.is_empty(), |d| {
+            .when(!description.is_empty(), |d| {
                 d.child(
                     div()
                         .text_size(TEXT_SMALL)
                         .text_color(rgb(INK_SOFT))
-                        .child(p.description.clone()),
+                        .child(description.to_string()),
                 )
             })
             .child(if empty {
@@ -612,15 +636,24 @@ impl ChatApp {
             .children(p.problems.iter().map(|problem| {
                 div().text_size(TEXT_SMALL).text_color(rgb(RED)).child(problem.clone())
             }))
-            .when_some(self.uninstall_prompt(i, p, cx), |d, prompt| d.child(prompt))
+            .when_some(self.uninstall_prompt(i, p, plugins_dir, cx), |d, prompt| d.child(prompt))
     }
 
-    /// 点了「卸载」之后卡片底部的确认行：删哪个目录、连带几个插件。
-    fn uninstall_prompt(&self, i: usize, p: &Plugin, cx: &mut Context<Self>) -> Option<Div> {
-        let repo =
-            p.repo.clone().filter(|r| self.plugins_form.confirm_uninstall.as_ref() == Some(r))?;
-        let siblings = self.plugins.iter().filter(|q| q.repo.as_ref() == Some(&repo)).count();
-        let folder = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    /// 点了「卸载」/「删除」之后卡片底部的确认行：删哪个目录、连带几个插件。
+    fn uninstall_prompt(
+        &self,
+        i: usize,
+        p: &Plugin,
+        plugins_dir: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let d = plugins_dir?;
+        let target =
+            p.install_dir(d).filter(|t| self.plugins_form.confirm_uninstall.as_ref() == Some(t))?;
+        let siblings =
+            self.plugins.iter().filter(|q| q.install_dir(d).as_ref() == Some(&target)).count();
+        let folder =
+            target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let what = if siblings > 1 {
             format!("从插件目录删除 {folder} 文件夹（连同其中 {siblings} 个插件）？")
         } else {
@@ -639,7 +672,7 @@ impl ChatApp {
                         .small()
                         .with_variant(ButtonVariant::Danger)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.uninstall_plugin(repo.clone(), cx)
+                            this.uninstall_plugin(target.clone(), cx)
                         })),
                 )
                 .child(
@@ -652,5 +685,61 @@ impl ChatApp {
                         })),
                 ),
         )
+    }
+}
+
+fn rescan_summary(before: &[String], after: &[String]) -> String {
+    let mut before_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in before {
+        *before_counts.entry(name.as_str()).or_default() += 1;
+    }
+    let mut after_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for name in after {
+        *after_counts.entry(name.as_str()).or_default() += 1;
+    }
+    let added: usize = after_counts
+        .iter()
+        .map(|(k, &n)| n.saturating_sub(before_counts.get(k).copied().unwrap_or(0)))
+        .sum();
+    let removed: usize = before_counts
+        .iter()
+        .map(|(k, &n)| n.saturating_sub(after_counts.get(k).copied().unwrap_or(0)))
+        .sum();
+    match (added, removed) {
+        (0, 0) if after.is_empty() => "已重新扫描：插件目录里还没有插件".into(),
+        (0, 0) => format!("已重新扫描：共 {} 个插件，无变化", after.len()),
+        (a, 0) => format!("已重新扫描：新增 {a} 个，共 {} 个插件", after.len()),
+        (0, r) => format!("已重新扫描：移除 {r} 个，共 {} 个插件", after.len()),
+        (a, r) => format!("已重新扫描：新增 {a} 个、移除 {r} 个，共 {} 个插件", after.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rescan_summary;
+
+    fn list(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[core::prelude::v1::test]
+    fn rescan_summary_reports_all_change_shapes() {
+        assert_eq!(rescan_summary(&[], &[]), "已重新扫描：插件目录里还没有插件");
+        assert_eq!(
+            rescan_summary(&list(&["a", "b"]), &list(&["a", "b"])),
+            "已重新扫描：共 2 个插件，无变化"
+        );
+        assert_eq!(
+            rescan_summary(&list(&["a"]), &list(&["a", "b", "c"])),
+            "已重新扫描：新增 2 个，共 3 个插件"
+        );
+        assert_eq!(
+            rescan_summary(&list(&["a", "b", "c"]), &list(&["a"])),
+            "已重新扫描：移除 2 个，共 1 个插件"
+        );
+        assert_eq!(
+            rescan_summary(&list(&["a", "b"]), &list(&["a", "c", "d"])),
+            "已重新扫描：新增 2 个、移除 1 个，共 3 个插件"
+        );
     }
 }

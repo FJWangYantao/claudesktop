@@ -14,7 +14,7 @@ struct PreparedTool {
 
 impl Inner {
     /// 执行一次工具调用（含权限判定），并把进度报给 UI。
-    fn run_tool(
+    pub(super) fn run_tool(
         &self,
         session: &str,
         cwd: &Path,
@@ -31,6 +31,9 @@ impl Inner {
         }
         if let Some(output) = self.tool_denial(session, &call.function.name, routed) {
             return output;
+        }
+        if tools::is_browser_tool(&call.function.name) && self.chat_web_of(session).is_none() {
+            self.unlock_browser_family(session);
         }
         let stopped = || flag.load(Ordering::SeqCst);
         // 待办清单不碰文件、不用授权，也不占一行工具：直接换掉界面上的计划（子会话没有这个工具）
@@ -102,6 +105,20 @@ impl Inner {
     }
 
     fn tool_denial(&self, session: &str, name: &str, routed: bool) -> Option<ToolOutput> {
+        if tools::is_browser_tool(name) {
+            if self.browser.is_none() {
+                return Some(ToolOutput::fail(
+                    "The built-in browser is not available in this environment.",
+                    "内置浏览器不可用",
+                ));
+            }
+            if self.is_subagent(session) {
+                return Some(ToolOutput::fail(
+                    "Subagents cannot control the built-in browser.",
+                    "子任务不可操作内置浏览器",
+                ));
+            }
+        }
         if routed && !orchestrator::allows(name) {
             return Some(ToolOutput::fail(
                 "Use the tools in this conversation to do the work directly.",
@@ -115,6 +132,35 @@ impl Inner {
                 "聊天里没有这个工具",
             )
         })
+    }
+
+    /// 首次调用任一 `browser_*` 工具时把同系列兄弟工具一并载入本会话（下一轮请求即可直用）。
+    fn unlock_browser_family(&self, session: &str) {
+        let writable = self.mode(session) != MODE_PLAN;
+        let names = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some(state) = sessions.get_mut(session) else {
+                return;
+            };
+            let prev = state.loaded_tools.len();
+            let browser_specs = tools::browser_specs(writable);
+            let allowed: Vec<&str> = browser_specs
+                .iter()
+                .filter_map(|spec| spec["function"]["name"].as_str())
+                .filter(|name| tools::exposure(name) == tools::Exposure::Deferred)
+                .collect();
+            state.step_seq += allowed.len() as u64;
+            for (rank, name) in allowed.into_iter().enumerate() {
+                if !state.loaded_tools.iter().any(|item| item == name) {
+                    state.loaded_tools.push(name.to_string());
+                }
+                state.tool_last_step.insert(name.to_string(), state.step_seq - rank as u64);
+            }
+            (state.loaded_tools.len() != prev).then(|| state.loaded_tools.clone())
+        };
+        if let Some(names) = names {
+            self.emit(Some(session), KernelEvent::ToolsLoaded { names });
+        }
     }
 
     /// `tool_search`：把没直接声明的工具找出来，并加载进本会话（下一次请求起生效）。
@@ -198,15 +244,18 @@ impl Inner {
                 .unwrap_or_default()
         };
         let writable = self.mode(session) != MODE_PLAN;
-        let mut candidates: Vec<_> = tools::specs(writable)
-            .iter()
-            .map(|spec| {
-                (
-                    subagent::spec_name(spec).to_string(),
-                    spec["function"]["description"].as_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
+        let mut candidates: Vec<_> = tools::specs_with_browser(
+            writable,
+            self.browser.is_some() && !self.is_subagent(session),
+        )
+        .iter()
+        .map(|spec| {
+            (
+                subagent::spec_name(spec).to_string(),
+                spec["function"]["description"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
         candidates.extend(self.mcp.descriptions(writable, &disabled));
         if !routed {
             let task = subagent::spec(&self.agents(plugin_scope.as_deref()));
@@ -573,6 +622,10 @@ impl Inner {
             a
         });
         let (title, kind) = match &action {
+            Ok(Action::PluginManage { op }) => (
+                tools::plugin_action_title(op, self.plugins_dir.as_deref()),
+                action.as_ref().unwrap().kind(),
+            ),
             Ok(a) => (a.title(cwd), a.kind()),
             Err(_) => (call.function.name.clone(), "other"),
         };
@@ -671,6 +724,7 @@ impl Inner {
             && before != after
         {
             self.record_goal_file_change(session, &path);
+            self.maybe_hot_reload_after_write(&path);
             let path = path.to_string_lossy().into_owned();
             self.emit(Some(session), KernelEvent::FileChanged { path, before, after });
         }
@@ -793,6 +847,10 @@ impl Inner {
                                 self.run_task_send(session, child, prompt, flag)
                             }
                             Action::TaskClose { child } => self.run_task_close(session, child),
+                            Action::Browser(cmd) => {
+                                self.run_browser_tool(session, &id, &title, cmd, &stopped)
+                            }
+                            Action::PluginManage { op } => self.run_plugin_manage(op),
                             _ => self.run_checkpointed(
                                 session,
                                 &id,
@@ -983,6 +1041,7 @@ impl Inner {
                     // （聊天里没有 task 工具，目前开不出聊天的子会话，免得以后漏掉）
                     kind: parent.kind,
                     web: parent.web,
+                    has_browser: false,
                     // 角色写了模型 → 设置里的子任务模型 → 跟主会话
                     models: parent.models.clone(),
                     model: Self::child_model(&parent.models, agent.model.as_deref(), &parent.model),
@@ -1842,6 +1901,79 @@ impl Inner {
                 format!("Closed `{child}`. Its report stays in this conversation."),
                 "已关闭子会话",
             )
+        }
+    }
+
+    /// 转发内置浏览器操作到桌面端；若期间用户点「接管」，挂起当前工具调用直到用户「交还 Agent」或「停止」。
+    fn run_browser_tool(
+        &self,
+        session: &str,
+        call_id: &str,
+        title: &str,
+        cmd: &claudesktop_core::browser::BrowserCommand,
+        stopped: &dyn Fn() -> bool,
+    ) -> ToolOutput {
+        use claudesktop_core::browser::{BrowserResponse, BrowserTakeoverResolution};
+        let Some(driver) = &self.browser else {
+            return ToolOutput::fail(
+                "The built-in browser is not available in this environment.",
+                "内置浏览器不可用",
+            );
+        };
+        let response = driver.execute(session, title, cmd.clone(), stopped);
+        if matches!(response, BrowserResponse::TakenOver) {
+            if stopped() {
+                return ToolOutput::fail("cancelled", "已中断");
+            }
+            self.emit(
+                Some(session),
+                KernelEvent::ToolCallProgress {
+                    id: call_id.to_string(),
+                    output: "你已接管浏览器，操作完成后可点「交还 Agent」继续…".into(),
+                },
+            );
+            return match driver.wait_takeover(session, stopped) {
+                BrowserTakeoverResolution::HandBack { url, title: page_title, note } => {
+                    let mut text = format!(
+                        "The user took over the built-in browser during `{title}` and has now \
+                         handed control back to you.\nCurrent page: {page_title} ({url})"
+                    );
+                    if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+                        text.push_str(&format!("\nUser note: {note}"));
+                    }
+                    text.push_str(
+                        "\nTake a fresh `browser_snapshot` or `browser_screenshot` to inspect \
+                         the updated page state before continuing.",
+                    );
+                    ToolOutput::ok(text, "用户接管后已交还")
+                }
+                BrowserTakeoverResolution::Stop => ToolOutput::fail_stop(
+                    "The user took over the browser and stopped this turn. Wait for their next message.",
+                    "用户接管并停止",
+                ),
+            };
+        }
+        match response {
+            BrowserResponse::Ok { text, url, title: page_title, image } => {
+                let summary = if !page_title.trim().is_empty() {
+                    page_title
+                } else if !url.trim().is_empty() {
+                    url
+                } else {
+                    "已完成".into()
+                };
+                if let Some(img) = image {
+                    ToolOutput::ok_with_images(
+                        text,
+                        summary,
+                        vec![tools::OutputImage { media_type: img.media_type, data: img.data }],
+                    )
+                } else {
+                    ToolOutput::ok(text, summary)
+                }
+            }
+            BrowserResponse::Err(err) => ToolOutput::fail(err, "浏览器操作失败"),
+            BrowserResponse::TakenOver => unreachable!(),
         }
     }
 }

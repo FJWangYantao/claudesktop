@@ -70,6 +70,10 @@ pub enum Color {
     DiffAddFg,
     DiffDelBg,
     DiffDelFg,
+    /// 内置浏览器 Agent 控制中边缘蓝光
+    BrowserGlow,
+    /// 内置浏览器接管 / 状态气泡强调底色（白字 ≥ 4.5:1）
+    BrowserGlowDeep,
 }
 
 /// 一套配色：每个 token 的浅色 / 深色取值。
@@ -116,6 +120,8 @@ pub struct Palette {
     pub diff_add_fg: Shade,
     pub diff_del_bg: Shade,
     pub diff_del_fg: Shade,
+    pub browser_glow: Shade,
+    pub browser_glow_deep: Shade,
 }
 
 impl Palette {
@@ -163,6 +169,8 @@ impl Palette {
             Color::DiffAddFg => self.diff_add_fg,
             Color::DiffDelBg => self.diff_del_bg,
             Color::DiffDelFg => self.diff_del_fg,
+            Color::BrowserGlow => self.browser_glow,
+            Color::BrowserGlowDeep => self.browser_glow_deep,
         }
     }
 }
@@ -210,6 +218,8 @@ const KIMI: Palette = Palette {
     diff_add_fg: s(0x0E7A38, 0x3FB950),
     diff_del_bg: s(0xFBEAEA, 0x2F191A),
     diff_del_fg: s(0xC0392B, 0xF85149),
+    browser_glow: s(0x1783FF, 0x3B9BFF),
+    browser_glow_deep: s(0x0F6FE0, 0x1069D4),
 };
 
 /// 暖纸（Claude 品牌：暖纸底 + 赤陶橙）
@@ -255,6 +265,8 @@ const WARM: Palette = Palette {
     diff_add_fg: s(0x3C6B2E, 0x9FCC8C),
     diff_del_bg: s(0xFBE3DF, 0x3A2422),
     diff_del_fg: s(0xA4443A, 0xF19B90),
+    browser_glow: s(0x1783FF, 0x3B9BFF),
+    browser_glow_deep: s(0x0F6FE0, 0x1069D4),
 };
 
 /// 墨纸（Flexoki：底更黄、墨更黑，青绿强调）
@@ -465,6 +477,8 @@ const GITHUB: Palette = Palette {
     diff_add_fg: s(0x1A7F37, 0x3FB950),
     diff_del_bg: s(0xFFEBE9, 0x25171C),
     diff_del_fg: s(0xCF222E, 0xFF7B72),
+    browser_glow: s(0x1783FF, 0x3B9BFF),
+    browser_glow_deep: s(0x0F6FE0, 0x1069D4),
 };
 
 /// 纯白（只用灰阶：纸底和卡片是纯白，强调色就是墨色本身）
@@ -674,6 +688,10 @@ pub const RED: Color = Color::Red;
 pub const DANGER: Color = Color::Danger;
 /// 实色按钮上的图标 / 文字（两种外观都是白）
 pub const WHITE: Color = Color::White;
+/// 内置浏览器 Agent 控制中边缘蓝光
+pub const BROWSER_GLOW: Color = Color::BrowserGlow;
+/// 内置浏览器接管 / 状态气泡强调底色
+pub const BROWSER_GLOW_DEEP: Color = Color::BrowserGlowDeep;
 /// 透明（配 gpui 的 `rgba` 用，与外观无关）
 pub const CLEAR: u32 = 0x00000000;
 /// 行内代码底色
@@ -1147,6 +1165,7 @@ mod tests {
             (ON_ACCENT, CORAL, 3.0),
             (SEND_FG, SEND_BG, 4.5),
             (SEND_FG, SEND_BG_HOVER, 4.5),
+            (WHITE, BROWSER_GLOW_DEEP, 4.5),
         ];
         for (i, pal) in PALETTES.iter().enumerate() {
             for dark in [false, true] {

@@ -643,6 +643,7 @@ impl Harness {
             max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config,
+            plugins_dir: None,
             plugins: Vec::new(),
             max_steps,
             // 起标题会多发一个请求，打乱剧本；专门测它的用例自己开
@@ -658,6 +659,7 @@ impl Harness {
             chat_web: true,
             chat_instructions: None,
             hibernation_dir: None,
+            browser: None,
         })
     }
 
@@ -3526,6 +3528,7 @@ fn chat_kernel(
             max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: None,
+            plugins_dir: None,
             plugins: Vec::new(),
             max_steps: claudesktop_builtin::DEFAULT_MAX_STEPS,
             session_titles: false,
@@ -3539,6 +3542,7 @@ fn chat_kernel(
             chat_web,
             chat_instructions,
             hibernation_dir: None,
+            browser: None,
         },
         sink,
     )
@@ -3750,6 +3754,7 @@ fn subagents_use_the_configured_subagent_model() {
             max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: None,
+            plugins_dir: None,
             plugins: Vec::new(),
             max_steps: claudesktop_builtin::DEFAULT_MAX_STEPS,
             session_titles: false,
@@ -3763,6 +3768,7 @@ fn subagents_use_the_configured_subagent_model() {
             chat_web: true,
             chat_instructions: None,
             hibernation_dir: None,
+            browser: None,
         },
         sink,
     )
@@ -6266,6 +6272,7 @@ fn session_title_comes_from_a_second_request() {
             max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: None,
+            plugins_dir: None,
             plugins: Vec::new(),
             max_steps: claudesktop_builtin::DEFAULT_MAX_STEPS,
             session_titles: true,
@@ -6279,6 +6286,7 @@ fn session_title_comes_from_a_second_request() {
             chat_web: true,
             chat_instructions: None,
             hibernation_dir: None,
+            browser: None,
         },
         sink,
     )
@@ -7587,4 +7595,187 @@ fn goal_mode_retries_mid_reply_stream_disconnect_without_duplicating_text() {
     assert_eq!(h.count(|e| matches!(e, KernelEvent::Retrying { status: 0, attempt: 1, .. })), 1);
     assert_eq!(h.text(false), "完整回复");
     assert_eq!(bodies.lock().unwrap().len(), 4);
+}
+
+#[derive(Default)]
+struct MockBrowserState {
+    executed: Vec<(String, claudesktop_core::browser::BrowserCommand)>,
+    released: Vec<String>,
+}
+
+struct MockBrowserDriver {
+    state: Mutex<MockBrowserState>,
+    next_exec: Mutex<Option<claudesktop_core::browser::BrowserResponse>>,
+    takeover_rx: Mutex<
+        Option<std::sync::mpsc::Receiver<claudesktop_core::browser::BrowserTakeoverResolution>>,
+    >,
+}
+
+impl MockBrowserDriver {
+    fn new(
+        next_exec: claudesktop_core::browser::BrowserResponse,
+        takeover_rx: Option<
+            std::sync::mpsc::Receiver<claudesktop_core::browser::BrowserTakeoverResolution>,
+        >,
+    ) -> Self {
+        Self {
+            state: Mutex::default(),
+            next_exec: Mutex::new(Some(next_exec)),
+            takeover_rx: Mutex::new(takeover_rx),
+        }
+    }
+}
+
+impl claudesktop_core::browser::BrowserDriver for MockBrowserDriver {
+    fn execute(
+        &self,
+        session: &str,
+        _action_label: &str,
+        cmd: claudesktop_core::browser::BrowserCommand,
+        _stopped: &dyn Fn() -> bool,
+    ) -> claudesktop_core::browser::BrowserResponse {
+        self.state.lock().unwrap().executed.push((session.to_string(), cmd));
+        self.next_exec.lock().unwrap().take().unwrap_or_else(|| {
+            claudesktop_core::browser::BrowserResponse::Ok {
+                text: "snapshot".into(),
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                image: None,
+            }
+        })
+    }
+
+    fn wait_takeover(
+        &self,
+        _session: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> claudesktop_core::browser::BrowserTakeoverResolution {
+        let rx = self.takeover_rx.lock().unwrap().take();
+        let Some(rx) = rx else {
+            return claudesktop_core::browser::BrowserTakeoverResolution::Stop;
+        };
+        loop {
+            if stopped() {
+                return claudesktop_core::browser::BrowserTakeoverResolution::Stop;
+            }
+            if let Ok(res) = rx.recv_timeout(Duration::from_millis(20)) {
+                return res;
+            }
+        }
+    }
+
+    fn release(&self, session: &str) {
+        self.state.lock().unwrap().released.push(session.to_string());
+    }
+}
+
+#[test]
+fn browser_navigate_unlocks_siblings_and_releases_on_turn_end() {
+    let driver = Arc::new(MockBrowserDriver::new(
+        claudesktop_core::browser::BrowserResponse::Ok {
+            text: "URL: https://example.com\n[e1] button \"Go\"".into(),
+            url: "https://example.com".into(),
+            title: "Example".into(),
+            image: None,
+        },
+        None,
+    ));
+    let (base, bodies) = serve(vec![
+        tool_call("nav-1", "browser_navigate", serde_json::json!({"url": "example.com"})),
+        happy_stream("页面已打开"),
+    ]);
+    let mut config = goal_config(base, empty_dir());
+    config.browser = Some(driver.clone());
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.set_mode(&sid, "bypassPermissions").unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("打开 example.com")).unwrap();
+    h.wait("turn end", |e| matches!(e, KernelEvent::TurnEnded { .. }));
+
+    assert!(h.text(false).ends_with("页面已打开"));
+    assert!(
+        h.count(|e| matches!(e, KernelEvent::ToolsLoaded { names } if names.iter().any(|n| n == "browser_click")))
+            >= 1,
+        "首次调用 browser_navigate 应自动装载同系列工具"
+    );
+    let second_tools = tool_names(&body(&bodies, 1));
+    assert!(second_tools.contains(&"browser_click".to_string()));
+    assert!(second_tools.contains(&"browser_snapshot".to_string()));
+
+    let state = driver.state.lock().unwrap();
+    assert_eq!(state.executed.len(), 1);
+    assert!(state.released.contains(&sid));
+}
+
+#[test]
+fn browser_takeover_handback_resumes_turn_with_updated_url() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(MockBrowserDriver::new(
+        claudesktop_core::browser::BrowserResponse::TakenOver,
+        Some(rx),
+    ));
+    let (base, bodies) = serve(vec![
+        tool_call(
+            "nav-1",
+            "browser_navigate",
+            serde_json::json!({"url": "https://example.com/login"}),
+        ),
+        happy_stream("已检测到登录完成，继续处理"),
+    ]);
+    let mut config = goal_config(base, empty_dir());
+    config.browser = Some(driver.clone());
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.set_mode(&sid, "bypassPermissions").unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("帮我登录")).unwrap();
+
+    h.wait("takeover progress", |e| {
+        matches!(e, KernelEvent::ToolCallProgress { output, .. } if output.contains("交还 Agent"))
+    });
+    tx.send(claudesktop_core::browser::BrowserTakeoverResolution::HandBack {
+        url: "https://example.com/dashboard".into(),
+        title: "Dashboard".into(),
+        note: None,
+    })
+    .unwrap();
+
+    h.wait(
+        "turn end",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    assert!(h.text(false).ends_with("已检测到登录完成，继续处理"));
+    let contents = tool_contents(&body(&bodies, 1));
+    assert!(contents.iter().any(|c| c.contains("https://example.com/dashboard")));
+    assert!(driver.state.lock().unwrap().released.contains(&sid));
+}
+
+#[test]
+fn browser_takeover_stop_halts_turn_without_extra_model_call() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(MockBrowserDriver::new(
+        claudesktop_core::browser::BrowserResponse::TakenOver,
+        Some(rx),
+    ));
+    let (base, bodies) = serve(vec![
+        tool_call("nav-1", "browser_navigate", serde_json::json!({"url": "https://example.com"})),
+        happy_stream("不应该发第二次请求"),
+    ]);
+    let mut config = goal_config(base, empty_dir());
+    config.browser = Some(driver.clone());
+    let h = Harness::configured(config);
+    let sid = h.start();
+    h.kernel.set_mode(&sid, "bypassPermissions").unwrap();
+    h.kernel.send_prompt(&sid, UserPrompt::text("打开网页")).unwrap();
+
+    h.wait("takeover progress", |e| {
+        matches!(e, KernelEvent::ToolCallProgress { output, .. } if output.contains("交还 Agent"))
+    });
+    tx.send(claudesktop_core::browser::BrowserTakeoverResolution::Stop).unwrap();
+
+    h.wait(
+        "turn end",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+    assert_eq!(bodies.lock().unwrap().len(), 1, "接管后点击停止应直接结束本轮，不再请求模型");
+    assert!(driver.state.lock().unwrap().released.contains(&sid));
 }

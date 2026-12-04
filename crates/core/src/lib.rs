@@ -15,6 +15,7 @@
 mod acp;
 pub mod agents;
 pub mod attach;
+pub mod browser;
 pub mod catalog;
 pub mod checkpoint;
 mod diff;
@@ -41,7 +42,7 @@ pub use process_guard::kill_children_on_exit;
 pub use store::{
     QueuedImageMeta, QueuedPromptMeta, Record, SessionKind, SessionLog, SessionMeta, SessionOrigin,
     SessionStore, WorktreeMeta, default_data_dir, effective, into_effective, iter_effective,
-    read_log,
+    prefix_turns, read_log,
 };
 
 pub use plugin::Plugin;
@@ -790,6 +791,14 @@ pub enum KernelEvent {
     MemorySuggested {
         candidates: Vec<MemoryCandidateView>,
     },
+    /// 插件目录或启用名单变了：界面重扫插件目录、按需同步 `plugins_enabled` 并把最新启用集推回所有内核。
+    /// 不进会话日志、不进对话流。
+    PluginsChanged {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        enable: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disable: Vec<String>,
+    },
 }
 
 /// 一条待确认的记忆（`KernelEvent::MemorySuggested`）。
@@ -1006,6 +1015,7 @@ impl KernelEvent {
             Self::BackgroundTasks { .. } => "background_tasks",
             Self::MemoryChanged { .. } => "memory_changed",
             Self::MemorySuggested { .. } => "memory_suggested",
+            Self::PluginsChanged { .. } => "plugins_changed",
         }
     }
 }

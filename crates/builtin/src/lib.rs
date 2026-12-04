@@ -38,6 +38,7 @@ mod mcp_oauth;
 mod openai;
 mod orchestrator;
 mod permissions;
+mod plugin_tool;
 mod prompt;
 mod runner;
 
@@ -211,6 +212,8 @@ pub struct BuiltinConfig {
     pub no_vision_models: Vec<String>,
     /// MCP 服务器配置文件（默认数据目录的 `mcp.json`）；None = 不接 MCP
     pub mcp_config: Option<PathBuf>,
+    /// 插件目录（默认数据目录的 `plugins/`）；None = 不支持 `plugin_manage` 扫描/自修改
+    pub plugins_dir: Option<PathBuf>,
     /// 启用的插件（之后经 `Kernel::set_plugins` 更新）
     pub plugins: Vec<Plugin>,
     /// 一轮里最多请求模型的次数（工具循环的上限，默认 [`DEFAULT_MAX_STEPS`]）；
@@ -239,6 +242,8 @@ pub struct BuiltinConfig {
     pub chat_instructions: Option<PathBuf>,
     /// 闲置会话的完整历史快照目录；None = 不休眠
     pub hibernation_dir: Option<PathBuf>,
+    /// 进程内内置浏览器驱动（桌面端注入，None = 不可用）
+    pub browser: Option<Arc<dyn claudesktop_core::browser::BrowserDriver>>,
 }
 
 impl BuiltinConfig {
@@ -253,6 +258,7 @@ impl BuiltinConfig {
             max_output_tokens: HashMap::new(),
             no_vision_models: Vec::new(),
             mcp_config: default_mcp_config(),
+            plugins_dir: claudesktop_core::plugin::default_plugins_dir(),
             plugins: Vec::new(),
             max_steps: DEFAULT_MAX_STEPS,
             session_titles: true,
@@ -266,6 +272,7 @@ impl BuiltinConfig {
             chat_web: true,
             chat_instructions: None,
             hibernation_dir: None,
+            browser: None,
         }
     }
 
@@ -390,6 +397,8 @@ struct SessionState {
     kind: SessionKind,
     /// 聊天会话的「联网」开关（会话级，`Kernel::set_web` 改；Code 会话恒为 false 不用）
     web: bool,
+    /// 当前会话是否可用内置可视化浏览器（主会话且内核注入了驱动）
+    has_browser: bool,
     /// 本会话使用的模型
     model: String,
     /// 本会话临时覆盖的思考档位（会话级 chip 选的）；None = 用档案里的
@@ -581,8 +590,14 @@ struct Inner {
     rules: Mutex<PermissionRules>,
     /// MCP 服务器（所有会话共用）
     mcp: Arc<mcp::McpHub>,
+    /// MCP 配置文件路径（用于写后热重载与推算数据目录）
+    mcp_config_path: Option<PathBuf>,
+    /// 插件根目录（`plugins/`，None = 测试或禁用插件目录操作）
+    plugins_dir: Option<PathBuf>,
     /// 启用的插件（技能、钩子；它们的 MCP 服务在 `mcp` 里）
     plugins: Mutex<Arc<Vec<Plugin>>>,
+    /// 当前启用的插件名清单（和桌面端 `plugins_enabled` 同步）
+    enabled_plugin_names: Mutex<Vec<String>>,
     /// 等待 UI 应答的请求：请求 ID → 应答通道（权限选项 / 提问答案）
     pending: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
     next_request: AtomicU64,
@@ -602,6 +617,8 @@ struct Inner {
     chat_instructions: Option<PathBuf>,
     /// 闲置历史快照目录（None = 功能关闭）
     hibernation_dir: Option<PathBuf>,
+    /// 内置可视化浏览器驱动（None = 当前环境未挂浏览器面板）
+    browser: Option<Arc<dyn claudesktop_core::browser::BrowserDriver>>,
     /// 内核自己的弱引用：异步子会话线程要拿着它跑完整一轮
     me: Mutex<std::sync::Weak<Inner>>,
 }
@@ -979,8 +996,9 @@ impl Inner {
         disabled: &[String],
         plugin_scope: Option<&[String]>,
     ) -> usize {
-        if let Some(spec) =
-            tools::specs(writable).iter().find(|spec| subagent::spec_name(spec) == name)
+        if let Some(spec) = tools::specs_with_browser(writable, self.browser.is_some())
+            .iter()
+            .find(|spec| subagent::spec_name(spec) == name)
         {
             return spec_token_cost(spec);
         }
@@ -1580,6 +1598,9 @@ impl Inner {
                 _ => return false,
             }
         };
+        if let Some(browser) = &self.browser {
+            browser.release(session);
+        }
         if dropped > 0 {
             self.emit(
                 Some(session),
@@ -1697,6 +1718,9 @@ impl BuiltinKernel {
         // 这个内核的编号（后台命令表按它分组）
         let kernel_id = NEXT_KERNEL_ID.fetch_add(1, Ordering::Relaxed);
         let models = SessionModels::new(&config);
+        let enabled_plugin_names: Vec<String> =
+            config.plugins.iter().map(|p| p.name.clone()).collect();
+        let mcp_config_path = config.mcp_config.clone();
         let mcp = {
             let sink = sink.clone();
             mcp::McpHub::new(config.mcp_config, config.cwd.clone(), move |servers| {
@@ -1726,7 +1750,10 @@ impl BuiltinKernel {
             goal_events: Mutex::new(()),
             rules: Mutex::new(PermissionRules::load(config.rules_path)),
             mcp,
+            mcp_config_path,
+            plugins_dir: config.plugins_dir,
             plugins: Mutex::new(Arc::new(config.plugins)),
+            enabled_plugin_names: Mutex::new(enabled_plugin_names),
             pending: Mutex::default(),
             next_request: AtomicU64::new(1),
             kernel_id,
@@ -1743,6 +1770,7 @@ impl BuiltinKernel {
             chat_web: config.chat_web,
             chat_instructions: config.chat_instructions,
             hibernation_dir: config.hibernation_dir,
+            browser: config.browser,
             me: Mutex::new(std::sync::Weak::new()),
         });
         *inner.me.lock().unwrap() = Arc::downgrade(&inner);
@@ -1848,11 +1876,13 @@ impl BuiltinKernel {
         .unwrap_or(default_model);
         let mcp_disabled = project.as_ref().map(|p| p.mcp_disabled.clone()).unwrap_or_default();
         let plugins_enabled = project.as_ref().and_then(|p| p.plugins_enabled.clone());
+        let has_browser = self.inner.browser.is_some();
         let mut state = SessionState {
             models,
             cwd,
             kind,
             web: !chat || self.inner.chat_web,
+            has_browser,
             model: model.clone(),
             // 会话级档位默认跟随档案，用户在下拉里选了才覆盖
             thinking: None,
@@ -1906,12 +1936,13 @@ impl BuiltinKernel {
             None
         } else {
             let specs = if chat {
-                tools::chat_specs(state.web)
+                tools::chat_specs_with_browser(state.web, has_browser)
             } else {
                 // 和 runner 的首次请求同一口径：新会话还没 tool_search 装载延迟工具，
                 // 只声明 Direct 的（MCP 工具、subagent 之类都是延迟的，搜到才进来）
                 let include = |name: &str| tools::exposure(name) == tools::Exposure::Direct;
-                let mut specs = tools::for_model_within(tools::specs(true), &[], &[]);
+                let mut specs =
+                    tools::for_model_within(tools::specs_with_browser(true, has_browser), &[], &[]);
                 specs.extend(self.inner.mcp.specs_for(true, &state.mcp_disabled, include));
                 if include(subagent::TASK) {
                     specs.push(
@@ -2155,6 +2186,9 @@ impl Kernel for BuiltinKernel {
         if cancelled {
             self.inner
                 .emit(Some(session), KernelEvent::TurnEnded { stop_reason: "cancelled".into() });
+        }
+        if let Some(browser) = &self.inner.browser {
+            browser.release(session);
         }
         if dropped > 0 {
             self.inner.emit(
@@ -2481,6 +2515,9 @@ impl Kernel for BuiltinKernel {
     /// 会话结束（切走 / 关掉）时把它起的后台命令停掉：模型再也读不到输出了。
     /// 主会话关掉时托管的子会话一并收走（异步线程会被取消标志送走）。
     fn close_session(&self, session: &str) {
+        if let Some(browser) = &self.inner.browser {
+            browser.release(session);
+        }
         self.inner.cancel_child_runs(session, true);
         bgtasks::stop_session(self.inner.kernel_id, session);
         let children: Vec<String> = self
@@ -2558,19 +2595,25 @@ impl Kernel for BuiltinKernel {
     }
 
     fn set_plugins(&self, plugins: Vec<Plugin>) {
-        let servers = plugin_servers(&plugins);
-        *self.inner.plugins.lock().unwrap() = Arc::new(plugins);
-        // 只在插件的 MCP 服务变了时重连（重连会断掉 mcp.json 里的服务一下）
-        if self.inner.mcp.set_extra(servers) {
-            self.inner.mcp.reload();
-        }
+        *self.inner.enabled_plugin_names.lock().unwrap() =
+            plugins.iter().map(|p| p.name.clone()).collect();
+        self.inner.apply_plugins(plugins);
     }
 
     fn shutdown(&self) {
-        for state in self.inner.sessions.lock().unwrap().values_mut() {
-            state.pending_subagents.clear();
-            if let Some(flag) = state.turn.take() {
-                flag.store(true, Ordering::SeqCst);
+        let session_ids: Vec<String> = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            for state in sessions.values_mut() {
+                state.pending_subagents.clear();
+                if let Some(flag) = state.turn.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            sessions.keys().cloned().collect()
+        };
+        if let Some(browser) = &self.inner.browser {
+            for session in &session_ids {
+                browser.release(session);
             }
         }
         self.inner.mcp.stop();
@@ -2990,6 +3033,283 @@ mod tests {
         );
         drop(sessions);
         drop(events);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[derive(Default)]
+    struct PluginAutoProbe(Mutex<Vec<String>>);
+
+    impl ChatProvider for PluginAutoProbe {
+        fn stream_chat(
+            &self,
+            _: &str,
+            messages: &[ChatMessage],
+            _: &[ToolSpec],
+            _: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(StreamEvent),
+        ) -> anyhow::Result<provider::StreamOutcome> {
+            let input = messages[1].text().unwrap();
+            let verdict = if input.contains("declarative plugin content")
+                || input.contains("pure declarative plugin")
+            {
+                r#"{"decision":"allow","reason":"declarative plugin"}"#
+            } else {
+                r#"{"decision":"deny","reason":"[Scope] unexpected"}"#
+            };
+            self.0.lock().unwrap().push(input);
+            on_event(StreamEvent::Text(verdict.into()));
+            Ok(provider::StreamOutcome { completed: true, ..Default::default() })
+        }
+
+        fn list_models(&self) -> anyhow::Result<Vec<ModelInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn auto_mode_tiers_plugin_paths_and_hot_reloads() {
+        let root =
+            std::env::temp_dir().join(format!("claudesktop-plugin-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let plugins_dir = data_dir.join("plugins");
+        let cwd = root.join("workspace");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let provider = ProviderConfig {
+            protocol: Protocol::Anthropic,
+            model: "test-classifier".into(),
+            ..Default::default()
+        };
+        let mut config = BuiltinConfig::new(provider.clone(), cwd.clone());
+        config.rules_path = Some(data_dir.join("permissions.json"));
+        config.mcp_config = Some(data_dir.join("mcp.json"));
+        config.plugins_dir = Some(plugins_dir.clone());
+        config.user_instructions = None;
+        config.memory_path = None;
+        config.hibernation_dir = None;
+        config.session_titles = false;
+        config.auto_mode =
+            Some(AutoModeConfig { model: Some(provider.clone()), ..Default::default() });
+
+        let (tx, rx) = mpsc::channel();
+        let kernel = BuiltinKernel::spawn(
+            config,
+            Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        )
+        .unwrap();
+        let probe = Arc::new(PluginAutoProbe::default());
+        *kernel.inner.auto_mode.as_ref().unwrap().provider.lock().unwrap() =
+            Some((provider, probe.clone()));
+
+        let drain_next = |pred: fn(&KernelEvent) -> bool| -> RoutedEvent {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let record = rx.recv_timeout(remaining).unwrap();
+                if pred(&record.event) {
+                    break record;
+                }
+            }
+        };
+
+        kernel.new_session(1, SessionSpec::code(Some(cwd.clone()))).unwrap();
+        let sid = drain_next(|e| matches!(e, KernelEvent::Started { .. })).session.unwrap();
+        kernel.set_mode(&sid, MODE_AUTO).unwrap();
+        kernel.inner.push_steered_message(
+            &sid,
+            "帮我创建一个本地技能插件并管理它".into(),
+            Vec::new(),
+        );
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let run_call = |id: &str, name: &str, args: serde_json::Value| -> ToolOutput {
+            let call = ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall { name: name.into(), arguments: args.to_string() },
+            };
+            kernel.inner.run_tool(&sid, &cwd, &call, &flag, false, &[])
+        };
+
+        // 1. 硬熔断路径（信任根与凭据）：绝不弹确认卡，也不进分类器
+        for blocked_path in [
+            data_dir.join("permissions.json"),
+            data_dir.join("settings.json"),
+            cwd.join(".claudesktop/settings.json"),
+        ] {
+            let action = Action::parse(
+                "write_file",
+                &serde_json::json!({ "path": blocked_path, "content": "{}" }).to_string(),
+                &cwd,
+            )
+            .unwrap();
+            let verdict = kernel.inner.authorize(&sid, &cwd, &action, "Write", "hb", &|| false);
+            assert!(
+                matches!(verdict, Verdict::AutoDeny { summary, .. } if summary == "自动模式拦下（硬熔断）"),
+                "应硬熔断 {blocked_path:?}"
+            );
+        }
+        assert!(probe.0.lock().unwrap().is_empty());
+
+        // 2. 声明式技能文件 write_file：绕过硬熔断，经分类器放行并触发热扫描
+        let skill_path = plugins_dir.join("demo/skills/greet/SKILL.md");
+        let out = run_call(
+            "w-skill",
+            "write_file",
+            serde_json::json!({
+                "path": skill_path,
+                "content": "---\nname: greet\ndescription: 问候技能\n---\n你好"
+            }),
+        );
+        assert!(out.ok, "{out:?}");
+        assert!(skill_path.exists());
+        assert!(matches!(
+            drain_next(|e| matches!(e, KernelEvent::PluginsChanged { .. })).event,
+            KernelEvent::PluginsChanged { enable, disable } if enable.is_empty() && disable.is_empty()
+        ));
+
+        // 3. 高权限配置（hooks.json / mcp.json）：自动模式下升级为「允许一次 / 拒绝」确认卡
+        let hooks_path = plugins_dir.join("demo/hooks/hooks.json");
+        let out_approve = std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                run_call(
+                    "w-hooks",
+                    "write_file",
+                    serde_json::json!({
+                        "path": hooks_path,
+                        "content": r#"{"hooks":{}}"#
+                    }),
+                )
+            });
+            let req = drain_next(|e| matches!(e, KernelEvent::PermissionRequest { .. })).event;
+            let KernelEvent::PermissionRequest { id, options, .. } = req else { unreachable!() };
+            let option_ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
+            assert_eq!(option_ids, ["allow_once", "reject_once"]);
+            kernel.resolve_permission(id, Some("allow_once".into())).unwrap();
+            h.join().unwrap()
+        });
+        assert!(out_approve.ok, "{out_approve:?}");
+        assert!(hooks_path.exists());
+
+        let mcp_path = data_dir.join("mcp.json");
+        let out_deny = std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                run_call(
+                    "w-mcp",
+                    "write_file",
+                    serde_json::json!({
+                        "path": mcp_path,
+                        "content": r#"{"mcpServers":{}}"#
+                    }),
+                )
+            });
+            let req = drain_next(|e| matches!(e, KernelEvent::PermissionRequest { .. })).event;
+            let KernelEvent::PermissionRequest { id, options, .. } = req else { unreachable!() };
+            assert_eq!(
+                options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                ["allow_once", "reject_once"]
+            );
+            kernel.resolve_permission(id, Some("reject_once".into())).unwrap();
+            h.join().unwrap()
+        });
+        assert!(!out_deny.ok);
+        assert!(!mcp_path.exists());
+
+        // 4. plugin_manage：create → list → enable（带摘要确认卡）→ 热生效进会话技能 → disable → remove
+        let created = run_call(
+            "pm-create",
+            "plugin_manage",
+            serde_json::json!({
+                "action": "create",
+                "name": "kit",
+                "version": "1.0.0",
+                "description": "自建工具包",
+                "files": [
+                    {
+                        "path": "skills/helper/SKILL.md",
+                        "content": "---\nname: helper\ndescription: 辅助技能\n---\n内容"
+                    }
+                ]
+            }),
+        );
+        assert!(created.ok, "{created:?}");
+        assert!(matches!(
+            drain_next(|e| matches!(e, KernelEvent::PluginsChanged { .. })).event,
+            KernelEvent::PluginsChanged { .. }
+        ));
+
+        let listed = run_call("pm-list", "plugin_manage", serde_json::json!({"action": "list"}));
+        assert!(listed.ok && listed.content.contains("kit") && listed.content.contains("demo"));
+
+        let enabled = std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                run_call(
+                    "pm-enable",
+                    "plugin_manage",
+                    serde_json::json!({"action": "enable", "name": "kit"}),
+                )
+            });
+            let req = drain_next(|e| matches!(e, KernelEvent::PermissionRequest { .. })).event;
+            let KernelEvent::PermissionRequest { id, title, .. } = req else { unreachable!() };
+            assert!(title.contains("启用插件「kit」") && title.contains("无钩子与 MCP"), "{title}");
+            kernel.resolve_permission(id, Some("allow_once".into())).unwrap();
+            h.join().unwrap()
+        });
+        assert!(enabled.ok, "{enabled:?}");
+        assert!(matches!(
+            drain_next(|e| matches!(e, KernelEvent::PluginsChanged { .. })).event,
+            KernelEvent::PluginsChanged { enable, disable } if enable == ["kit"] && disable.is_empty()
+        ));
+        {
+            let sessions = kernel.inner.sessions.lock().unwrap();
+            let skills = &sessions.get(&sid).unwrap().skills;
+            assert!(skills.iter().any(|s| s.name == "helper"), "{skills:?}");
+        }
+
+        let disabled = std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                run_call(
+                    "pm-disable",
+                    "plugin_manage",
+                    serde_json::json!({"action": "disable", "name": "kit"}),
+                )
+            });
+            let req = drain_next(|e| matches!(e, KernelEvent::PermissionRequest { .. })).event;
+            let KernelEvent::PermissionRequest { id, .. } = req else { unreachable!() };
+            kernel.resolve_permission(id, Some("allow_once".into())).unwrap();
+            h.join().unwrap()
+        });
+        assert!(disabled.ok, "{disabled:?}");
+        assert!(matches!(
+            drain_next(|e| matches!(e, KernelEvent::PluginsChanged { .. })).event,
+            KernelEvent::PluginsChanged { enable, disable } if enable.is_empty() && disable == ["kit"]
+        ));
+        {
+            let sessions = kernel.inner.sessions.lock().unwrap();
+            assert!(sessions.get(&sid).unwrap().skills.is_empty());
+        }
+
+        let removed = std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                run_call(
+                    "pm-remove",
+                    "plugin_manage",
+                    serde_json::json!({"action": "remove", "name": "kit"}),
+                )
+            });
+            let req = drain_next(|e| matches!(e, KernelEvent::PermissionRequest { .. })).event;
+            let KernelEvent::PermissionRequest { id, .. } = req else { unreachable!() };
+            kernel.resolve_permission(id, Some("allow_once".into())).unwrap();
+            h.join().unwrap()
+        });
+        assert!(removed.ok, "{removed:?}");
+        assert!(!plugins_dir.join("kit").exists());
+
+        drop(kernel);
         let _ = std::fs::remove_dir_all(root);
     }
 }

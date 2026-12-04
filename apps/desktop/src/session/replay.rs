@@ -1153,6 +1153,7 @@ impl Session {
             | KernelEvent::SubagentWaitReady
             | KernelEvent::ToolsLoaded { .. }
             | KernelEvent::McpStatus { .. }
+            | KernelEvent::PluginsChanged { .. }
             | KernelEvent::BackgroundTasks { .. }
             | KernelEvent::GoalChanged { .. }
             | KernelEvent::GoalEvidenceUpdated { .. }

@@ -57,6 +57,95 @@ pub(super) struct ShellArgs {
     on_complete: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct PluginFileArg {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct PluginManageArgs {
+    action: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    files: Vec<PluginFileArg>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    enable: bool,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    subpath: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+fn parse_plugin_op(args: &str) -> Result<PluginOp, String> {
+    let a: PluginManageArgs = serde_json::from_str(args)
+        .map_err(|e| format!("Invalid arguments for {PLUGIN_MANAGE}: {e}"))?;
+    let need_name = |field: Option<String>, action: &str| {
+        field
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{PLUGIN_MANAGE}: `name` is required for action `{action}`"))
+    };
+    let clean_opt = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    match a.action.trim().to_ascii_lowercase().as_str() {
+        "list" => Ok(PluginOp::List),
+        "reload" => Ok(PluginOp::Reload),
+        "create" => {
+            let raw_name = need_name(a.name, "create")?;
+            let name = claudesktop_core::plugin::validate_plugin_name(&raw_name)?.to_string();
+            let mut files = Vec::with_capacity(a.files.len());
+            for file in a.files {
+                claudesktop_core::plugin::validate_declarative_file_path(&file.path)?;
+                files.push(claudesktop_core::plugin::DeclarativeFile {
+                    path: file.path,
+                    content: file.content,
+                });
+            }
+            Ok(PluginOp::Create {
+                name,
+                version: clean_opt(a.version),
+                description: clean_opt(a.description),
+                files,
+                overwrite: a.overwrite,
+                enable: a.enable,
+            })
+        }
+        "install" => {
+            let raw_url =
+                a.url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).ok_or_else(|| {
+                    format!("{PLUGIN_MANAGE}: `url` is required for action `install`")
+                })?;
+            let url = claudesktop_core::plugin_git::normalize_url(&raw_url)?;
+            let subpath = clean_opt(a.subpath);
+            let folder = clean_opt(a.folder).or_else(|| {
+                subpath.as_deref().and_then(|sub| {
+                    sub.trim_end_matches('/')
+                        .rsplit('/')
+                        .find(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+            Ok(PluginOp::Install { url, subpath, folder })
+        }
+        "update" => Ok(PluginOp::Update { name: need_name(a.name, "update")? }),
+        "remove" => Ok(PluginOp::Remove { name: need_name(a.name, "remove")? }),
+        "enable" => Ok(PluginOp::Enable { name: need_name(a.name, "enable")? }),
+        "disable" => Ok(PluginOp::Disable { name: need_name(a.name, "disable")? }),
+        other => Err(format!(
+            "{PLUGIN_MANAGE}: unknown action `{other}` (expected list, create, install, update, remove, enable, disable, or reload)"
+        )),
+    }
+}
+
 impl Action {
     /// 工具名 + JSON 参数 → 动作；错误信息直接回给模型。
     pub fn parse(name: &str, arguments: &str, cwd: &Path) -> Result<Self, String> {
@@ -235,6 +324,8 @@ impl Action {
                 }
                 Self::TaskClose { child: a.child_id.trim().to_string() }
             }
+            PLUGIN_MANAGE => Self::PluginManage { op: parse_plugin_op(args)? },
+            other if is_browser_tool(other) => Self::Browser(parse_browser_action(other, args)?),
             other => return Err(format!("Unknown tool `{other}`")),
         })
     }
@@ -266,7 +357,28 @@ impl Action {
             Self::Write { .. } | Self::Edit { .. } => Access::Edit,
             Self::Shell { .. } | Self::ShellBackground { .. } => Access::Exec,
             Self::Fetch { .. } | Self::Search { .. } => Access::Fetch,
+            Self::Browser(cmd) => {
+                if matches!(
+                    cmd,
+                    claudesktop_core::browser::BrowserCommand::Snapshot
+                        | claudesktop_core::browser::BrowserCommand::Screenshot { .. }
+                ) {
+                    Access::Read
+                } else {
+                    Access::Browser
+                }
+            }
             Self::Mcp { read_only, .. } => Access::Mcp { read_only: *read_only },
+            Self::PluginManage { op } => match op {
+                PluginOp::List | PluginOp::Reload => Access::Read,
+                PluginOp::Create { enable: false, .. } => Access::Edit,
+                PluginOp::Create { enable: true, .. }
+                | PluginOp::Install { .. }
+                | PluginOp::Update { .. }
+                | PluginOp::Remove { .. }
+                | PluginOp::Enable { .. }
+                | PluginOp::Disable { .. } => Access::Exec,
+            },
         }
     }
 
@@ -280,12 +392,21 @@ impl Action {
             Self::ShellOutput { .. } | Self::ShellFollowup { .. } | Self::ShellStop { .. } => {
                 "read"
             }
-            Self::Fetch { .. } | Self::Search { .. } => "fetch",
+            Self::Fetch { .. } | Self::Search { .. } | Self::Browser(..) => "fetch",
             Self::Mcp { .. } => "other",
             Self::Task { .. }
             | Self::TaskStatus { .. }
             | Self::TaskSend { .. }
             | Self::TaskClose { .. } => "think",
+            Self::PluginManage { op } => match op {
+                PluginOp::List | PluginOp::Reload => "read",
+                PluginOp::Create { .. } => "edit",
+                PluginOp::Install { .. }
+                | PluginOp::Update { .. }
+                | PluginOp::Remove { .. }
+                | PluginOp::Enable { .. }
+                | PluginOp::Disable { .. } => "execute",
+            },
         }
     }
 
@@ -303,6 +424,7 @@ impl Action {
             Self::ShellStop { id } => format!("结束后台任务 {id}"),
             Self::Fetch { url, .. } => format!("Fetch {url}"),
             Self::Search { query } => format!("Search {query}"),
+            Self::Browser(cmd) => browser_action_title(cmd),
             Self::TaskStatus { child: Some(child) } => format!("Task status {child}"),
             Self::TaskStatus { child: None } => "Task status".into(),
             Self::TaskSend { child, .. } => format!("Task send {child}"),
@@ -341,6 +463,7 @@ impl Action {
                 }
                 t
             }
+            Self::PluginManage { op } => plugin_action_title(op, None),
         }
     }
 
@@ -348,6 +471,7 @@ impl Action {
     pub fn inside(&self, cwd: &Path) -> bool {
         match self {
             Self::Write { path, .. } | Self::Edit { path, .. } => path.starts_with(normalize(cwd)),
+            Self::PluginManage { .. } => false,
             _ => true,
         }
     }
@@ -356,9 +480,13 @@ impl Action {
     /// `Read` 看目标文件；`Grep` / `Glob` 看搜索根：根就是数据目录本身（会把
     /// `settings.json` 一起搜出来）或在 `mcp-auth/` 下才算——`sessions/`、`gateway/`
     /// 这些排查日志照旧能读。
+    #[cfg(test)]
     pub fn app_secret_target(&self) -> Option<&Path> {
         let data_dir = claudesktop_core::default_data_dir().ok();
-        let data_dir = data_dir.as_deref();
+        self.app_secret_target_in(data_dir.as_deref())
+    }
+
+    pub(crate) fn app_secret_target_in(&self, data_dir: Option<&Path>) -> Option<&Path> {
         // 路径相等也忽略大小写；搜数据目录的更上级目录同样拦（结果会带出凭据文件名）
         let is_data_dir = |path: &Path| {
             data_dir.is_some_and(|d| {
@@ -394,6 +522,7 @@ impl Action {
             }
             Self::Fetch { url, .. } => Some(format!("fetch:{}", crate::fetch::host_of(url))),
             Self::Search { .. } => Some("search".to_string()),
+            Self::Browser(..) => Some("browser".to_string()),
             Self::Mcp { server, tool, .. } => Some(format!("mcp:{server}:{tool}")),
             _ => None,
         }
@@ -509,6 +638,13 @@ impl Action {
             | Self::TaskClose { .. } => {
                 ToolOutput::fail("task tool was not routed to a subagent", "内部错误")
             }
+            Self::Browser(..) => {
+                ToolOutput::fail("browser tool was not routed to the browser driver", "内部错误")
+            }
+            Self::PluginManage { .. } => ToolOutput::fail(
+                "plugin_manage tool was not routed to the plugin engine",
+                "内部错误",
+            ),
         }
     }
 }
@@ -517,15 +653,24 @@ impl Action {
 ///
 /// - 删除类命令指向关键路径（文件系统根、盘符根、家目录、工作目录及其父级、顶层目录）：
 ///   `rm -rf /`、`rm -rf ~`、`rm -rf <工作目录>`、`Remove-Item -Recurse -Force C:\` …
-/// - 写受保护的文件（`.gitconfig`、shell 启动脚本、包管理器配置），以及本程序自己的配置：
-///   数据目录（`settings.json`、`permissions.json`、`mcp.json`、插件……）和项目的 `.claudesktop/`。
-///   改了它们就能给自己加「总是允许」规则或钩子，绕过分类器
-///
-/// 模型的分类器再准也会被参数骗过去，这类「一句命令就能毁掉这台机器」的东西不交给它判。
+/// - 写信任根与受保护文件（`.gitconfig`、`.git`、`.ssh`、`.claudesktop/`、shell 启动脚本、
+///   包管理器配置，以及数据目录里的 `settings.json`、`permissions.json`、各类密钥等）。
+///   `plugins/<x>/{skills,commands,agents}/` 走分类器；`plugins/<x>/{hooks,.mcp.json,plugin.json}`
+///   与 `mcp.json` 走 [`needs_user_confirm`] 降级弹确认卡，不再硬熔断。
+#[cfg(test)]
 pub fn hard_block(action: &Action, cwd: &Path) -> Option<String> {
+    let data_dir = claudesktop_core::default_data_dir().ok();
+    hard_block_in(action, cwd, data_dir.as_deref())
+}
+
+pub(crate) fn hard_block_in(
+    action: &Action,
+    cwd: &Path,
+    data_dir: Option<&Path>,
+) -> Option<String> {
     // 读本程序自己的凭据 / 配置（`settings.json`、`brave_key`、`mcp-auth/**` …）：
     // 自动模式下不交给分类器，一律拦（否则 API Key 会被抄进对话）
-    if let Some(path) = action.app_secret_target() {
+    if let Some(path) = action.app_secret_target_in(data_dir) {
         return Some(format!(
             "Automatic mode never reads this program's own credentials and config (`{}`): they \
              hold API keys and permission rules. Ask the user to look at it themselves, or have \
@@ -535,7 +680,7 @@ pub fn hard_block(action: &Action, cwd: &Path) -> Option<String> {
     }
     match action {
         Action::Shell { command, .. } | Action::ShellBackground { command, .. } => {
-            if let Some(target) = secret_read_target(command, cwd) {
+            if let Some(target) = secret_read_target_in(command, cwd, data_dir) {
                 return Some(format!(
                     "Automatic mode never reads this program's own credentials and config \
                      (`{target}`): they hold API keys and permission rules. Ask the user to look \
@@ -551,8 +696,7 @@ pub fn hard_block(action: &Action, cwd: &Path) -> Option<String> {
             ))
         }
         Action::Write { path, .. } | Action::Edit { path, .. } => {
-            let data_dir = claudesktop_core::default_data_dir().ok();
-            protected_path(path, data_dir.as_deref()).then(|| {
+            (path_protection(path, data_dir) == PathProtection::HardBlock).then(|| {
                 format!(
                     "Automatic mode never writes to protected files such as secrets, shell startup \
                      scripts, package-manager settings and the agent's own config (`{}`). \
@@ -565,14 +709,35 @@ pub fn hard_block(action: &Action, cwd: &Path) -> Option<String> {
     }
 }
 
+/// 自动模式下哪些动作不给分类器自决、也不硬拒绝，而是降级弹出权限确认卡让用户点「允许一次」。
+pub(crate) fn needs_user_confirm(action: &Action, data_dir: Option<&Path>) -> bool {
+    match action {
+        Action::Write { path, .. } | Action::Edit { path, .. } => {
+            path_protection(path, data_dir) == PathProtection::Confirm
+        }
+        Action::PluginManage { op } => op.needs_user_confirm(),
+        _ => false,
+    }
+}
+
 /// 命令里在读本程序自己的凭据文件时返回那个目标。
 ///
 /// 不去猜命令形状（`cat`、`Get-Content`、`[IO.File]::ReadAllText`、`node -e`、
 /// `cd …; cat …` 都能读）：先在整条命令里找「按路径段出现的数据目录名 + 凭据文件名」，
 /// 再对每个去壳后的 token 展开 `%VAR%` / `$env:VAR` 并逐段比对
 /// （[`is_app_secret_path`]）；`sessions/`、`gateway/` 这类排查日志不拦。
+#[cfg(test)]
 pub(super) fn secret_read_target(command: &str, cwd: &Path) -> Option<String> {
-    let data_dir = claudesktop_core::default_data_dir().ok()?;
+    let data_dir = claudesktop_core::default_data_dir().ok();
+    secret_read_target_in(command, cwd, data_dir.as_deref())
+}
+
+pub(super) fn secret_read_target_in(
+    command: &str,
+    cwd: &Path,
+    data_dir: Option<&Path>,
+) -> Option<String> {
+    let data_dir = data_dir?;
     let dir_name = data_dir.file_name().map(|n| n.to_string_lossy().to_lowercase())?;
     let lower = command.to_ascii_lowercase();
     let names_secret = APP_SECRET_FILES
@@ -591,7 +756,7 @@ pub(super) fn secret_read_target(command: &str, cwd: &Path) -> Option<String> {
         .find_map(|word| {
             let path =
                 expand_env(word).unwrap_or_else(|| resolve(cwd, word.trim_matches(['"', '\''])));
-            is_app_secret_path(&path, Some(&data_dir)).then(|| path.display().to_string())
+            is_app_secret_path(&path, Some(data_dir)).then(|| path.display().to_string())
         })
 }
 
@@ -710,9 +875,24 @@ pub fn reads_only(command: &str) -> bool {
     }
 }
 
-/// 受保护的文件名（写这些一律不放行）：密钥、shell 启动脚本、包管理器 / 钩子配置、
-/// 以及本程序自己的 MCP 配置和设置。
-pub(super) const PROTECTED_FILES: [&str; 24] = [
+/// 路径写入保护分级：
+/// - `None`：普通文件；
+/// - `PluginDeclarative`：`plugins/<插件>/{skills,commands,agents}/**`，纯声明式能力文件，
+///   在自动模式下放给分类器按用户意图放行；
+/// - `Confirm`：可执行插件配置（`hooks/`、`.mcp.json`、`plugin.json`）及全局/项目 MCP 配置，
+///   在自动模式下不硬拒绝、也不交给分类器自决，而是降级弹出权限确认卡让用户点「允许一次」；
+/// - `HardBlock`：信任根与凭据（`settings.json`、`permissions.json`、各类 key、`.claudesktop/`、
+///   `.git/`、`.ssh/`、`.env*`、shell 启动脚本等），在自动模式下永远硬熔断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathProtection {
+    None,
+    PluginDeclarative,
+    Confirm,
+    HardBlock,
+}
+
+/// 受保护的文件名（写这些一律不放行）：密钥、shell 启动脚本、包管理器 / 钩子配置。
+pub(super) const PROTECTED_FILES: [&str; 23] = [
     ".gitconfig",
     ".gitmodules",
     ".bashrc",
@@ -734,7 +914,6 @@ pub(super) const PROTECTED_FILES: [&str; 24] = [
     "lefthook.yml",
     "gradle-wrapper.properties",
     "maven-wrapper.properties",
-    ".mcp.json",
     ".ripgreprc",
     "pyrightconfig.json",
 ];
@@ -750,16 +929,17 @@ const APP_SECRET_FILES: [&str; 5] =
 /// 数据目录下整棵都要拦的子目录（MCP 授权令牌）
 const APP_SECRET_DIRS: [&str; 1] = ["mcp-auth"];
 
+fn lower_components(path: &Path) -> Vec<String> {
+    path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
+}
+
 /// 这个路径是不是本程序的凭据文件：在数据目录下，且是 [`APP_SECRET_FILES`] 之一
 /// 或位于 [`APP_SECRET_DIRS`] 之下。
 pub(crate) fn is_app_secret_path(path: &Path, data_dir: Option<&Path>) -> bool {
     let Some(dir) = data_dir else { return false };
     // 逐段比较且忽略大小写：Windows 路径不区分大小写，`strip_prefix` 区分，
     // 换个大小写就绕过去了
-    let lower = |p: &Path| -> Vec<String> {
-        p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
-    };
-    let (path, dir) = (lower(&normalize(path)), lower(&normalize(dir)));
+    let (path, dir) = (lower_components(&normalize(path)), lower_components(&normalize(dir)));
     if dir.is_empty() || !path.starts_with(&dir) {
         return false;
     }
@@ -771,23 +951,40 @@ pub(crate) fn is_app_secret_path(path: &Path, data_dir: Option<&Path>) -> bool {
     rel.len() == 1 && APP_SECRET_FILES.iter().any(|f| f.eq_ignore_ascii_case(first))
 }
 
-/// 这个路径是不是受保护的（写它要人工处理）。`data_dir` 是本程序的数据目录（整个受保护）。
-pub(crate) fn protected_path(path: &Path, data_dir: Option<&Path>) -> bool {
+fn escapes_plugins_symlink(path: &Path, data_dir: &Path) -> bool {
+    let plugins_dir = data_dir.join("plugins");
+    if std::fs::symlink_metadata(&plugins_dir).is_err() {
+        return false;
+    }
+    let Ok(canon_plugins) = plugins_dir.canonicalize() else {
+        return true;
+    };
+    if std::fs::symlink_metadata(data_dir).is_ok() {
+        let Ok(canon_data) = data_dir.canonicalize() else {
+            return true;
+        };
+        if !starts_with_ignore_case(&canon_plugins, &canon_data) {
+            return true;
+        }
+    }
+    let norm_plugins = normalize(&plugins_dir);
+    for anc in path.ancestors() {
+        if !starts_with_ignore_case(&normalize(anc), &norm_plugins) {
+            break;
+        }
+        if std::fs::symlink_metadata(anc).is_ok() {
+            return anc
+                .canonicalize()
+                .map_or(true, |canon| !starts_with_ignore_case(&canon, &canon_plugins));
+        }
+    }
+    false
+}
+
+/// 判定写/改路径的三级保护级别。
+pub(crate) fn path_protection(path: &Path, data_dir: Option<&Path>) -> PathProtection {
     let path = normalize(path);
-    if let Some(dir) = data_dir
-        && starts_with_ignore_case(&path, &normalize(dir))
-    {
-        return true;
-    }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && (PROTECTED_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
-            // 点开头的环境变量文件都算（`.env`、`.env.local`、`.env.production` …）
-            || name.eq_ignore_ascii_case(".env")
-            || name.to_ascii_lowercase().starts_with(".env."))
-    {
-        return true;
-    }
-    // 目录：逐段比较（路径里任何一节命中就算）
+    // 先查 `.git` 等受保护目录（这样 `plugins/<x>/.git/**` 也永远是 HardBlock）
     let parts: Vec<String> = path
         .components()
         .filter_map(|c| c.as_os_str().to_str().map(str::to_ascii_lowercase))
@@ -799,16 +996,59 @@ pub(crate) fn protected_path(path: &Path, data_dir: Option<&Path>) -> bool {
             if part != first {
                 continue;
             }
-            // 两段的（`.config/git`）要求下一段也对上
             if let Some(second) = want.next()
                 && parts.get(i + 1).map(String::as_str) != Some(second)
             {
                 continue;
             }
-            return true;
+            return PathProtection::HardBlock;
         }
     }
-    false
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && (PROTECTED_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
+            // 点开头的环境变量文件都算（`.env`、`.env.local`、`.env.production` …）
+            || name.eq_ignore_ascii_case(".env")
+            || name.to_ascii_lowercase().starts_with(".env."))
+    {
+        return PathProtection::HardBlock;
+    }
+    if let Some(dir) = data_dir {
+        let norm_dir = normalize(dir);
+        if starts_with_ignore_case(&path, &norm_dir) {
+            let dir_parts = lower_components(&norm_dir);
+            let path_parts = lower_components(&path);
+            let rel = &path_parts[dir_parts.len()..];
+            if rel.len() == 1 && rel[0] == "mcp.json" {
+                return PathProtection::Confirm;
+            }
+            if rel.first().map(String::as_str) == Some("plugins") {
+                if escapes_plugins_symlink(&path, dir) {
+                    return PathProtection::HardBlock;
+                }
+                if rel.len() >= 4
+                    && !rel[1].starts_with('.')
+                    && matches!(rel[2].as_str(), "skills" | "commands" | "agents")
+                {
+                    return PathProtection::PluginDeclarative;
+                }
+                return PathProtection::Confirm;
+            }
+            return PathProtection::HardBlock;
+        }
+    }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".mcp.json"))
+    {
+        return PathProtection::Confirm;
+    }
+    PathProtection::None
+}
+
+/// 这个路径是不是受保护的（包含 `Confirm` 和 `HardBlock`，用于脚本正文预览过滤等）。
+pub(crate) fn protected_path(path: &Path, data_dir: Option<&Path>) -> bool {
+    matches!(path_protection(path, data_dir), PathProtection::Confirm | PathProtection::HardBlock)
 }
 
 /// `path` 是否在 `dir` 下（逐段比较、不分大小写：Windows 上 `C:\Users\Me` 和 `c:\users\me` 是同一处）。

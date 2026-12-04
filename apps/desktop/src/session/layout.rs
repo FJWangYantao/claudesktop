@@ -145,6 +145,25 @@ fn char_cols(ch: char) -> usize {
     if ch.is_ascii() { 1 } else { 2 }
 }
 
+/// 从思考文本中提取最后一行已闭合的独立粗体标题（`**标题**`，去掉外层 `**`）。
+///
+/// 半截未闭合的标题（`**Checking`）或带后缀的正文行不匹配，防止流式中途闪烁。
+pub(crate) fn extract_thinking_summary_title(text: &str) -> Option<&str> {
+    for raw in text.lines().rev() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("**")
+            && let Some(end) = rest.find("**")
+            && rest[end + 2..].trim().is_empty()
+        {
+            let title = rest[..end].trim();
+            if !title.is_empty() {
+                return Some(title);
+            }
+        }
+    }
+    None
+}
+
 /// 按视觉列宽把纯文本折成多行，记录每行在 `slice` 内的 UTF-8 字节起止偏移；
 /// 给定 `limit` 时只取前 `limit` 行，并报告后面是否还有非空白内容。
 pub(crate) fn wrap_lines_with_offsets(
@@ -642,6 +661,52 @@ impl Session {
             .any(|item| matches!(item, ChatItem::Thinking { streaming: true, .. }))
     }
 
+    /// 当前会话的活跃执行模型是不是 GPT / OpenAI 系列。
+    ///
+    /// 这类模型流式思考时往往输出简短粗体摘要（`**Inspecting ...**`），由状态行直接扫光展示。
+    pub fn uses_gpt_thinking_status(&self) -> bool {
+        let model = self
+            .builtin_executor
+            .as_ref()
+            .map(|e| e.model.as_str())
+            .filter(|m| !m.is_empty())
+            .unwrap_or(self.model_label.as_ref());
+        crate::model_catalog::ModelBrand::detect(model, "")
+            == crate::model_catalog::ModelBrand::OpenAi
+    }
+
+    /// 正在流式思考的 GPT 模型当前已闭合的最新摘要标题（去掉外层 `**`）。
+    pub fn live_thinking_summary(&self) -> Option<&str> {
+        if !self.uses_gpt_thinking_status() {
+            return None;
+        }
+        let start = self.turn_start();
+        for item in self.transcript[start..].iter().rev() {
+            if let ChatItem::Thinking { streaming: true, text, .. } = item {
+                return extract_thinking_summary_title(text);
+            }
+        }
+        None
+    }
+
+    /// GPT 模型流式思考期间正由底部状态行承接的折叠思考行下标（不重复在上面画一行「思考中…」）。
+    fn live_thinking_status_ix(&self) -> Option<usize> {
+        if !self.busy
+            || !self.uses_gpt_thinking_status()
+            || self.activity() != Activity::Working
+            || !self.running_tools_in_turn().is_empty()
+        {
+            return None;
+        }
+        let start = self.turn_start();
+        for ix in (start..self.transcript.len()).rev() {
+            if let ChatItem::Thinking { streaming: true, open: false, .. } = &self.transcript[ix] {
+                return Some(ix);
+            }
+        }
+        None
+    }
+
     /// 计算底部运行状态行下方的实时预览槽内容。
     pub fn live_preview(&self, view: ViewMode) -> LivePreview {
         if !self.busy || view == ViewMode::Verbose || self.activity() != Activity::Working {
@@ -664,6 +729,9 @@ impl Session {
                 return LivePreview::None;
             }
             return LivePreview::Tool(ix);
+        }
+        if self.uses_gpt_thinking_status() {
+            return LivePreview::None;
         }
         let start = self.turn_start();
         for ix in (start..self.transcript.len()).rev() {
@@ -808,7 +876,7 @@ impl Session {
     /// 思考收尾时留在底部的最后一块：已经亮出的沿用当前窗口，没来得及亮出的取末尾 4 行整块补上。
     /// 只有进行中的真实回合才驻留（回放历史、停下时不闪）。
     pub(crate) fn thinking_linger_snapshot(&self) -> Option<LingerSnapshot> {
-        if self.replaying || !self.busy {
+        if self.replaying || !self.busy || self.uses_gpt_thinking_status() {
             return None;
         }
         let Some(ChatItem::Thinking { text, streaming: true, .. }) = self.transcript.last() else {
@@ -1076,7 +1144,7 @@ impl Session {
             _ => false,
         });
         let pinned = self.pinned_plan();
-        // 正由底部实时预览槽承接的步骤不在上面重复画一遍：跑完落进上面的记录栏，
+        // 正由底部实时预览槽（或 GPT 状态行）承接的步骤不在上面重复画一遍：跑完落进上面的记录栏，
         // 上下职责分开（下面 = 此刻在跑，上面 = 已经完成的轨迹）。
         let previewed: Vec<usize> = match self.live_preview(view) {
             LivePreview::Thinking(ix)
@@ -1089,6 +1157,7 @@ impl Session {
             }
             LivePreview::Tool(ix) => vec![ix],
             LivePreview::ParallelTools(indices) => indices,
+            _ if view != ViewMode::Verbose => self.live_thinking_status_ix().into_iter().collect(),
             _ => Vec::new(),
         };
         let is_blank_agent =

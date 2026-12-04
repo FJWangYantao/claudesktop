@@ -259,6 +259,8 @@ fn main() {
                                 "project-menu" | "project-flow" => {
                                     app.debug_sidebar_projects(open == "project-flow", cx)
                                 }
+                                #[cfg(feature = "headless-screenshot")]
+                                "sidebar-status" => app.debug_sidebar_status(cx),
                                 // 侧栏按项目 / 按时间：sidebar-project / sidebar-time 只换分组方式；
                                 // 加 :flow 走一遍添加 / 移除项目并断言，加 :pending 摆出移除确认条
                                 #[cfg(feature = "headless-screenshot")]
@@ -359,6 +361,10 @@ fn main() {
                                 #[cfg(feature = "headless-screenshot")]
                                 o if o.starts_with("context-card") => {
                                     app.debug_context_card(o, cx)
+                                }
+                                #[cfg(feature = "headless-screenshot")]
+                                "browser-agent" | "browser-takeover" => {
+                                    app.debug_browser_preview(open.as_str(), window, cx)
                                 }
                                 _ => {}
                             }

@@ -1,6 +1,7 @@
 # HANDOFF：踩过的坑
 
 - 编排会话的输入框要从会话持有的执行路由取模型名、菜单勾选和思考档位。排查显示与实际请求不一致时，按内核会话 ID 对照网关的 `turn`、`orchestrator_plan` 和 `auto`；三者可能各用不同模型。
+- **经 magpie `/v1/messages → /v1/responses` 调 GPT 推理模型必须同时带 `thinking: {"type": "adaptive", "display": "summarized"}` 和 `output_config.effort`**：只发 `output_config.effort` 不带 `thinking` 时，magpie 不会把上游 `reasoning_summary_text` 转成 Anthropic `thinking_delta`（即使 `usage.output_tokens_details.thinking_tokens > 0`），界面思考块会完全为空。
 
 接新任务前先读这一页；踩到新的坑就往对应小节加一行（是什么现象、为什么、怎么绕开）。
 按主题分节，写完超过一屏就往下归档。

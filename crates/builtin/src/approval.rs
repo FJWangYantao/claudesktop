@@ -26,16 +26,17 @@ impl Inner {
         tool: &str,
         stopped: &dyn Fn() -> bool,
     ) -> Verdict {
+        let data_dir = self.data_dir();
         let access = action.access();
         // 读本程序自己的凭据 / 配置（`settings.json`、`brave_key`、`mcp-auth/**`）不走免审快路：
         // 自动模式下面由硬熔断拦掉，其他模式要用户点一下（否则 API Key 会顺着对话流出去）
-        let app_secret = action.app_secret_target().is_some();
+        let app_secret = action.app_secret_target_in(data_dir.as_deref()).is_some();
         if access == Access::Read && !app_secret {
             return Verdict::Allow;
         }
         // 聊天会话：联网开着就是用户同意了（关着时这两个工具根本不在定义里）。
         // 已保存的「总是拒绝」规则照样生效，所以放在规则判断之前
-        if access == Access::Fetch
+        if matches!(access, Access::Fetch | Access::Browser)
             && self.chat_web_of(session) == Some(true)
             && !self.denied_rule_hits(cwd, action)
         {
@@ -54,13 +55,16 @@ impl Inner {
             MODE_ACCEPT_EDITS if access == Access::Edit && action.inside(cwd) => {
                 return Verdict::Allow;
             }
-            // 自动：硬熔断 → 明显只读的命令 → 工作目录内的编辑（都免分类器）→ 已保存的规则
-            // → 分类器。前三个都是省掉一次分类器往返的快路
+            // 自动：硬熔断 → 需用户点确认的敏感环境变更 → 明显只读的命令 → 工作目录内的编辑
+            // → 已保存的规则 → 分类器
             MODE_AUTO => {
-                if let Some(reason) = tools::hard_block(action, cwd) {
+                if let Some(reason) = tools::hard_block_in(action, cwd, data_dir.as_deref()) {
                     return Verdict::AutoDeny {
                         reason, summary: "自动模式拦下（硬熔断）"
                     };
+                }
+                if tools::needs_user_confirm(action, data_dir.as_deref()) {
+                    return self.ask_permission(session, cwd, action, title, tool, false, stopped);
                 }
                 if access == Access::Edit && action.inside(cwd) {
                     return Verdict::Allow;
@@ -102,7 +106,21 @@ impl Inner {
                 return Verdict::Allow;
             }
         }
+        self.ask_permission(session, cwd, action, title, tool, true, stopped)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn ask_permission(
+        &self,
+        session: &str,
+        cwd: &Path,
+        action: &Action,
+        title: &str,
+        tool: &str,
+        offer_always_rules: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Verdict {
+        let rule = offer_always_rules.then(|| action.rule(cwd)).flatten();
         let option =
             |id: &str, name: String| PermissionOptionView { id: id.into(), name, kind: id.into() };
         // 「总是」两个选项的文案：kind = allow_always / reject_always
@@ -114,6 +132,8 @@ impl Inner {
                 format!("本项目内总是{verb}访问 {host}")
             } else if rule == "search" {
                 format!("本项目内总是{verb}搜索网页")
+            } else if rule == "browser" {
+                format!("本项目内总是{verb}操作内置浏览器")
             } else if let Some(tool) = rule.strip_prefix("mcp:") {
                 format!("本项目内总是{verb} {}", tool.replacen(':', " 的 ", 1))
             } else {
@@ -330,7 +350,7 @@ impl Inner {
             ChatMessage::new("system", auto::system_prompt(&auto.config.environment)),
             auto::user_message(
                 user_inputs,
-                auto::action_section(title, action, cwd),
+                auto::action_section_in(title, action, cwd, self.data_dir().as_deref()),
                 config.protocol,
             ),
         ];

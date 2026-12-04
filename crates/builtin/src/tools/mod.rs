@@ -17,10 +17,16 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+mod browser;
 mod files;
 mod safety;
 mod shell;
 
+pub use browser::{
+    BROWSER_CLICK, BROWSER_EVAL, BROWSER_FAMILY, BROWSER_NAVIGATE, BROWSER_PRESS_KEY,
+    BROWSER_SCREENSHOT, BROWSER_SCROLL, BROWSER_SNAPSHOT, BROWSER_TYPE, browser_action_title,
+    browser_specs, chat_browser_specs, is_browser_tool, parse_browser_action,
+};
 #[cfg(test)]
 use files::*;
 #[cfg(test)]
@@ -30,7 +36,10 @@ use shell::*;
 pub(crate) use files::KeepHunks;
 /// 「自动」模式的脚本预览要用的路径判定（与工具侧同一套规则）
 pub(crate) use files::{normalize, resolve};
-pub(crate) use safety::{hard_block, protected_path, reads_only, starts_with_ignore_case};
+pub(crate) use safety::{
+    PathProtection, hard_block_in, needs_user_confirm, path_protection, protected_path, reads_only,
+    starts_with_ignore_case,
+};
 pub use shell::run_command;
 pub(crate) use shell::{
     background_command, kill_tree, run_shell_with_status, shell_rule_matches, start_background,
@@ -54,6 +63,7 @@ pub const ASK_USER: &str = "ask_user";
 pub const MEMORY_WRITE: &str = "memory_write";
 pub const MEMORY_SEARCH: &str = "memory_search";
 pub const MEMORY_FORGET: &str = "memory_forget";
+pub const PLUGIN_MANAGE: &str = "plugin_manage";
 pub const TOOL_SEARCH: &str = "tool_search";
 /// `memory_search` 最多返回几条
 pub const MEMORY_SEARCH_MAX: usize = 12;
@@ -114,6 +124,8 @@ pub enum Access {
     Exec,
     /// 联网（只读，但会把网址发出去，所以要问）
     Fetch,
+    /// 内置可视化浏览器交互（跳转 / 点击 / 输入 / 按键 / 滚动 / JS）
+    Browser,
     /// MCP 服务器的工具：副作用不知道，一律要问；服务器标了只读的 Plan 模式下也能用
     Mcp {
         read_only: bool,
@@ -121,7 +133,7 @@ pub enum Access {
 }
 
 /// 解析好的一次工具调用。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Read {
         path: PathBuf,
@@ -220,6 +232,114 @@ pub enum Action {
     TaskClose {
         child: String,
     },
+    /// 内置可视化浏览器操作（由桌面端驱动 WebView2，不走 [`Action::run`]）
+    Browser(claudesktop_core::browser::BrowserCommand),
+    /// 管理 claudesktop 插件（由内核插件引擎执行并热重载，不走 [`Action::run`]）
+    PluginManage {
+        op: PluginOp,
+    },
+}
+
+/// `plugin_manage` 工具的动作参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginOp {
+    List,
+    Reload,
+    Create {
+        name: String,
+        version: Option<String>,
+        description: Option<String>,
+        files: Vec<claudesktop_core::plugin::DeclarativeFile>,
+        overwrite: bool,
+        enable: bool,
+    },
+    Install {
+        url: String,
+        subpath: Option<String>,
+        folder: Option<String>,
+    },
+    Update {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+}
+
+impl PluginOp {
+    /// 自动模式下哪些插件操作必须降级弹用户确认卡。
+    pub fn needs_user_confirm(&self) -> bool {
+        matches!(
+            self,
+            Self::Create { enable: true, .. }
+                | Self::Install { .. }
+                | Self::Update { .. }
+                | Self::Remove { .. }
+                | Self::Enable { .. }
+                | Self::Disable { .. }
+        )
+    }
+}
+
+/// 为 `plugin_manage` 生成权限卡/工具行标题；启用插件时附带钩子与 MCP 摘要，方便用户判断风险。
+pub(crate) fn plugin_action_title(op: &PluginOp, plugins_dir: Option<&Path>) -> String {
+    match op {
+        PluginOp::List => "列出插件".into(),
+        PluginOp::Reload => "重载插件".into(),
+        PluginOp::Create { name, enable, .. } => {
+            if *enable {
+                format!("创建并启用插件「{name}」")
+            } else {
+                format!("创建声明式插件「{name}」")
+            }
+        }
+        PluginOp::Install { url, .. } => format!("安装插件 {url}"),
+        PluginOp::Update { name } => format!("更新插件「{name}」"),
+        PluginOp::Remove { name } => format!("删除插件「{name}」"),
+        PluginOp::Enable { name } => {
+            let detail = plugins_dir
+                .map(claudesktop_core::plugin::discover)
+                .and_then(|list| list.into_iter().find(|p| p.name == *name))
+                .map(|p| {
+                    let mut parts = Vec::new();
+                    if !p.skills.is_empty() {
+                        parts.push(format!("{} 个技能", p.skills.len()));
+                    }
+                    if !p.commands.is_empty() {
+                        parts.push(format!("{} 个命令", p.commands.len()));
+                    }
+                    if !p.agents.is_empty() {
+                        parts.push(format!("{} 个子代理", p.agents.len()));
+                    }
+                    if !p.hooks.is_empty() {
+                        parts.push(format!("{} 个钩子", p.hooks.len()));
+                    }
+                    if !p.mcp_servers.is_empty() {
+                        parts.push(format!("{} 个 MCP 服务", p.mcp_servers.len()));
+                    }
+                    if p.hooks.is_empty() && p.mcp_servers.is_empty() {
+                        if parts.is_empty() {
+                            "无钩子与 MCP".into()
+                        } else {
+                            format!("{}，无钩子与 MCP", parts.join("、"))
+                        }
+                    } else {
+                        format!("含 {}", parts.join("、"))
+                    }
+                });
+            match detail {
+                Some(d) => format!("启用插件「{name}」（{d}）"),
+                None => format!("启用插件「{name}」"),
+            }
+        }
+        PluginOp::Disable { name } => format!("停用插件「{name}」"),
+    }
 }
 
 /// 工具结果里带回的图片（base64，跟 `ContentPart::Image` 同形状）。
@@ -305,6 +425,7 @@ const DEFERRED: &[&str] = &[
     MEMORY_SEARCH,
     MEMORY_WRITE,
     MEMORY_FORGET,
+    PLUGIN_MANAGE,
     // 后台命令的配套工具按组加载。
     SHELL_BACKGROUND,
     SHELL_OUTPUT,
@@ -314,6 +435,14 @@ const DEFERRED: &[&str] = &[
     crate::subagent::TASK_STATUS,
     crate::subagent::TASK_SEND,
     crate::subagent::TASK_CLOSE,
+    // 浏览器系列：`browser_navigate` 常驻暴露，其余按需加载或由首次调用联动解锁。
+    BROWSER_SNAPSHOT,
+    BROWSER_SCREENSHOT,
+    BROWSER_CLICK,
+    BROWSER_TYPE,
+    BROWSER_PRESS_KEY,
+    BROWSER_SCROLL,
+    BROWSER_EVAL,
 ];
 
 /// 工具名 → 暴露档位。改暴露档位就改 [`DEFERRED`]，别在调用处散着写。
@@ -372,6 +501,15 @@ pub fn specs(writable: bool) -> Vec<ToolSpec> {
     SPECS[writable as usize]
         .get_or_init(|| build_specs(writable).into_iter().map(ToolSpec::from).collect())
         .clone()
+}
+
+/// 同 [`specs`]，在存在内置浏览器驱动时并入 `browser_*` 工具定义。
+pub fn specs_with_browser(writable: bool, has_browser: bool) -> Vec<ToolSpec> {
+    let mut list = specs(writable);
+    if has_browser {
+        list.extend(browser_specs(writable));
+    }
+    list
 }
 
 fn build_specs(writable: bool) -> Vec<Value> {
@@ -701,10 +839,76 @@ fn build_specs(writable: bool) -> Vec<Value> {
     }
     // `tool_search` 在两种模式下都给（它不碰文件）：Plan 模式也得能把 `web_fetch` 这类找回来
     tools.push(f(
+        PLUGIN_MANAGE,
+        "Manage claudesktop plugins (插件/技能/命令/热重载): list installed plugins and status, \
+         create or update a declarative local plugin (skills/, commands/, agents/ only — no hooks \
+         or MCP servers), install from a git URL or GitHub owner/repo, update, remove, enable, \
+         disable, or reload plugins. Declarative creations/edits hot-reload immediately without \
+         restarting claudesktop; enabling, installing, updating, or removing asks the user for \
+         confirmation."
+            .to_string(),
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "create", "install", "update", "remove", "enable", "disable", "reload"],
+                    "description": "Operation to perform"
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Plugin name (for create, update, remove, enable, disable)"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Plugin description (optional, for create)"
+                },
+                "version": {
+                    "type": "string",
+                    "description": "Plugin version (optional, for create)"
+                },
+                "files": {
+                    "type": "array",
+                    "description": "Declarative files under skills/, commands/, or agents/ (for create)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Relative path under skills/, commands/, or agents/" },
+                            "content": { "type": "string", "description": "File content" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Overwrite existing plugin directory in create (default false)"
+                },
+                "enable": {
+                    "type": "boolean",
+                    "description": "Also enable the plugin immediately after create (default false; prompts user confirmation)"
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Git repository URL or GitHub owner/repo (for install)"
+                },
+                "subpath": {
+                    "type": "string",
+                    "description": "Optional repository subdirectory for sparse install (for install)"
+                },
+                "folder": {
+                    "type": "string",
+                    "description": "Optional target folder name under plugins/ (for install with subpath)"
+                }
+            },
+            "required": ["action"]
+        }),
+    ));
+    tools.push(f(
         TOOL_SEARCH,
-        "Find tools for your next request, including memory, subagents, background commands, \
-         web access, and MCP tools. Search by what you want to do or give the exact name to \
-         prioritize one tool. Call it once it appears in your tools."
+        "Find tools for your next request, including memory, plugins, subagents, background \
+         commands, web access, built-in browser tools (`browser_*`), and MCP tools. Search by \
+         what you want to do or give the exact name to prioritize one tool. Call it once it \
+         appears in your tools."
             .to_string(),
         json!({
             "type": "object",
@@ -727,6 +931,15 @@ pub fn chat_specs(web: bool) -> Vec<ToolSpec> {
     SPECS[web as usize]
         .get_or_init(|| build_chat_specs(web).into_iter().map(ToolSpec::from).collect())
         .clone()
+}
+
+/// 同 [`chat_specs`]，开启联网且存在内置浏览器驱动时并入 `browser_*`（不含 `browser_eval`）。
+pub fn chat_specs_with_browser(web: bool, has_browser: bool) -> Vec<ToolSpec> {
+    let mut list = chat_specs(web);
+    if web && has_browser {
+        list.extend(chat_browser_specs());
+    }
+    list
 }
 
 fn build_chat_specs(web: bool) -> Vec<Value> {
@@ -834,7 +1047,8 @@ fn build_chat_specs(web: bool) -> Vec<Value> {
 /// 模型也可能照着续接前的 `[tool] …` 文字瞎编）。
 pub fn chat_allows(web: bool, name: &str) -> bool {
     match name {
-        WEB_FETCH | WEB_SEARCH => web,
+        WEB_FETCH | WEB_SEARCH | BROWSER_NAVIGATE | BROWSER_SNAPSHOT | BROWSER_SCREENSHOT
+        | BROWSER_CLICK | BROWSER_TYPE | BROWSER_PRESS_KEY | BROWSER_SCROLL => web,
         MEMORY_WRITE | MEMORY_SEARCH | MEMORY_FORGET | ASK_USER => true,
         _ => false,
     }
@@ -1363,7 +1577,7 @@ pub fn search(query: &str, candidates: &[(String, String)]) -> Vec<String> {
         crate::subagent::TASK_SEND,
         crate::subagent::TASK_CLOSE,
     ];
-    for family in [SHELL_FAMILY.as_slice(), TASK_FAMILY.as_slice()] {
+    for family in [SHELL_FAMILY.as_slice(), TASK_FAMILY.as_slice(), BROWSER_FAMILY] {
         if names.iter().any(|name| family.contains(&name.as_str())) {
             for &name in family {
                 if candidates.iter().any(|(candidate, _)| candidate == name)
@@ -1770,7 +1984,10 @@ mod tests {
         // 项目级配置（含权限规则）：改了就能绕过分类器
         assert!(write(".claudesktop/settings.json").is_some());
 
-        // 本程序的数据目录（设置、权限规则、mcp.json、插件）整个受保护，不分大小写
+        // 本程序的数据目录分三级保护，不分大小写：
+        // 1) 声明式插件内容（plugins/<x>/{skills,commands,agents}/**）→ PluginDeclarative（交分类器）
+        // 2) 可执行插件配置与 MCP（hooks/、.mcp.json、plugin.json、mcp.json）→ Confirm（弹确认卡）
+        // 3) 信任根与凭据（settings.json、permissions.json、key、.git 等）→ HardBlock
         let data = cwd.join("..").join("AppData").join("claudesktop");
         assert!(protected_path(&data.join("permissions.json"), Some(&data)));
         assert!(protected_path(&data.join("plugins").join("x").join("hooks.json"), Some(&data)));
@@ -1778,6 +1995,114 @@ mod tests {
         assert!(protected_path(&upper.join("mcp.json"), Some(&data)));
         assert!(!protected_path(&cwd.join("mcp.json"), Some(&data)));
         assert!(!protected_path(&cwd.join("src/main.rs"), None));
+
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/skills/s/SKILL.md"), Some(&data)),
+            PathProtection::PluginDeclarative
+        );
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/commands/check.md"), Some(&data)),
+            PathProtection::PluginDeclarative
+        );
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/agents/rev.md"), Some(&data)),
+            PathProtection::PluginDeclarative
+        );
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/hooks/hooks.json"), Some(&data)),
+            PathProtection::Confirm
+        );
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/.mcp.json"), Some(&data)),
+            PathProtection::Confirm
+        );
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/.claude-plugin/plugin.json"), Some(&data)),
+            PathProtection::Confirm
+        );
+        assert_eq!(path_protection(&upper.join("mcp.json"), Some(&data)), PathProtection::Confirm);
+        assert_eq!(path_protection(&cwd.join(".mcp.json"), Some(&data)), PathProtection::Confirm);
+        assert_eq!(
+            path_protection(&data.join("plugins/demo/.git/config"), Some(&data)),
+            PathProtection::HardBlock
+        );
+        assert_eq!(
+            path_protection(&data.join("settings.json"), Some(&data)),
+            PathProtection::HardBlock
+        );
+        assert_eq!(
+            path_protection(&data.join("permissions.json"), Some(&data)),
+            PathProtection::HardBlock
+        );
+        assert_eq!(
+            path_protection(&cwd.join(".claudesktop/settings.json"), Some(&data)),
+            PathProtection::HardBlock
+        );
+    }
+
+    #[test]
+    fn plugin_manage_parses_and_is_searchable() {
+        let cwd = Path::new(".");
+        assert_eq!(
+            Action::parse(PLUGIN_MANAGE, r#"{"action":"list"}"#, cwd).unwrap().access(),
+            Access::Read
+        );
+        assert_eq!(
+            Action::parse(PLUGIN_MANAGE, r#"{"action":"reload"}"#, cwd).unwrap().access(),
+            Access::Read
+        );
+        let create = Action::parse(
+            PLUGIN_MANAGE,
+            r#"{"action":"create","name":"my-kit","files":[{"path":"skills/a/SKILL.md","content":"hi"}]}"#,
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(create.access(), Access::Edit);
+        assert!(!needs_user_confirm(&create, None));
+
+        let create_enable = Action::parse(
+            PLUGIN_MANAGE,
+            r#"{"action":"create","name":"my-kit","enable":true}"#,
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(create_enable.access(), Access::Exec);
+        assert!(needs_user_confirm(&create_enable, None));
+
+        for action in [
+            r#"{"action":"enable","name":"my-kit"}"#,
+            r#"{"action":"disable","name":"my-kit"}"#,
+            r#"{"action":"install","url":"acme/repo"}"#,
+            r#"{"action":"update","name":"my-kit"}"#,
+            r#"{"action":"remove","name":"my-kit"}"#,
+        ] {
+            let parsed = Action::parse(PLUGIN_MANAGE, action, cwd).unwrap();
+            assert!(needs_user_confirm(&parsed, None), "应要求用户确认：{action}");
+        }
+        // 非法声明式路径在解析时直接拒绝
+        assert!(
+            Action::parse(
+                PLUGIN_MANAGE,
+                r#"{"action":"create","name":"bad","files":[{"path":"hooks/hooks.json","content":"{}"}]}"#,
+                cwd
+            )
+            .is_err()
+        );
+        assert!(
+            Action::parse(PLUGIN_MANAGE, r#"{"action":"create","name":"../bad"}"#, cwd).is_err()
+        );
+
+        let all_candidates: Vec<(String, String)> = specs(true)
+            .iter()
+            .map(|s| {
+                (
+                    spec_name(s).to_string(),
+                    s["function"]["description"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert!(search("plugin", &all_candidates).iter().any(|n| n == PLUGIN_MANAGE));
+        assert!(search("插件", &all_candidates).iter().any(|n| n == PLUGIN_MANAGE));
     }
 
     /// 白名单里的命令和形状安全的组合才算只读

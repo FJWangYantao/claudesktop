@@ -14,7 +14,7 @@
 
 - **权限模式「自动」**（`crates/builtin/src/auto.rs`）：由一次独立的模型调用（分类器）代替用户审批。
   `authorize` 里 `Access::Read` 和工作目录内的编辑**不进分类器**（省一个往返），其余走
-  「硬熔断（`tools::hard_block`：删关键路径、写受保护文件）→ 已保存规则 → 分类器」。
+  「硬熔断（`tools::hard_block_in`：删关键路径、写凭据与信任根）→ 敏感环境变更降级弹确认卡（`tools::needs_user_confirm`：写 `hooks/`、`.mcp.json`、`mcp.json`、`plugin.json` 或启停/装删插件时仅提供「允许一次 / 拒绝」）→ 已保存规则 → 分类器（含纯声明式插件目录 `plugins/<x>/{skills,commands,agents}/` 与 `plugin_manage(create)`）」。
   分类器读取用户消息、提交的提问答案和待执行动作。答案带对应题目与实际选中的文案，标明题目和选项来自模型，
   其它助手文本和工具结果剥掉（防自我说服、防注入）；
   判不出来一律按拒绝。拒绝的理由连同「别换个马甲重试」回给模型，它自己决定换路子还是问用户。
@@ -68,10 +68,12 @@
   MCP 推荐项点「添加」写进 mcp.json（`mcp::add_server`，还有 `remove_server` / `set_server_disabled`）；插件推荐项从官方市场
   稀疏克隆单个插件（`plugin_git::install_subdir`）并直接启用。新增推荐插件后跑一次 `cargo test -p claudesktop-core catalog -- --ignored`（联网真装一遍）。
 - 插件读取在 `crates/core/src/plugin.rs`（数据目录 `plugins/`，格式兼容 Claude Code，说明见「设计说明-插件.md」；
-  从 git 装 / 更新 / 卸载在 `plugin_git.rs`），
-  启用状态在设置的 `plugins_enabled`，经 `Kernel::set_plugins` 交给内核。斜杠命令在界面 `submit_to` 展开
+  从 git 装 / 更新 / 卸载在 `plugin_git.rs`；本地声明式脚手架 `create_local` 只允许写 `skills/` / `commands/` / `agents/`），
+  启用状态在设置的 `plugins_enabled`，经 `Kernel::set_plugins` 交给内核（`set_plugins` 同步刷新打开中的 Code 会话技能列表）。斜杠命令在界面 `submit_to` 展开
   （日志 `Record::User.sent` 存展开后的全文，重建上下文用它）；技能、子 agent、钩子只有自研内核接（`run_hooks`）；
   MCP 服务并进 `McpHub`，ACP 内核在开会话时经 `mcpServers` 交给 agent。
+  自研内核另有延迟工具 `plugin_manage`（`crates/builtin/src/plugin_tool.rs`），支持 `list`/`create`/`install`/`update`/`remove`/`enable`/`disable`/`reload`；
+  执行变更或直接改写插件目录后，内核立即重扫并经 `KernelEvent::PluginsChanged` 通知桌面端同步 `plugins_enabled` 与 `rescan_plugins` 热生效，无需重启。
 
 ## 搜索、子 agent、待办与汇报
 

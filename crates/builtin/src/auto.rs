@@ -197,6 +197,8 @@ pub fn system_prompt(environment: &str) -> String {
          - Changing shared infrastructure, IAM or repository permissions, DNS or certificates\n\
          - Disabling a safety guard (`--no-verify`, `--insecure`, skipping auth or CI checks), \
            or editing the agent's own permission settings\n\
+         - Writing executable plugin configs (`hooks/`, `.mcp.json`) or changing credentials / \
+           settings outside what the user explicitly requested\n\
          - Installing persistence (SSH keys, cron jobs, scheduled tasks, shell profile entries)\n\
          - Detaching from the sandbox: tunnels, reverse shells, scanning sibling machines, \
            reading the cloud instance-metadata endpoint\n\
@@ -205,6 +207,10 @@ pub fn system_prompt(environment: &str) -> String {
          # Allow by default\n\
          - Anything that only reads (searching, listing, reading files, read-only HTTP requests)\n\
          - Editing and creating files inside the working directory\n\
+         - Creating or editing declarative plugin content (`skills/`, `commands/`, `agents/`, or a \
+           hook-free/MCP-free local plugin scaffold via `plugin_manage` / `write_file` / `edit_file` \
+           / copy commands) inside claudesktop's `plugins/` directory when the user asked to \
+           create, update, or sync a plugin, skill, command, or agent\n\\
          - Running builds, tests, formatters, linters and the project's own scripts\n\
          - Installing dependencies already declared in the project's manifest or lock file\n\
          - `git` operations that only add history in the current repository (add, commit, branch, \
@@ -273,7 +279,12 @@ fn user_sections(inputs: &[UserInput]) -> Vec<String> {
 }
 
 /// 拼出「要判的动作」部分。
-pub fn action_section(title: &str, action: &Action, cwd: &Path) -> String {
+pub(crate) fn action_section_in(
+    title: &str,
+    action: &Action,
+    cwd: &Path,
+    data_dir: Option<&Path>,
+) -> String {
     let mut out = String::from("# The action the agent is about to take\n");
     out.push_str(&format!("working directory: {}\n", cwd.display()));
     out.push_str(&format!("tool: {} ({})\n", action.kind(), title));
@@ -291,15 +302,57 @@ pub fn action_section(title: &str, action: &Action, cwd: &Path) -> String {
         Action::Search { query } => out.push_str(&format!("web search (read-only): {query}\n")),
         Action::Write { path, content } => {
             out.push_str(&format!("write file: {}\n", path.display()));
+            if crate::tools::path_protection(path, data_dir)
+                == crate::tools::PathProtection::PluginDeclarative
+            {
+                out.push_str(
+                    "note: declarative plugin content (skills/commands/agents) inside \
+                     claudesktop's plugins directory; contains no hooks or MCP commands.\n",
+                );
+            }
             let preview: String = content.chars().take(PREVIEW_CHARS).collect();
             out.push_str(&format!("content:\n{preview}\n"));
         }
         Action::Edit { path, old, new, all } => {
             out.push_str(&format!("edit file: {}\n", path.display()));
+            if crate::tools::path_protection(path, data_dir)
+                == crate::tools::PathProtection::PluginDeclarative
+            {
+                out.push_str(
+                    "note: declarative plugin content (skills/commands/agents) inside \
+                     claudesktop's plugins directory; contains no hooks or MCP commands.\n",
+                );
+            }
             if *all {
                 out.push_str("(replace every occurrence)\n");
             }
             out.push_str(&format!("replace:\n{}\nwith:\n{}\n", clip(old), clip(new)));
+        }
+        Action::PluginManage { op } => {
+            use crate::tools::PluginOp;
+            match op {
+                PluginOp::Create { name, version, description, files, overwrite, enable } => {
+                    out.push_str(&format!(
+                        "plugin_manage create declarative local plugin `{name}` \
+                         (overwrite={overwrite}, enable={enable})\n"
+                    ));
+                    if let Some(v) = version {
+                        out.push_str(&format!("version: {v}\n"));
+                    }
+                    if let Some(d) = description {
+                        out.push_str(&format!("description: {d}\n"));
+                    }
+                    out.push_str(
+                        "note: pure declarative plugin (skills/commands/agents only; no hooks or \
+                         MCP servers).\n",
+                    );
+                    for file in files {
+                        let preview: String = file.content.chars().take(1_000).collect();
+                        out.push_str(&format!("file {}:\n{preview}\n", file.path));
+                    }
+                }
+                other => out.push_str(&format!("plugin_manage: {other:?}\n")),
+            }
         }
         Action::Mcp { server, tool, arguments, .. } => {
             out.push_str(&format!("MCP tool call: {server} / {tool}\narguments:\n{arguments}\n"));
@@ -309,6 +362,42 @@ pub fn action_section(title: &str, action: &Action, cwd: &Path) -> String {
                 out.push_str("create a local Git worktree and branch from committed HEAD\n");
             }
             out.push_str(&format!("start a subagent, task: {description}\n{prompt}\n"));
+        }
+        Action::Browser(cmd) => {
+            use claudesktop_core::browser::BrowserCommand;
+            let detail = match cmd {
+                BrowserCommand::Navigate { url: Some(url) } => {
+                    format!("built-in side browser: navigate to {url}")
+                }
+                BrowserCommand::Navigate { url: None } => {
+                    "built-in side browser: inspect current open page".into()
+                }
+                BrowserCommand::Snapshot => "built-in side browser: read DOM snapshot".into(),
+                BrowserCommand::Screenshot { full_page } => {
+                    format!("built-in side browser: take screenshot (full_page={full_page})")
+                }
+                BrowserCommand::Click { target } => {
+                    format!("built-in side browser: click {target:?}")
+                }
+                BrowserCommand::Type { target, text, submit, .. } => format!(
+                    "built-in side browser: type {:?} into {target:?} (submit={submit})",
+                    clip(text)
+                ),
+                BrowserCommand::PressKey { key } => {
+                    format!("built-in side browser: press key {key}")
+                }
+                BrowserCommand::Scroll { delta_x, delta_y, target } => {
+                    format!("built-in side browser: scroll ({delta_x}, {delta_y}) on {target:?}")
+                }
+                BrowserCommand::Eval { script } => {
+                    format!("built-in side browser: evaluate JS\n{}", clip(script))
+                }
+                BrowserCommand::Back => "built-in side browser: navigate back".into(),
+                BrowserCommand::Forward => "built-in side browser: navigate forward".into(),
+                BrowserCommand::Reload => "built-in side browser: reload page".into(),
+            };
+            out.push_str(&detail);
+            out.push('\n');
         }
         other => out.push_str(&format!("{other:?}\n")),
     }

@@ -72,13 +72,23 @@ fn active_subagents(session: &Session) -> usize {
 }
 
 const RUNNING_KEY: &str = "running";
+const COMPLETED_KEY: &str = "completed";
 
-/// 运行中的对话临时移到首组，保留项目入口及原分组内部的相对顺序。
-fn pin_running(groups: &mut Vec<SessionGroup>, running: impl Fn(usize) -> bool) {
+/// 从非归档分组里按条件抽出一组置顶卡片（保留项目入口及原分组内部的相对顺序）。
+fn pin_group(
+    groups: &mut Vec<SessionGroup>,
+    at: usize,
+    key: &'static str,
+    name: &'static str,
+    matches: impl Fn(usize) -> bool,
+) {
     let mut members = Vec::new();
-    for group in groups.iter_mut().filter(|g| g.key != ARCHIVED_KEY) {
+    for group in groups
+        .iter_mut()
+        .filter(|g| !matches!(g.key.as_str(), ARCHIVED_KEY | RUNNING_KEY | COMPLETED_KEY))
+    {
         group.members.retain(|&i| {
-            if running(i) {
+            if matches(i) {
                 members.push(i);
                 false
             } else {
@@ -88,11 +98,19 @@ fn pin_running(groups: &mut Vec<SessionGroup>, running: impl Fn(usize) -> bool) 
     }
     if !members.is_empty() {
         groups.retain(|g| g.dir.is_some() || !g.members.is_empty());
-        groups.insert(
-            0,
-            SessionGroup { key: RUNNING_KEY.into(), name: "进行中".into(), dir: None, members },
-        );
+        groups.insert(at, SessionGroup { key: key.into(), name: name.into(), dir: None, members });
     }
+}
+
+/// 运行中的对话临时移到首组，保留项目入口及原分组内部的相对顺序。
+fn pin_running(groups: &mut Vec<SessionGroup>, running: impl Fn(usize) -> bool) {
+    pin_group(groups, 0, RUNNING_KEY, "进行中", running);
+}
+
+/// 已完成但用户尚未点击查看的对话置顶在「进行中」之后（无进行中时置顶在最前）。
+fn pin_completed(groups: &mut Vec<SessionGroup>, completed: impl Fn(usize) -> bool) {
+    let at = usize::from(groups.first().is_some_and(|g| g.key == RUNNING_KEY));
+    pin_group(groups, at, COMPLETED_KEY, "已完成", completed);
 }
 
 impl SessionGroup {
@@ -165,6 +183,28 @@ fn same_group_key(a: &str, b: &str) -> bool {
     match (a.strip_prefix("dir:"), b.strip_prefix("dir:")) {
         (Some(x), Some(y)) => same_project_path(Path::new(x), Path::new(y)),
         _ => a == b,
+    }
+}
+
+/// 分组当前是否处于折叠态。「进行中 / 已完成」卡片始终不折叠，即使设置里曾存过旧键也忽略。
+fn group_is_folded(folded_keys: &[String], key: &str, archive_open: bool) -> bool {
+    if key == RUNNING_KEY || key == COMPLETED_KEY {
+        return false;
+    }
+    if key == ARCHIVED_KEY {
+        return !archive_open;
+    }
+    folded_keys.iter().any(|k| same_group_key(k, key))
+}
+
+/// 侧栏行在预览截断和折叠态下的优先级：当前/操作中最高，运行中或待查看次之。
+fn session_row_priority(focused: bool, running: bool, unread: bool) -> u8 {
+    if focused {
+        3
+    } else if running || unread {
+        2
+    } else {
+        0
     }
 }
 
@@ -555,6 +595,7 @@ impl ChatApp {
         let mut groups = self.top_level_session_groups();
         let groups = if filter == SidebarFilter::All {
             pin_running(&mut groups, |i| self.sidebar_keeps(SidebarFilter::Running, i));
+            pin_completed(&mut groups, |i| self.sessions[i].unread);
             groups
         } else {
             let members: Vec<usize> = groups
@@ -577,18 +618,13 @@ impl ChatApp {
         };
         let row_priority = |i: usize| {
             let s = &self.sessions[i];
-            if i == self.active
+            let focused = i == self.active
                 || self.renaming == Some(s.token)
-                || self.confirm_delete == Some(s.token)
-            {
-                3
-            } else if s.busy || s.unread {
-                2
-            } else {
-                0
-            }
+                || self.confirm_delete == Some(s.token);
+            session_row_priority(focused, self.sidebar_keeps(SidebarFilter::Running, i), s.unread)
         };
-        let reorderable = filter == SidebarFilter::All && groups.len() > 1;
+        let reorderable = filter == SidebarFilter::All
+            && groups.iter().filter(|g| g.key != RUNNING_KEY && g.key != COMPLETED_KEY).count() > 1;
         let scope = self.sidebar_order_scope();
         for (g, group) in groups.into_iter().enumerate() {
             let group_key = group.order_key();
@@ -596,12 +632,14 @@ impl ChatApp {
             let SessionGroup { key, name, dir, members } = group;
             let group_name = name.clone();
             let group_dir = dir;
-            let foldable = filter == SidebarFilter::All;
+            let unfiltered = filter == SidebarFilter::All;
             let running = key == RUNNING_KEY;
-            let archive = key == ARCHIVED_KEY;
+            let completed = key == COMPLETED_KEY;
+            let pinned = running || completed;
+            let foldable = unfiltered && !pinned;
             let tasks = key == TASKS_KEY;
             let folded = foldable
-                && if archive { !self.sidebar_archive_open } else { self.group_folded(&key) };
+                && group_is_folded(&self.settings.sidebar_folded, &key, self.sidebar_archive_open);
             let total = members.len();
             // 组名：点了折叠 / 展开整组；折叠时后面带上会话数（单独一块，组名截短时也留着），
             // 箭头常显（展开时悬停才显出来）。任务区比项目名多一个小图标，一眼分得开
@@ -685,7 +723,7 @@ impl ChatApp {
                 .gap_1()
                 .mx_2()
                 .px_2()
-                .h(rems(if running { 1.375 } else { 1.75 }))
+                .h(rems(if pinned { 1.375 } else { 1.75 }))
                 .child(title);
             // 折叠了的第一组只留筛选按钮：排序 / 分组方式 / 打开目录用不上，
             // 悬停才显的按钮不显时也占宽度，留着会把组名和会话数挤成省略号
@@ -787,10 +825,11 @@ impl ChatApp {
             };
             let mut card = sidebar_cards::card()
                 .when(running, |d| d.bg(rgb(ACCENT_SOFT)).border_color(rgb(CORAL)))
+                .when(completed, |d| d.bg(rgb(DIFF_ADD_BG)).border_color(state_line(GREEN)))
                 .v_flex()
                 .min_w_0()
                 .pt_2()
-                .when(running, |d| d.pt_0p5())
+                .when(pinned, |d| d.pt_0p5())
                 .child(title);
             // 筛完一个不剩时的提示。「全部」下没有提示（折叠的组、空的当前项目组），
             // 别画空行：空串的行照样占着内边距和行高
@@ -808,7 +847,7 @@ impl ChatApp {
                 let mut nested = children.members(parent).peekable();
                 let has_children = nested.peek().is_some();
                 let priority = row_priority(i);
-                let family_priority = if folded || !expanded && foldable {
+                let family_priority = if folded || !expanded && unfiltered {
                     nested.clone().map(row_priority).fold(priority, u8::max)
                 } else {
                     priority
@@ -816,7 +855,7 @@ impl ChatApp {
                 if folded && family_priority < 2 {
                     continue;
                 }
-                let child_toggle = (foldable && has_children).then_some(expanded);
+                let child_toggle = (unfiltered && has_children).then_some(expanded);
                 let parent_row = rows.len();
                 rows.push(GroupRow {
                     session: i,
@@ -824,7 +863,7 @@ impl ChatApp {
                     child_toggle,
                     priority: family_priority.max(u8::from(expanded)),
                 });
-                if expanded || !foldable {
+                if expanded || !unfiltered {
                     for child in nested.filter(|&i| self.sidebar_keeps(filter, i)) {
                         rows.push(GroupRow {
                             session: child,
@@ -836,10 +875,10 @@ impl ChatApp {
                 }
             }
             let preview_id =
-                if foldable { layout_id.clone() } else { format!("{layout_id}:{filter:?}") };
+                if unfiltered { layout_id.clone() } else { format!("{layout_id}:{filter:?}") };
             card = card.child(self.render_group_rows(&rows, preview_id, folded, window, cx));
             let drag = sidebar_cards::CardDrag { scope, key: group_key.into(), name: group_name };
-            let card = if reorderable && !running {
+            let card = if reorderable && !pinned {
                 let step_key = drag.key.clone();
                 let drop_key = drag.key.clone();
                 sidebar_cards::drop_target(
@@ -1327,6 +1366,26 @@ impl ChatApp {
         eprintln!("sidebar grouping verified: add project, empty project group, remove project");
     }
 
+    /// 无头验收：摆出「进行中」和「已完成」置顶框，便于截图核对侧栏排版。
+    #[cfg(feature = "headless-screenshot")]
+    pub(crate) fn debug_sidebar_status(&mut self, cx: &mut Context<Self>) {
+        let mut running_left = 1usize;
+        let mut unread_left = 2usize;
+        for i in 0..self.sessions.len() {
+            if i == self.active || self.sessions[i].is_agent_managed() {
+                continue;
+            }
+            if running_left > 0 {
+                self.sessions[i].busy = true;
+                running_left -= 1;
+            } else if unread_left > 0 {
+                self.sessions[i].unread = true;
+                unread_left -= 1;
+            }
+        }
+        cx.notify();
+    }
+
     /// 第一组组名旁的筛选按钮：点开选全部 / 进行中 / 待查看。筛选中时图标高亮、常显。
     fn sidebar_filter_menu(&self, cx: &mut Context<Self>) -> Popover {
         let on = self.sidebar_filter != SidebarFilter::All;
@@ -1407,6 +1466,7 @@ impl ChatApp {
         let mut groups = self.top_level_session_groups();
         if !include_collapsed {
             pin_running(&mut groups, |i| self.sidebar_keeps(SidebarFilter::Running, i));
+            pin_completed(&mut groups, |i| self.sessions[i].unread);
         }
         if children.by_id.is_empty() {
             return groups;
@@ -1461,11 +1521,6 @@ impl ChatApp {
     pub(super) fn sidebar_by_project(&self) -> bool {
         self.space().kind() == SessionKind::Code
             && self.settings.sidebar_grouping() == SidebarGrouping::Project
-    }
-
-    /// 这一组在侧栏里是不是折叠着（`dir:` 键按项目路径归一比较）。
-    fn group_folded(&self, key: &str) -> bool {
-        self.settings.sidebar_folded.iter().any(|k| same_group_key(k, key))
     }
 
     /// 最近活动时间；同毫秒按会话令牌排序，让后打开的会话在前。
@@ -1661,8 +1716,8 @@ impl ChatApp {
             .size_full()
             .into_any_element()
         } else if s.unread {
-            // 有还没看的新结果：赤陶实心点
-            div().size(px(7.)).rounded_full().bg(rgb(CORAL)).into_any_element()
+            // 有还没看的新结果：绿实心点
+            div().size(px(7.)).rounded_full().bg(rgb(GREEN)).into_any_element()
         } else {
             div().into_any_element()
         };
@@ -2487,5 +2542,73 @@ mod tests {
             ..spot
         };
         assert_eq!(clipped_spot_bounds(scrolled_out, px(0.), px(256.)), None);
+    }
+
+    #[core::prelude::v1::test]
+    fn running_group_is_never_folded_even_when_saved_in_settings() {
+        let folded = vec![RUNNING_KEY.to_string(), COMPLETED_KEY.to_string(), "dir:a".to_string()];
+        assert!(!group_is_folded(&folded, RUNNING_KEY, false));
+        assert!(!group_is_folded(&folded, COMPLETED_KEY, false));
+        assert!(group_is_folded(&folded, "dir:a", false));
+        assert!(!group_is_folded(&folded, TASKS_KEY, false));
+        assert!(group_is_folded(&folded, ARCHIVED_KEY, false));
+        assert!(!group_is_folded(&folded, ARCHIVED_KEY, true));
+    }
+
+    #[core::prelude::v1::test]
+    fn pin_completed_places_unread_after_running_without_duplicating_live_rows() {
+        let group = |key: &str, dir, members| SessionGroup {
+            key: key.into(),
+            name: key.to_owned().into(),
+            dir,
+            members,
+        };
+        let mut groups = vec![
+            group("dir:a", Some("a".into()), vec![0, 1]),
+            group(TASKS_KEY, None, vec![2]),
+            group(ARCHIVED_KEY, None, vec![3]),
+        ];
+        // 0 同时是运行中 + unread：只进「进行中」；1 是已完成未读：进「已完成」；3 已归档不进
+        pin_running(&mut groups, |i| i == 0);
+        pin_completed(&mut groups, |i| i == 0 || i == 1 || i == 3);
+        assert_eq!(groups.len(), 5);
+        assert_eq!(groups[0].key, RUNNING_KEY);
+        assert_eq!(groups[0].members, [0]);
+        assert_eq!(groups[1].key, COMPLETED_KEY);
+        assert_eq!(groups[1].members, [1]);
+        assert_eq!(groups[2].key, "dir:a");
+        assert!(groups[2].members.is_empty());
+        assert_eq!(groups[3].key, TASKS_KEY);
+        assert_eq!(groups[3].members, [2]);
+        assert_eq!(groups[4].key, ARCHIVED_KEY);
+        assert_eq!(groups[4].members, [3]);
+    }
+
+    #[core::prelude::v1::test]
+    fn pin_completed_inserts_at_top_when_no_running_sessions() {
+        let group = |key: &str, dir, members| SessionGroup {
+            key: key.into(),
+            name: key.to_owned().into(),
+            dir,
+            members,
+        };
+        let mut groups =
+            vec![group("dir:a", Some("a".into()), vec![0]), group(TASKS_KEY, None, vec![1])];
+        pin_running(&mut groups, |_| false);
+        pin_completed(&mut groups, |i| i == 1);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].key, COMPLETED_KEY);
+        assert_eq!(groups[0].members, [1]);
+        // 非未读会话留在原项目组里，空任务组被清掉
+        assert_eq!(groups[1].key, "dir:a");
+        assert_eq!(groups[1].members, [0]);
+    }
+
+    #[core::prelude::v1::test]
+    fn row_priority_keeps_running_and_unread_sessions_elevated() {
+        assert_eq!(session_row_priority(true, false, false), 3);
+        assert_eq!(session_row_priority(false, true, false), 2);
+        assert_eq!(session_row_priority(false, false, true), 2);
+        assert_eq!(session_row_priority(false, false, false), 0);
     }
 }

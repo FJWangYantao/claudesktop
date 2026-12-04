@@ -5,13 +5,18 @@ use super::*;
 impl SessionState {
     pub(crate) fn system_prompt(&self) -> String {
         if self.kind == SessionKind::Chat {
-            return chat_system_prompt(
+            let mut prompt = chat_system_prompt(
                 self.web,
                 self.restored,
                 self.summary.as_deref(),
                 &self.instructions,
                 &self.memory_global,
             );
+            if self.web && self.has_browser {
+                prompt.push_str("\n\n");
+                prompt.push_str(BROWSER_GUIDANCE);
+            }
+            return prompt;
         }
         self.code_sections(true).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n\n")
     }
@@ -23,7 +28,7 @@ impl SessionState {
             memory_project: &self.memory_project,
             memory_global: &self.memory_global,
         };
-        prompt_sections(
+        let mut sections = prompt_sections(
             &self.cwd,
             &self.mode,
             self.restored,
@@ -31,7 +36,13 @@ impl SessionState {
             self.agent.as_ref(),
             delegate,
             ctx,
-        )
+        );
+        if self.has_browser && self.agent.is_none() {
+            let pos =
+                sections.iter().position(|(name, _)| *name == "preamble").map_or(0, |i| i + 1);
+            sections.insert(pos, ("browser", BROWSER_GUIDANCE.to_string()));
+        }
+        sections
     }
 
     /// 发给模型的 system 消息：稳定的那几节单独一条，模式 / 摘要 / 记忆这些易变的节另起一条。
@@ -80,7 +91,15 @@ pub(crate) fn system_prompt(
 
 /// 几乎不变的节（项目说明 / 技能）：`SessionState::system_messages` 把它们切成第一条
 /// system 消息，缓存断点打在它上面；模式、摘要、记忆变化只影响后面那条。
-const STABLE_SECTIONS: &[&str] = &["preamble", "agent", "restored", "project", "skills"];
+const STABLE_SECTIONS: &[&str] = &["preamble", "browser", "agent", "restored", "project", "skills"];
+
+/// 存在桌面端内置浏览器时附在提示词里的使用说明：
+/// 避免 `BACKGROUND` 让模型一味拒绝打开内置浏览器，同时明确用户可随时接管。
+const BROWSER_GUIDANCE: &str = "Built-in side browser: when the user asks you to browse, log in, \
+    fill forms, click through, or visually inspect a live web page (or localhost app), prefer the \
+    in-app side browser (`browser_navigate` and `browser_*` tools) instead of launching external \
+    browsers via shell. It renders inside claudesktop without stealing OS focus, and the user can \
+    take over control at any time (if they do, pause until they hand control back or stop).";
 
 /// 把分好的节切成要发的 system 消息正文：稳定的前缀一组、易变的尾部一组。
 ///

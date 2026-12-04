@@ -145,6 +145,7 @@ impl Harness {
                 max_output_tokens: HashMap::new(),
                 no_vision_models: Vec::new(),
                 mcp_config: None,
+                plugins_dir: None,
                 plugins: Vec::new(),
                 max_steps: claudesktop_builtin::DEFAULT_MAX_STEPS,
                 session_titles: false,
@@ -158,6 +159,7 @@ impl Harness {
                 chat_web: true,
                 chat_instructions: None,
                 hibernation_dir: None,
+                browser: None,
             },
             sink,
         )

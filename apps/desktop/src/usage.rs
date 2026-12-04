@@ -63,14 +63,18 @@ impl UsageEntry {
     fn apply(&mut self, meta: &SessionMeta, record: &Record) {
         match record {
             Record::User { .. } => self.pending += 1,
-            Record::Turn { at_ms, model, input_tokens, output_tokens, .. } if self.pending > 0 => {
+            Record::Turn { at_ms, model, input_tokens, output_tokens, forked, .. }
+                if self.pending > 0 =>
+            {
                 self.pending -= 1;
-                self.turns.push(TurnStat {
-                    session: meta.id.clone(),
-                    at_ms: *at_ms,
-                    model: model.clone(),
-                    tokens: input_tokens + output_tokens,
-                });
+                if !*forked {
+                    self.turns.push(TurnStat {
+                        session: meta.id.clone(),
+                        at_ms: *at_ms,
+                        model: model.clone(),
+                        tokens: input_tokens + output_tokens,
+                    });
+                }
             }
             _ => {}
         }
@@ -766,6 +770,19 @@ mod tests {
             output_tokens: 0,
             elapsed_ms: None,
             context_tokens: None,
+            forked: false,
+        }
+    }
+
+    fn forked_turn(at_ms: u64, model: Option<&str>, tokens: u64) -> Record {
+        Record::Turn {
+            at_ms,
+            model: model.map(Into::into),
+            input_tokens: tokens,
+            output_tokens: 0,
+            elapsed_ms: None,
+            context_tokens: None,
+            forked: true,
         }
     }
 
@@ -781,6 +798,18 @@ mod tests {
         // 没有 Turn 记录的：会话更新时间 + 从内核标识里取的模型
         assert_eq!((turns[2].at_ms, turns[2].model.as_deref()), (99, Some("gem")));
         assert_eq!(collect(&meta("node mock.mjs"), &[user()])[0].model, None);
+    }
+
+    #[core::prelude::v1::test]
+    fn skips_forked_turns_while_counting_new_turns() {
+        let records =
+            vec![user(), forked_turn(10, Some("m1"), 500), user(), turn(20, Some("m1"), 80)];
+        let turns = collect(&meta("builtin:http://x/v1#gem"), &records);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            (turns[0].at_ms, turns[0].model.as_deref(), turns[0].tokens),
+            (20, Some("m1"), 80)
+        );
     }
 
     #[core::prelude::v1::test]

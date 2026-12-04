@@ -33,10 +33,16 @@
 //! `draw_window` 本身也有重入守卫，所以在绘制栈里泵消息不会崩，只会丢掉那一小段时间的输入。
 //! 为了连这点代价都省掉，创建放进前台任务（`spawn_in` + `update_in`），那时已经退出绘制栈。
 
+use super::browser_agent;
 use super::{ClaudesktopPane, PaneKind};
 use crate::app::ChatApp;
+use crate::app::browser_bridge::DesktopBrowserBridge;
 use crate::theme::rgb;
 use crate::theme::*;
+use claudesktop_core::browser::{
+    BrowserCommand, BrowserControlState, BrowserResponse, BrowserTarget,
+};
+use futures::channel::oneshot;
 use gpui_base::dock::{Panel, PanelEvent, PanelState};
 use gpui_kit::assets::IconName as IconAll;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -46,9 +52,10 @@ use gpui_kit::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{Rect, WebContext, WebView, WebViewBuilder};
+use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 /// 地址栏空着时的落地页：本地空白页，不联网
 const START_URL: &str = "about:blank";
@@ -66,6 +73,8 @@ pub(crate) struct BrowserPane {
     address: Entity<InputState>,
     /// 当前地址：地址栏回车、页面内跳转都会更新它，退出时靠它恢复
     url: String,
+    /// 最近一次已知页面标题（「交还 Agent」时回传）
+    page_title: String,
     /// 页内跳转（点链接 / 重定向）由导航回调写进这里，下一帧取走更新地址栏
     seen: Rc<RefCell<Option<String>>>,
     webview: Option<WebView>,
@@ -79,6 +88,14 @@ pub(crate) struct BrowserPane {
     applied: Option<(Physical, bool)>,
     /// 是不是所在 Tab 的活跃页（切走时立刻把子窗口藏起来）
     active: bool,
+    /// Agent 控权状态（控制蓝色边框、顶部「Agent 控制中」与底部「接管」气泡）
+    control_state: BrowserControlState,
+    /// 无头截图预览覆盖状态（`CLAUDESKTOP_OPEN=browser-agent|browser-takeover`）
+    debug_preview: Option<BrowserControlState>,
+    /// 等待页面加载完成（`PageLoadEvent::Finished`）的回调列表
+    load_waiters: Vec<oneshot::Sender<()>>,
+    /// WebView2 尚在初始化期间到达的操控指令队列
+    pending_cmds: Vec<(u64, BrowserCommand)>,
 }
 
 impl BrowserPane {
@@ -89,6 +106,13 @@ impl BrowserPane {
         cx: &mut Context<Self>,
     ) -> Self {
         super::follow_hub(app.clone(), cx);
+        let pane = cx.weak_entity();
+        let app_reg = app.clone();
+        cx.defer(move |cx| {
+            if let Some(app) = app_reg.upgrade() {
+                app.update(cx, |app, _| app.register_browser_pane(pane));
+            }
+        });
         let url = url.unwrap_or_default();
         let address = address_input(&url, window, cx);
         Self {
@@ -96,6 +120,7 @@ impl BrowserPane {
             focus_handle: cx.focus_handle(),
             address,
             url,
+            page_title: String::new(),
             seen: Rc::new(RefCell::new(None)),
             webview: None,
             creating: false,
@@ -103,6 +128,547 @@ impl BrowserPane {
             body: None,
             applied: None,
             active: true,
+            control_state: BrowserControlState::Idle,
+            debug_preview: None,
+            load_waiters: Vec::new(),
+            pending_cmds: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_control_state(&mut self, state: BrowserControlState, cx: &mut Context<Self>) {
+        self.control_state = state;
+        if let Some(webview) = &self.webview {
+            browser_agent::sync_overlay_state(webview, &self.control_state);
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "headless-screenshot")]
+    pub(crate) fn set_debug_preview(
+        &mut self,
+        url: String,
+        title: String,
+        state: BrowserControlState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.url = url.clone();
+        self.page_title = title;
+        self.address.update(cx, |input, cx| input.set_value(url, window, cx));
+        self.debug_preview = Some(state);
+        cx.notify();
+    }
+
+    pub(crate) fn current_page_info(&self) -> (String, String) {
+        (self.url.clone(), self.page_title.clone())
+    }
+
+    pub(crate) fn cancel_pending_command(&mut self, req_id: u64) {
+        self.pending_cmds.retain(|(id, _)| *id != req_id);
+    }
+
+    pub(crate) fn enqueue_command(
+        &mut self,
+        req_id: u64,
+        cmd: BrowserCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.webview.is_some() {
+            self.dispatch_to_webview(req_id, cmd, window, cx);
+            return;
+        }
+        if let Some(err) = &self.error {
+            if let Some(bridge) = self.bridge(cx) {
+                bridge.complete_command(req_id, BrowserResponse::Err(err.to_string()));
+            }
+            return;
+        }
+        if headless() {
+            if let Some(bridge) = self.bridge(cx) {
+                bridge.complete_command(
+                    req_id,
+                    BrowserResponse::Err("Headless mode does not start WebView2".into()),
+                );
+            }
+            return;
+        }
+        self.pending_cmds.push((req_id, cmd));
+        self.start_webview(window, cx);
+    }
+
+    fn bridge(&self, cx: &App) -> Option<Arc<DesktopBrowserBridge>> {
+        self.app.upgrade().map(|app| app.read(cx).browser_bridge.clone())
+    }
+
+    fn on_page_loaded(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !url.is_empty() && url != self.url {
+            self.url = url.clone();
+            self.address.update(cx, |state, cx| state.set_value(url, window, cx));
+        }
+        if let Some(webview) = &self.webview {
+            browser_agent::sync_overlay_state(webview, &self.control_state);
+        }
+        for waiter in self.load_waiters.drain(..) {
+            let _ = waiter.send(());
+        }
+        cx.notify();
+    }
+
+    fn dispatch_to_webview(
+        &mut self,
+        req_id: u64,
+        cmd: BrowserCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bridge) = self.bridge(cx) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let resp = Self::run_command_async(this.clone(), bridge.clone(), req_id, cmd, cx).await;
+            if let Some(resp) = resp {
+                if let BrowserResponse::Ok { url, title, .. } = &resp {
+                    let u = url.clone();
+                    let t = title.clone();
+                    let _ = this.update_in(cx, |pane, window, cx| {
+                        if !u.is_empty() && u != pane.url {
+                            pane.url = u.clone();
+                            pane.address.update(cx, |state, cx| state.set_value(u, window, cx));
+                        }
+                        if !t.is_empty() {
+                            pane.page_title = t;
+                        }
+                        cx.notify();
+                    });
+                }
+                bridge.complete_command(req_id, resp);
+            }
+        })
+        .detach();
+    }
+
+    async fn await_rx<T>(rx: oneshot::Receiver<Result<T, String>>) -> Result<T, String> {
+        match rx.await {
+            Ok(res) => res,
+            Err(_) => Err("Browser callback channel dropped".into()),
+        }
+    }
+
+    async fn eval_in_pane(
+        this: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        js: String,
+    ) -> Result<String, String> {
+        let rx = this
+            .update(cx, |pane, _| {
+                pane.webview
+                    .as_ref()
+                    .map(|wv| browser_agent::eval_script_rx(wv, &js))
+                    .ok_or_else(|| "Browser WebView is not ready".to_string())
+            })
+            .map_err(|_| "Browser pane closed".to_string())??;
+        Self::await_rx(rx).await
+    }
+
+    async fn page_info_in_pane(
+        this: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+    ) -> (String, String) {
+        let fallback = this.update(cx, |pane, _| pane.current_page_info()).unwrap_or_default();
+        let Ok(raw) = Self::eval_in_pane(
+            this,
+            cx,
+            "({ url: location.href || '', title: document.title || '' })".into(),
+        )
+        .await
+        else {
+            return fallback;
+        };
+        match browser_agent::unwrap_eval_json::<browser_agent::PageInfoPayload>(&raw) {
+            Ok(info) => (info.url, info.title),
+            Err(_) => fallback,
+        }
+    }
+
+    async fn resolve_target_in_pane(
+        this: &WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+        target: &BrowserTarget,
+        focus: bool,
+    ) -> Result<(f64, f64, String), String> {
+        if let BrowserTarget::Point { x, y } = target {
+            return Ok((*x, *y, format!("point ({x:.0}, {y:.0})")));
+        }
+        let js = browser_agent::resolve_target_js(target, focus)
+            .ok_or_else(|| "Unsupported target".to_string())?;
+        let raw = Self::eval_in_pane(this, cx, js).await?;
+        browser_agent::parse_point_result(&raw)
+    }
+
+    async fn run_command_async(
+        this: WeakEntity<Self>,
+        bridge: Arc<DesktopBrowserBridge>,
+        req_id: u64,
+        cmd: BrowserCommand,
+        cx: &mut AsyncWindowContext,
+    ) -> Option<BrowserResponse> {
+        let cancelled = || !bridge.is_in_flight(req_id);
+        if cancelled() {
+            return None;
+        }
+        match cmd {
+            BrowserCommand::Snapshot | BrowserCommand::Navigate { url: None } => {
+                match Self::eval_in_pane(&this, cx, browser_agent::SNAPSHOT_JS.into()).await {
+                    Ok(raw) => match browser_agent::format_snapshot(&raw) {
+                        Ok((text, url, title)) => {
+                            Some(BrowserResponse::Ok { text, url, title, image: None })
+                        }
+                        Err(e) => Some(BrowserResponse::Err(e)),
+                    },
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
+            BrowserCommand::Navigate { url: Some(url) } => {
+                let load_rx = match this.update(cx, |pane, _| {
+                    let wv = pane
+                        .webview
+                        .as_ref()
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())?;
+                    wv.load_url(&url).map_err(|e| format!("Failed to navigate to {url}: {e}"))?;
+                    let (tx, rx) = oneshot::channel();
+                    pane.load_waiters.push(tx);
+                    Ok::<_, String>(rx)
+                }) {
+                    Ok(Ok(rx)) => rx,
+                    Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                let timeout = cx.background_executor().timer(Duration::from_secs(12));
+                let _ = futures::future::select(load_rx, timeout).await;
+                if cancelled() {
+                    return None;
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if cancelled() {
+                    return None;
+                }
+                match Self::eval_in_pane(&this, cx, browser_agent::SNAPSHOT_JS.into()).await {
+                    Ok(raw) => match browser_agent::format_snapshot(&raw) {
+                        Ok((text, u, t)) => {
+                            Some(BrowserResponse::Ok { text, url: u, title: t, image: None })
+                        }
+                        Err(e) => Some(BrowserResponse::Err(e)),
+                    },
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
+            BrowserCommand::Back | BrowserCommand::Forward => {
+                let js = if matches!(cmd, BrowserCommand::Back) {
+                    "history.back()"
+                } else {
+                    "history.forward()"
+                };
+                let _ = this.update(cx, |pane, _| {
+                    if let Some(wv) = &pane.webview {
+                        let _ = wv.evaluate_script(js);
+                    }
+                });
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                if cancelled() {
+                    return None;
+                }
+                match Self::eval_in_pane(&this, cx, browser_agent::SNAPSHOT_JS.into()).await {
+                    Ok(raw) => match browser_agent::format_snapshot(&raw) {
+                        Ok((text, u, t)) => {
+                            Some(BrowserResponse::Ok { text, url: u, title: t, image: None })
+                        }
+                        Err(e) => Some(BrowserResponse::Err(e)),
+                    },
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
+            BrowserCommand::Reload => {
+                let load_rx = match this.update(cx, |pane, _| {
+                    let wv = pane
+                        .webview
+                        .as_ref()
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())?;
+                    let _ = wv.evaluate_script("location.reload()");
+                    let (tx, rx) = oneshot::channel();
+                    pane.load_waiters.push(tx);
+                    Ok::<_, String>(rx)
+                }) {
+                    Ok(Ok(rx)) => rx,
+                    Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                let timeout = cx.background_executor().timer(Duration::from_secs(12));
+                let _ = futures::future::select(load_rx, timeout).await;
+                if cancelled() {
+                    return None;
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if cancelled() {
+                    return None;
+                }
+                match Self::eval_in_pane(&this, cx, browser_agent::SNAPSHOT_JS.into()).await {
+                    Ok(raw) => match browser_agent::format_snapshot(&raw) {
+                        Ok((text, u, t)) => {
+                            Some(BrowserResponse::Ok { text, url: u, title: t, image: None })
+                        }
+                        Err(e) => Some(BrowserResponse::Err(e)),
+                    },
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
+            BrowserCommand::Screenshot { full_page } => {
+                let _ = this.update(cx, |pane, _| {
+                    if let Some(wv) = &pane.webview {
+                        browser_agent::set_hidden_for_capture(wv, true);
+                    }
+                });
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let params = if full_page {
+                    r#"{"format":"png","captureBeyondViewport":true}"#
+                } else {
+                    r#"{"format":"png"}"#
+                };
+                let rx = match this.update(cx, |pane, _| {
+                    pane.webview
+                        .as_ref()
+                        .map(|wv| browser_agent::call_cdp_rx(wv, "Page.captureScreenshot", params))
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())
+                }) {
+                    Ok(Ok(rx)) => rx,
+                    Ok(Err(e)) => {
+                        let _ = this.update(cx, |pane, _| {
+                            if let Some(wv) = &pane.webview {
+                                browser_agent::set_hidden_for_capture(wv, false);
+                            }
+                        });
+                        return Some(BrowserResponse::Err(e));
+                    }
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                let res = Self::await_rx(rx).await;
+                let _ = this.update(cx, |pane, _| {
+                    if let Some(wv) = &pane.webview {
+                        browser_agent::set_hidden_for_capture(wv, false);
+                    }
+                });
+                if cancelled() {
+                    return None;
+                }
+                match res {
+                    Ok(json) => {
+                        let (url, title) = Self::page_info_in_pane(&this, cx).await;
+                        Some(browser_agent::build_screenshot_response(&json, url, title))
+                    }
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
+            BrowserCommand::Click { target } => {
+                let (x, y, desc) =
+                    match Self::resolve_target_in_pane(&this, cx, &target, false).await {
+                        Ok(pt) => pt,
+                        Err(e) => return Some(BrowserResponse::Err(e)),
+                    };
+                if cancelled() {
+                    return None;
+                }
+                let rxs = match this.update(cx, |pane, _| {
+                    let wv = pane
+                        .webview
+                        .as_ref()
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())?;
+                    browser_agent::set_overlay_shield(wv, false);
+                    browser_agent::flash_click(wv, x, y);
+                    Ok::<_, String>(browser_agent::dispatch_cdp_click_rxs(wv, x, y))
+                }) {
+                    Ok(Ok(rxs)) => rxs,
+                    Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                let mut click_err = None;
+                for rx in rxs {
+                    if let Err(e) = Self::await_rx(rx).await {
+                        click_err = Some(e);
+                    }
+                }
+                let _ = this.update(cx, |pane, _| {
+                    if let Some(wv) = &pane.webview {
+                        browser_agent::set_overlay_shield(wv, true);
+                    }
+                });
+                if let Some(e) = click_err {
+                    return Some(BrowserResponse::Err(e));
+                }
+                if cancelled() {
+                    return None;
+                }
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                if cancelled() {
+                    return None;
+                }
+                let (url, title) = Self::page_info_in_pane(&this, cx).await;
+                Some(BrowserResponse::Ok {
+                    text: format!(
+                        "Clicked {desc} at ({x:.0}, {y:.0})\nCurrent page: {title} ({url})"
+                    ),
+                    url,
+                    title,
+                    image: None,
+                })
+            }
+            BrowserCommand::Type { target, text, clear, submit } => {
+                if let Some(target) = target {
+                    let (x, y, _) =
+                        match Self::resolve_target_in_pane(&this, cx, &target, true).await {
+                            Ok(pt) => pt,
+                            Err(e) => return Some(BrowserResponse::Err(e)),
+                        };
+                    if cancelled() {
+                        return None;
+                    }
+                    let rxs = match this.update(cx, |pane, _| {
+                        let wv = pane
+                            .webview
+                            .as_ref()
+                            .ok_or_else(|| "Browser WebView is not ready".to_string())?;
+                        browser_agent::set_overlay_shield(wv, false);
+                        Ok::<_, String>(browser_agent::dispatch_cdp_click_rxs(wv, x, y))
+                    }) {
+                        Ok(Ok(rxs)) => rxs,
+                        Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                        Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                    };
+                    for rx in rxs {
+                        let _ = Self::await_rx(rx).await;
+                    }
+                    let _ = this.update(cx, |pane, _| {
+                        if let Some(wv) = &pane.webview {
+                            browser_agent::set_overlay_shield(wv, true);
+                        }
+                    });
+                }
+                if cancelled() {
+                    return None;
+                }
+                if clear {
+                    let _ = Self::eval_in_pane(&this, cx, browser_agent::clear_active_js().into())
+                        .await;
+                }
+                let params = serde_json::json!({ "text": text }).to_string();
+                let rx = match this.update(cx, |pane, _| {
+                    pane.webview
+                        .as_ref()
+                        .map(|wv| browser_agent::call_cdp_rx(wv, "Input.insertText", &params))
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())
+                }) {
+                    Ok(Ok(rx)) => rx,
+                    Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                if let Err(e) = Self::await_rx(rx).await {
+                    return Some(BrowserResponse::Err(e));
+                }
+                if cancelled() {
+                    return None;
+                }
+                if submit {
+                    let rxs = match this.update(cx, |pane, _| {
+                        pane.webview
+                            .as_ref()
+                            .map(|wv| browser_agent::dispatch_cdp_key_rxs(wv, "Enter"))
+                            .ok_or_else(|| "Browser WebView is not ready".to_string())
+                    }) {
+                        Ok(Ok(rxs)) => rxs,
+                        Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                        Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                    };
+                    for rx in rxs {
+                        if let Err(e) = Self::await_rx(rx).await {
+                            return Some(BrowserResponse::Err(e));
+                        }
+                    }
+                    cx.background_executor().timer(Duration::from_millis(220)).await;
+                } else {
+                    cx.background_executor().timer(Duration::from_millis(160)).await;
+                }
+                if cancelled() {
+                    return None;
+                }
+                let (url, title) = Self::page_info_in_pane(&this, cx).await;
+                let suffix = if submit { " and pressed Enter" } else { "" };
+                Some(BrowserResponse::Ok {
+                    text: format!(
+                        "Typed {} character(s){suffix}\nCurrent page: {title} ({url})",
+                        text.chars().count()
+                    ),
+                    url,
+                    title,
+                    image: None,
+                })
+            }
+            BrowserCommand::PressKey { key } => {
+                let rxs = match this.update(cx, |pane, _| {
+                    pane.webview
+                        .as_ref()
+                        .map(|wv| browser_agent::dispatch_cdp_key_rxs(wv, &key))
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())
+                }) {
+                    Ok(Ok(rxs)) => rxs,
+                    Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                for rx in rxs {
+                    if let Err(e) = Self::await_rx(rx).await {
+                        return Some(BrowserResponse::Err(e));
+                    }
+                }
+                if cancelled() {
+                    return None;
+                }
+                cx.background_executor().timer(Duration::from_millis(160)).await;
+                let (url, title) = Self::page_info_in_pane(&this, cx).await;
+                Some(BrowserResponse::Ok {
+                    text: format!("Pressed key {key}\nCurrent page: {title} ({url})"),
+                    url,
+                    title,
+                    image: None,
+                })
+            }
+            BrowserCommand::Scroll { delta_x, delta_y, target } => {
+                let js = browser_agent::scroll_js(delta_x, delta_y, target.as_ref());
+                match Self::eval_in_pane(&this, cx, js).await {
+                    Ok(raw) => Some(browser_agent::parse_scroll_result(&raw, delta_x, delta_y)),
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
+            BrowserCommand::Eval { script } => {
+                let params = serde_json::json!({
+                    "expression": script,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                })
+                .to_string();
+                let rx = match this.update(cx, |pane, _| {
+                    pane.webview
+                        .as_ref()
+                        .map(|wv| browser_agent::call_cdp_rx(wv, "Runtime.evaluate", &params))
+                        .ok_or_else(|| "Browser WebView is not ready".to_string())
+                }) {
+                    Ok(Ok(rx)) => rx,
+                    Ok(Err(e)) => return Some(BrowserResponse::Err(e)),
+                    Err(_) => return Some(BrowserResponse::Err("Browser pane closed".into())),
+                };
+                match Self::await_rx(rx).await {
+                    Ok(raw) => {
+                        let (url, title) = Self::page_info_in_pane(&this, cx).await;
+                        Some(browser_agent::parse_cdp_eval(&raw, url, title))
+                    }
+                    Err(e) => Some(BrowserResponse::Err(e)),
+                }
+            }
         }
     }
 
@@ -139,7 +705,13 @@ impl BrowserPane {
             return;
         }
         let Some(dir) = data_dir() else {
-            self.error = Some("找不到可写的用户数据目录".into());
+            let msg = "找不到可写的用户数据目录";
+            self.error = Some(msg.into());
+            if let Some(bridge) = self.bridge(cx) {
+                for (req_id, _) in self.pending_cmds.drain(..) {
+                    bridge.complete_command(req_id, BrowserResponse::Err(msg.into()));
+                }
+            }
             cx.notify();
             return;
         };
@@ -148,10 +720,17 @@ impl BrowserPane {
         let seen = self.seen.clone();
         // 页内跳转也要唤醒界面（地址栏 / Tab 标题才跟得上）。回调在 WebView2 的消息里跑，
         // 只能 try_borrow 拿 App：建窗口那一下 App 正被借走，这时宁可不唤醒也不能 panic。
-        let pane = cx.entity().downgrade();
-        // 导航回调是 `Fn`（会反复调用），`AsyncApp::update_window` 要 `&mut`，用 RefCell 兜一层
-        let notify_app = std::cell::RefCell::new(cx.to_async());
+        let pane_nav = cx.entity().downgrade();
+        let notify_app_nav = std::cell::RefCell::new(cx.to_async());
         let notify_window = window.window_handle();
+
+        let pane_load = cx.entity().downgrade();
+        let notify_app_load = std::cell::RefCell::new(cx.to_async());
+
+        let app_ipc = self.app.clone();
+        let pane_ipc = cx.entity().downgrade();
+        let notify_app_ipc = std::cell::RefCell::new(cx.to_async());
+
         let mut context = WebContext::new(Some(dir));
         let built = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(urlish)
@@ -161,14 +740,50 @@ impl BrowserPane {
                 size: PhysicalSize::new(w.max(1), h.max(1)).into(),
             })
             .with_background_color((0, 0, 0, 0))
+            .with_initialization_script(browser_agent::OVERLAY_INIT_JS)
             .with_navigation_handler(move |url| {
                 *seen.borrow_mut() = Some(url);
-                let _ = notify_app.borrow_mut().update_window(notify_window, |_, _, cx| {
-                    if let Some(pane) = pane.upgrade() {
+                let _ = notify_app_nav.borrow_mut().update_window(notify_window, |_, _, cx| {
+                    if let Some(pane) = pane_nav.upgrade() {
                         pane.update(cx, |_, cx| cx.notify());
                     }
                 });
                 true
+            })
+            .with_on_page_load_handler(move |event, url| {
+                if matches!(event, PageLoadEvent::Finished) {
+                    let _ = notify_app_load.borrow_mut().update_window(
+                        notify_window,
+                        |_, window, cx| {
+                            if let Some(pane) = pane_load.upgrade() {
+                                pane.update(cx, |pane, cx| pane.on_page_loaded(url, window, cx));
+                            }
+                        },
+                    );
+                }
+            })
+            .with_ipc_handler(move |req| {
+                #[derive(serde::Deserialize)]
+                struct IpcMsg {
+                    #[serde(rename = "type")]
+                    kind: String,
+                }
+                let Ok(msg) = serde_json::from_str::<IpcMsg>(req.body()) else {
+                    return;
+                };
+                let _ = notify_app_ipc.borrow_mut().update_window(notify_window, |_, _, cx| {
+                    let Some(app) = app_ipc.upgrade() else { return };
+                    let page = pane_ipc
+                        .upgrade()
+                        .map(|pane| pane.read(cx).current_page_info())
+                        .unwrap_or_default();
+                    app.update(cx, |app, cx| match msg.kind.as_str() {
+                        "takeover" => app.browser_takeover(cx),
+                        "handback" => app.browser_handback(page.0, page.1, cx),
+                        "stop" => app.browser_stop_takeover(cx),
+                        _ => {}
+                    });
+                });
             })
             .build_as_child(&*window);
         match built {
@@ -176,12 +791,23 @@ impl BrowserPane {
                 // 焦点进网页后按键不再经过 GPUI，建好就把组合键接回来（见文件头）
                 let focus = self.focus_handle.clone();
                 install_accelerators(&webview, window, &focus, cx);
+                browser_agent::sync_overlay_state(&webview, &self.control_state);
                 self.webview = Some(webview);
                 self.applied = None;
+                let queued = std::mem::take(&mut self.pending_cmds);
+                for (req_id, cmd) in queued {
+                    self.dispatch_to_webview(req_id, cmd, window, cx);
+                }
                 cx.notify();
             }
             Err(err) => {
-                self.error = Some(format!("WebView2 启动失败：{err}").into());
+                let msg = format!("WebView2 启动失败：{err}");
+                self.error = Some(msg.clone().into());
+                if let Some(bridge) = self.bridge(cx) {
+                    for (req_id, _) in self.pending_cmds.drain(..) {
+                        bridge.complete_command(req_id, BrowserResponse::Err(msg.clone()));
+                    }
+                }
                 cx.notify();
             }
         }
@@ -313,11 +939,16 @@ impl Panel for BrowserPane {
         super::pane_state(PaneKind::Browser, serde_json::json!({ "url": self.url }))
     }
 
-    /// 关掉 Pane：立刻放掉 WebView2（连同它的子窗口和渲染进程）
+    /// 关掉 Pane：立刻放掉 WebView2（连同它的子窗口和渲染进程），并通知桥接层结束等待
     fn on_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.webview = None;
         self.applied = None;
         self.creating = false;
+        self.pending_cmds.clear();
+        self.load_waiters.clear();
+        if let Some(bridge) = self.bridge(cx) {
+            bridge.pane_closed();
+        }
         return_gui_focus(window);
         cx.notify();
     }
@@ -351,6 +982,14 @@ impl Render for BrowserPane {
         let address = self.address.clone();
         let error = self.error.clone();
         let has_webview = self.webview.is_some();
+        let show_debug_surface = !has_webview && self.debug_preview.is_some();
+        let show_bar_fallback = !has_webview && !show_debug_surface;
+        let effective_state = self.debug_preview.as_ref().unwrap_or(&self.control_state).clone();
+        let is_controlling = effective_state.is_controlling();
+        let is_takeover = effective_state.is_takeover();
+        let app_for_bar = self.app.clone();
+        let pane_for_bar = cx.entity().downgrade();
+
         let chrome = h_flex()
             .h(px(30.))
             .flex_shrink_0()
@@ -386,14 +1025,98 @@ impl Render for BrowserPane {
                     .hover(|d| d.bg(rgb(HOVER)).text_color(rgb(INK)))
                     .child(Icon::new(IconAll::ArrowUpRight).small())
                     .on_click(cx.listener(|this, _, window, cx| this.navigate(window, cx))),
-            );
+            )
+            .when(is_controlling && show_bar_fallback, |d| {
+                let app = app_for_bar.clone();
+                d.child(
+                    div()
+                        .id(("browser-bar-takeover", cx.entity_id()))
+                        .flex_shrink_0()
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(rgb(BROWSER_GLOW_DEEP))
+                        .text_color(rgb(WHITE))
+                        .text_size(TEXT_META)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(BROWSER_GLOW)))
+                        .child("接管")
+                        .on_click(move |_, _, cx| {
+                            if let Some(app) = app.upgrade() {
+                                app.update(cx, |app, cx| app.browser_takeover(cx));
+                            }
+                        }),
+                )
+            })
+            .when(is_takeover && show_bar_fallback, |d| {
+                let app_hand = app_for_bar.clone();
+                let pane_hand = pane_for_bar.clone();
+                let app_stop = app_for_bar.clone();
+                d.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(("browser-bar-handback", cx.entity_id()))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(rgb(BROWSER_GLOW_DEEP))
+                                .text_color(rgb(WHITE))
+                                .text_size(TEXT_META)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(BROWSER_GLOW)))
+                                .child("交还 Agent")
+                                .on_click(move |_, _, cx| {
+                                    let info = pane_hand
+                                        .upgrade()
+                                        .map(|p| p.read(cx).current_page_info())
+                                        .unwrap_or_default();
+                                    if let Some(app) = app_hand.upgrade() {
+                                        app.update(cx, |app, cx| {
+                                            app.browser_handback(info.0, info.1, cx)
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("browser-bar-stop", cx.entity_id()))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(rgb(SAND))
+                                .text_color(rgb(INK))
+                                .text_size(TEXT_META)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(SELECTED)))
+                                .child("停止")
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = app_stop.upgrade() {
+                                        app.update(cx, |app, cx| app.browser_stop_takeover(cx));
+                                    }
+                                }),
+                        ),
+                )
+            });
 
-        // 正文区：WebView2 是原生子窗口，这里只画「它不在时」的占位底
-        let placeholder: Option<SharedString> = match (&error, has_webview) {
-            (Some(error), _) => Some(error.clone()),
-            (None, false) if headless() => Some("无头模式不启动浏览器".into()),
-            (None, false) => Some("正在启动 WebView2…".into()),
-            (None, true) => None,
+        // 正文区：WebView2 是原生子窗口，这里只画「它不在时」的占位底；
+        // 无头预览（`debug_preview`）下绘制完整页面骨架 + 蓝光边框 + 顶部/底部气泡供验收。
+        let placeholder: Option<SharedString> = match (&error, has_webview, show_debug_surface) {
+            (Some(error), _, _) => Some(error.clone()),
+            (None, false, true) => None,
+            (None, false, false) if headless() => Some("无头模式不启动浏览器".into()),
+            (None, false, false) => Some("正在启动 WebView2…".into()),
+            (None, true, _) => None,
+        };
+        let glow_shadow = {
+            let mut color: Hsla = rgb(BROWSER_GLOW).into();
+            color.a = 0.42;
+            vec![BoxShadow::new(px(0.), px(0.), color).blur_radius(px(8.)).spread_radius(px(1.))]
         };
         let app = self.app.clone();
         let body = div()
@@ -402,6 +1125,7 @@ impl Render for BrowserPane {
             .min_h_0()
             .w_full()
             .bg(rgb(PAPER))
+            .when(is_controlling, |d| d.border_2().border_color(rgb(BROWSER_GLOW)))
             // 点正文区把键盘焦点交给网页。只挂在正文上：挂在包着地址栏的外层会把
             // 「点地址栏」的点击冒泡到这里，光标一进去就被抢回 WebView2。
             .on_mouse_down(
@@ -418,11 +1142,15 @@ impl Render for BrowserPane {
                 let handle = cx.entity();
                 move |bounds, window, cx| {
                     let scale = window.scale_factor();
+                    // 蓝光框占位 2px，原生 WebView2 内缩 2px 让 GPUI 蓝框始终可见
+                    let inset = if is_controlling { (2. * scale).round() as i32 } else { 0 };
                     let rect: Physical = (
-                        (f32::from(bounds.origin.x) * scale).round() as i32,
-                        (f32::from(bounds.origin.y) * scale).round() as i32,
-                        (f32::from(bounds.size.width) * scale).round().max(1.) as u32,
-                        (f32::from(bounds.size.height) * scale).round().max(1.) as u32,
+                        (f32::from(bounds.origin.x) * scale).round() as i32 + inset,
+                        (f32::from(bounds.origin.y) * scale).round() as i32 + inset,
+                        ((f32::from(bounds.size.width) * scale).round() as i32 - inset * 2).max(1)
+                            as u32,
+                        ((f32::from(bounds.size.height) * scale).round() as i32 - inset * 2).max(1)
+                            as u32,
                     );
                     // 盖在子窗口上面的东西：对话框（命令面板等）+ 下拉菜单 + Dock 拖拽的落点预览
                     let covered = window.has_active_dialog(cx)
@@ -447,6 +1175,14 @@ impl Render for BrowserPane {
                         .text_color(rgb(INK_FAINT))
                         .child(text),
                 )
+            })
+            .when(show_debug_surface, |d| {
+                d.child(render_debug_browser_surface(
+                    &self.url,
+                    &self.page_title,
+                    &effective_state,
+                    &glow_shadow,
+                ))
             });
 
         div()
@@ -460,16 +1196,262 @@ impl Render for BrowserPane {
     }
 }
 
+/// 无头截图预览用的内置浏览器模拟页面 + 蓝光边框 + 顶部/底部状态气泡。
+fn render_debug_browser_surface(
+    url: &str,
+    title: &str,
+    state: &BrowserControlState,
+    glow_shadow: &[BoxShadow],
+) -> AnyElement {
+    let pill_bg = rgba(0x0F1622DD);
+    let pill_border = rgba(0x3B9BFF88);
+    let neutral_bg = rgba(0x18181CD8);
+    let neutral_border = rgba(0xFFFFFF33);
+    let controlling = state.is_controlling();
+    let takeover = state.is_takeover();
+    let heading = if title.is_empty() { "示例页面" } else { title };
+    let subtitle = if url.is_empty() { "https://example.com" } else { url };
+
+    let mock_page = v_flex()
+        .size_full()
+        .p_6()
+        .pt_12()
+        .gap_4()
+        .bg(rgb(PAPER))
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(TEXT_LEAD)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK))
+                        .child(heading.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(TEXT_SMALL)
+                        .text_color(rgb(INK_SOFT))
+                        .child(subtitle.to_string()),
+                ),
+        )
+        .child(
+            v_flex()
+                .p_4()
+                .gap_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(CARD))
+                .child(div().w(px(220.)).h(px(10.)).rounded_full().bg(rgb(SAND_ACTIVE)))
+                .child(div().w(px(300.)).h(px(8.)).rounded_full().bg(rgb(SAND)))
+                .child(div().w(px(260.)).h(px(8.)).rounded_full().bg(rgb(SAND)))
+                .child(
+                    h_flex()
+                        .pt_2()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(CORAL_DEEP))
+                                .text_color(rgb(ON_ACCENT))
+                                .text_size(TEXT_SMALL)
+                                .child("主要操作"),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(SAND))
+                                .text_color(rgb(INK_SOFT))
+                                .text_size(TEXT_SMALL)
+                                .child("次级操作"),
+                        ),
+                ),
+        );
+
+    let top_pill = if controlling {
+        Some(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .px_3p5()
+                .py_1p5()
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow(glow_shadow.to_vec())
+                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(BROWSER_GLOW)))
+                .child(
+                    div()
+                        .text_size(TEXT_SMALL)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(WHITE))
+                        .child("Agent 控制中"),
+                )
+                .into_any_element(),
+        )
+    } else if takeover {
+        Some(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .px_3p5()
+                .py_1p5()
+                .rounded_full()
+                .bg(neutral_bg)
+                .border_1()
+                .border_color(neutral_border)
+                .shadow(float_shadow())
+                .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(rgb(INK_FAINT)))
+                .child(
+                    div()
+                        .text_size(TEXT_SMALL)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(WHITE))
+                        .child("已接管"),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    let bottom_pill = if controlling {
+        Some(
+            h_flex()
+                .items_center()
+                .px_4()
+                .py_2()
+                .rounded_full()
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .shadow(glow_shadow.to_vec())
+                .child(
+                    div()
+                        .text_size(TEXT_SMALL)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(WHITE))
+                        .child("接管"),
+                )
+                .into_any_element(),
+        )
+    } else if takeover {
+        Some(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .rounded_full()
+                        .bg(rgb(BROWSER_GLOW_DEEP))
+                        .border_1()
+                        .border_color(pill_border)
+                        .shadow(float_shadow())
+                        .text_size(TEXT_SMALL)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(WHITE))
+                        .child("交还 Agent"),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_full()
+                        .bg(neutral_bg)
+                        .border_1()
+                        .border_color(neutral_border)
+                        .shadow(float_shadow())
+                        .text_size(TEXT_SMALL)
+                        .text_color(rgb(WHITE))
+                        .child("停止"),
+                )
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+
+    div()
+        .relative()
+        .size_full()
+        .child(mock_page)
+        .when(controlling, |d| {
+            let mut halo1: Hsla = rgb(BROWSER_GLOW).into();
+            halo1.a = 0.45;
+            let mut halo2: Hsla = rgb(BROWSER_GLOW).into();
+            halo2.a = 0.20;
+            let mut halo3: Hsla = rgb(BROWSER_GLOW).into();
+            halo3.a = 0.09;
+            d.child(div().absolute().inset_0().border_2().border_color(rgb(BROWSER_GLOW)))
+                .child(div().absolute().inset(px(2.)).border(px(3.)).border_color(halo1))
+                .child(div().absolute().inset(px(5.)).border(px(5.)).border_color(halo2))
+                .child(div().absolute().inset(px(10.)).border(px(6.)).border_color(halo3))
+        })
+        .when_some(top_pill, |d, pill| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(14.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pill),
+            )
+        })
+        .when_some(bottom_pill, |d, pill| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(18.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pill),
+            )
+        })
+        .into_any_element()
+}
+
 impl ChatApp {
     /// `Ctrl+Shift+B`：起一块（或聚焦已有的）浏览器 Pane（默认落右侧检视区）。
     pub(crate) fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_or_focus_browser_pane(true, window, cx);
+    }
+
+    /// Agent 操控或调试预览时确保右侧浏览器 Pane 存在并可见（不抢地址栏焦点）。
+    pub(crate) fn ensure_browser_pane_for_agent(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<BrowserPane> {
+        self.open_or_focus_browser_pane(false, window, cx)
+    }
+
+    fn open_or_focus_browser_pane(
+        &mut self,
+        focus_address: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<BrowserPane> {
         // 先确保右侧检视区处于展开状态：否则从折叠态聚焦 / 写入 Right 会藏在折叠栏里
         if !self.right_panel.open {
             self.right_panel.open = true;
             self.sync_right_dock(window, cx);
         }
         let dock = self.dock.clone();
-        if self.focus_pane_of_kind(PaneKind::Browser, window, cx) {
+        if self.focus_pane_of_kind(PaneKind::Browser, window, cx)
+            && let Some(existing) = self.browser_pane.as_ref().and_then(|p| p.upgrade())
+        {
             dock.update(cx, |dock, cx| {
                 if dock.has_dock(gpui_base::dock::DockPlacement::Right)
                     && !dock.is_dock_open(gpui_base::dock::DockPlacement::Right)
@@ -477,12 +1459,15 @@ impl ChatApp {
                     dock.toggle_dock(gpui_base::dock::DockPlacement::Right, window, cx);
                 }
             });
-            return;
+            if focus_address {
+                existing.update(cx, |pane, cx| pane.focus_address(window, cx));
+            }
+            return existing;
         }
         let app = cx.entity().downgrade();
         let pane = cx.new(|cx| BrowserPane::new(app, None, window, cx));
-        let focus_pane = pane.clone();
-        let handle = std::sync::Arc::new(super::PaneHandle::new(pane))
+        self.browser_pane = Some(pane.downgrade());
+        let handle = std::sync::Arc::new(super::PaneHandle::new(pane.clone()))
             as std::sync::Arc<dyn gpui_base::dock::PanelView>;
         dock.update(cx, |dock, cx| {
             dock.add_panel_view(handle, gpui_base::dock::DockPlacement::Right, None, window, cx);
@@ -493,8 +1478,11 @@ impl ChatApp {
                 dock.toggle_dock(gpui_base::dock::DockPlacement::Right, window, cx);
             }
         });
-        focus_pane.update(cx, |pane, cx| pane.focus_address(window, cx));
+        if focus_address {
+            pane.update(cx, |pane, cx| pane.focus_address(window, cx));
+        }
         cx.notify();
+        pane
     }
 }
 

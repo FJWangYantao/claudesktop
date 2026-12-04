@@ -539,7 +539,7 @@ fn run_steps_with_goal(
         };
         // 聊天会话：只有联网（开着时）和记忆，不带 MCP 工具、不带子任务
         let specs = if let Some(web) = inner.chat_web_of(session) {
-            tools::chat_specs(web)
+            tools::chat_specs_with_browser(web, inner.browser.is_some())
         } else {
             let loaded = inner.loaded_tools(session);
             // 延迟工具按预算挑：最近搜到 / 用过的优先，装载太多时旧工具本轮先不声明
@@ -559,7 +559,10 @@ fn run_steps_with_goal(
                         || active.iter().any(|tool| tool == name)
                 }
             };
-            let mut specs = tools::specs(mode != MODE_PLAN);
+            let mut specs = tools::specs_with_browser(
+                mode != MODE_PLAN,
+                agent.is_none() && inner.browser.is_some(),
+            );
             if agent.is_none() {
                 specs = tools::for_model_within(specs, &loaded, &active);
             } else {
@@ -969,11 +972,7 @@ fn run_steps_with_goal(
             inner.checkpoint_goal(session, flag, None, Some(true));
         }
         goal_waiting |= objective.is_some() && waiting;
-        let halt = outcome
-            .tool_calls
-            .iter()
-            .zip(&outputs)
-            .any(|(c, o)| c.function.name == tools::ASK_USER && o.stop_turn);
+        let halt = outputs.iter().any(|o| o.stop_turn);
         // 「连续失败」按步数：同一步里只要有一个调用成功就清零，全部失败（用户叫停的不算）才加一。
         // 按单个调用数会把「一步里并行试探几条路径、都不存在」误判成卡住
         if outputs.iter().any(|o| !o.stop_turn) {

@@ -508,6 +508,7 @@ pub(crate) struct AnthropicUsage {
     cache_read: u64,
     cache_write: u64,
     output: u64,
+    reasoning: u64,
 }
 
 impl AnthropicUsage {
@@ -516,11 +517,19 @@ impl AnthropicUsage {
             return;
         };
         let n = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let reasoning = usage
+            .pointer("/output_tokens_details/thinking_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                usage.pointer("/output_tokens_details/reasoning_tokens").and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
         self.seen = true;
         self.uncached = self.uncached.max(n("input_tokens"));
         self.cache_read = self.cache_read.max(n("cache_read_input_tokens"));
         self.cache_write = self.cache_write.max(n("cache_creation_input_tokens"));
         self.output = self.output.max(n("output_tokens"));
+        self.reasoning = self.reasoning.max(reasoning);
     }
 
     pub(crate) fn total(&self) -> Option<Usage> {
@@ -531,7 +540,7 @@ impl AnthropicUsage {
                 .saturating_add(self.cache_write),
             output_tokens: self.output,
             cache_read_tokens: self.cache_read,
-            reasoning_tokens: 0,
+            reasoning_tokens: self.reasoning,
         })
     }
 }
@@ -1015,6 +1024,27 @@ mod tests {
                 cache_read_tokens: 12_000,
                 output_tokens: 41,
                 reasoning_tokens: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn records_reasoning_tokens_from_output_tokens_details() {
+        let mut blocks = ToolBlocks::default();
+        let mut usage = AnthropicUsage::default();
+        for line in [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":200,"cache_creation_input_tokens":0}}}"#,
+            r#"{"type":"message_delta","usage":{"input_tokens":10,"output_tokens":1309,"cache_read_input_tokens":200,"output_tokens_details":{"thinking_tokens":340}}}"#,
+        ] {
+            parse_event(line, &mut blocks, &mut usage, &mut |_| {}).unwrap();
+        }
+        assert_eq!(
+            usage.total(),
+            Some(Usage {
+                input_tokens: 210,
+                cache_read_tokens: 200,
+                output_tokens: 1309,
+                reasoning_tokens: 340,
             })
         );
     }

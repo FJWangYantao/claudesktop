@@ -194,6 +194,9 @@ pub enum Record {
         /// 这一轮结束时上下文里的 token（输入框旁的上下文用量；内核不报告时为空）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_tokens: Option<u64>,
+        /// 分叉自父会话的历史轮次：界面重放照常显示用时与上下文，用量汇总不再重复计数
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        forked: bool,
     },
     /// 一段思考想了多久（思考收尾时记下；重放时挂到它前面最近的思考块上）
     Thought { elapsed_ms: u64 },
@@ -237,6 +240,20 @@ impl Record {
             | Self::Event { event: KernelEvent::SteerInjected { text } } => Some(text),
             _ => None,
         }
+    }
+
+    /// 这条记录会不会开启新的一轮（与桌面端 `ChatItem::starts_turn` 一一对应）。
+    pub fn starts_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::User { .. }
+                | Self::Event {
+                    event: KernelEvent::SteerInjected { .. }
+                        | KernelEvent::BackgroundResumed { .. }
+                        | KernelEvent::SubagentResumed { .. }
+                        | KernelEvent::GoalResumed { .. }
+                }
+        )
     }
 
     pub(crate) fn rewind_target(&self) -> Option<RewindTarget> {
@@ -608,6 +625,14 @@ pub fn into_effective(mut records: Vec<Record>) -> Vec<Record> {
         keep
     });
     records
+}
+
+/// 从已折算回退的有效记录里截出前 `turn_count` 轮（包含第 `turn_count` 轮的完整回复）。
+pub fn prefix_turns(records: &[Record], turn_count: usize) -> &[Record] {
+    match records.iter().enumerate().filter(|(_, r)| r.starts_turn()).nth(turn_count) {
+        Some((cut, _)) => &records[..cut],
+        None => records,
+    }
 }
 
 pub(crate) enum RewindTarget {
@@ -1089,6 +1114,7 @@ mod tests {
             output_tokens: 2,
             elapsed_ms: None,
             context_tokens: None,
+            forked: false,
         };
         let line = serde_json::to_string(&turn).unwrap();
         assert_eq!(line, r#"{"t":"turn","at_ms":5,"input_tokens":1,"output_tokens":2}"#);
@@ -1100,10 +1126,25 @@ mod tests {
             output_tokens: 2,
             elapsed_ms: Some(1500),
             context_tokens: Some(3),
+            forked: false,
         };
         let line = serde_json::to_string(&timed).unwrap();
         assert!(line.ends_with(r#""elapsed_ms":1500,"context_tokens":3}"#));
         assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), timed);
+        let forked = Record::Turn {
+            at_ms: 5,
+            model: None,
+            input_tokens: 1,
+            output_tokens: 2,
+            elapsed_ms: None,
+            context_tokens: None,
+            forked: true,
+        };
+        let line = serde_json::to_string(&forked).unwrap();
+        assert!(line.ends_with(r#""forked":true}"#));
+        assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), forked);
+        let legacy_turn = r#"{"t":"turn","at_ms":5,"input_tokens":1,"output_tokens":2}"#;
+        assert_eq!(serde_json::from_str::<Record>(legacy_turn).unwrap(), turn);
         let thought = Record::Thought { elapsed_ms: 1200 };
         let line = serde_json::to_string(&thought).unwrap();
         assert_eq!(line, r#"{"t":"thought","elapsed_ms":1200}"#);
@@ -1157,5 +1198,46 @@ mod tests {
         let plain = serde_json::to_string(&Record::user("纯文本")).unwrap();
         assert!(!plain.contains("images"));
         let _ = fs::remove_dir_all(store.dir());
+    }
+
+    #[test]
+    fn prefix_turns_slices_at_turn_boundaries() {
+        let reply = |text: &str| Record::Event {
+            event: KernelEvent::AgentMessageChunk { text: text.into() },
+        };
+        let steer =
+            |text: &str| Record::Event { event: KernelEvent::SteerInjected { text: text.into() } };
+        let bg = Record::Event {
+            event: KernelEvent::BackgroundResumed {
+                id: "bg1".into(),
+                command: "echo ok".into(),
+                exit_code: Some(0),
+                duration_secs: 1,
+                context: "bg".into(),
+            },
+        };
+        let sub = Record::Event {
+            event: KernelEvent::SubagentResumed { count: 1, context: "sub".into() },
+        };
+        let goal = Record::Event { event: KernelEvent::GoalResumed { context: "goal".into() } };
+        let records = vec![
+            Record::user("一"),
+            reply("答一"),
+            steer("插话"),
+            reply("答二"),
+            bg.clone(),
+            reply("答三"),
+            sub.clone(),
+            reply("答四"),
+            goal.clone(),
+            reply("答五"),
+        ];
+        assert!(prefix_turns(&records, 0).is_empty());
+        assert_eq!(prefix_turns(&records, 1), &records[..2]);
+        assert_eq!(prefix_turns(&records, 2), &records[..4]);
+        assert_eq!(prefix_turns(&records, 3), &records[..6]);
+        assert_eq!(prefix_turns(&records, 4), &records[..8]);
+        assert_eq!(prefix_turns(&records, 5), &records[..]);
+        assert_eq!(prefix_turns(&records, 99), &records[..]);
     }
 }

@@ -2185,6 +2185,61 @@ impl ChatApp {
             }))
     }
 
+    /// 助手消息下方的纯图标「复制」按钮：无文字，悬停提示「复制 / 已复制」，点击后短暂变成对勾。
+    fn copy_icon_action(
+        &self,
+        id: impl Into<ElementId>,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        text: impl Fn(&Session, usize) -> String + 'static,
+    ) -> Button {
+        let token = self.session().token;
+        let copied = self.copied == Some((token, idx, None));
+        let (icon, tip) =
+            if copied { (IconAll::Check, "已复制") } else { (IconAll::Copy, "复制") };
+        let pop =
+            self.copied_at.filter(|_| copied).and_then(|t| motion::enter(t.elapsed(), window, cx));
+        Self::message_icon_action(id, icon, cx)
+            .tooltip(tip)
+            .when_some(pop, |b, (opacity, _)| b.opacity(opacity))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let Some(session) = this.index_of_token(token).map(|i| &this.sessions[i]) else {
+                    return;
+                };
+                let content = text(session, idx);
+                this.copy_to_clipboard_for(token, idx, None, content, cx);
+            }))
+    }
+
+    /// 助手消息下方的纯图标「分叉」按钮：从这一轮回复处开出新会话继续聊。
+    fn fork_icon_action(
+        &self,
+        id: impl Into<ElementId>,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Button> {
+        let s = self.session();
+        if self.side_chat_render || s.ephemeral || s.is_agent_managed() {
+            return None;
+        }
+        let token = s.token;
+        let button = Self::message_icon_action(id, IconAll::GitFork, cx);
+        if s.kernel.is_demo() {
+            Some(button.disabled(true).tooltip("演示会话无法分叉"))
+        } else if s.meta.is_none() {
+            Some(button.disabled(true).tooltip("未保存的会话无法分叉"))
+        } else if s.kernel != KernelChoice::Builtin {
+            Some(button.disabled(true).tooltip("当前内核不支持分叉会话"))
+        } else if s.kernel_rewinding {
+            Some(button.disabled(true).tooltip("正在回退，稍等再分叉"))
+        } else {
+            Some(button.tooltip("从这里分叉").on_click(cx.listener(move |this, _, window, cx| {
+                this.fork_session_at(token, idx, window, cx);
+            })))
+        }
+    }
+
     /// 写剪贴板并记下「刚复制的是哪条（哪个代码块）」，1.5 秒后自动清掉对勾。
     pub(crate) fn copy_to_clipboard(
         &mut self,
@@ -2193,8 +2248,19 @@ impl ChatApp {
         text: String,
         cx: &mut Context<Self>,
     ) {
+        self.copy_to_clipboard_for(self.session().token, idx, block, text, cx);
+    }
+
+    fn copy_to_clipboard_for(
+        &mut self,
+        token: u64,
+        idx: usize,
+        block: Option<usize>,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        let key = (self.session().token, idx, block);
+        let key = (token, idx, block);
         self.copied = Some(key);
         self.copied_at = Some(Instant::now());
         cx.notify();
@@ -2570,7 +2636,7 @@ impl ChatApp {
         if !last || !s.is_turn_end(idx) {
             return body;
         }
-        // 一轮回复的末尾挂「复制」和这一轮的用时 / 用量：最后一轮常显，
+        // 一轮回复的末尾挂纯图标「复制 / 分叉」和这一轮的用时 / 用量：最后一轮常显，
         // 更早的悬停才淡入（只改透明度，不挤布局）
         let latest = !s.transcript[idx + 1..].iter().any(ChatItem::starts_turn);
         let hovered = !self.message_hover_suppressed() && self.hovered_msg == Some(idx);
@@ -2581,14 +2647,21 @@ impl ChatApp {
         let meta_tip = summary.and_then(|t| super::status::turn_meta_tooltip(&t.usage));
         let files = s.turn_files(idx);
         let has_files = !files.is_empty();
+        let icon_actions =
+            div()
+                .h_flex()
+                .items_center()
+                .gap_1()
+                .child(self.copy_icon_action(("copy-agent", key), idx, window, cx, |s, idx| {
+                    s.turn_text(idx)
+                }))
+                .children(self.fork_icon_action(("fork-agent", key), idx, cx));
         let actions = div()
             .h_flex()
             .items_center()
             .gap_2()
             .pt_1()
-            .child(
-                self.copy_action(("copy-agent", key), idx, window, cx, |s, idx| s.turn_text(idx)),
-            )
+            .child(icon_actions)
             .children(meta.map(|m| {
                 // 和运行中的状态行同一套数字字形，一轮结束换过来时不变样
                 let cell = div()

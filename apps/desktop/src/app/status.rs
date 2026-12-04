@@ -444,7 +444,10 @@ fn working_label(s: &Session) -> Cow<'static, str> {
         Some("fetch") => "正在访问网页".into(),
         Some("task") => "正在执行子任务".into(),
         Some(_) => "正在处理".into(),
-        None if s.is_streaming_thinking() => "正在思考".into(),
+        None if s.is_streaming_thinking() => s
+            .live_thinking_summary()
+            .map(|title| Cow::Owned(title.to_owned()))
+            .unwrap_or_else(|| "正在思考".into()),
         None => "正在处理".into(),
     }
 }
@@ -594,6 +597,55 @@ mod tests {
             std::path::PathBuf::from("."),
         );
         assert_eq!(working_label(&idle), "正在处理");
+    }
+
+    #[core::prelude::v1::test]
+    fn working_label_uses_gpt_thinking_summary() {
+        let mut s =
+            Session::new(1, crate::settings::KernelChoice::Builtin, std::path::PathBuf::from("."));
+        s.model_label = "codex/gpt-6.1-sol".into();
+        s.transcript.push(ChatItem::Thinking {
+            text: "**Inspecting authorization**".into(),
+            streaming: true,
+            open: false,
+            started: None,
+            elapsed_ms: None,
+        });
+        assert_eq!(working_label(&s), "Inspecting authorization");
+
+        // 多条摘要取最新一条；半截未闭合标题不覆盖上一条
+        if let Some(ChatItem::Thinking { text, .. }) = s.transcript.last_mut() {
+            *text = "**First**\n\n**Second**".into();
+        }
+        assert_eq!(working_label(&s), "Second");
+
+        if let Some(ChatItem::Thinking { text, .. }) = s.transcript.last_mut() {
+            *text = "**First**\n\n**Second half".into();
+        }
+        assert_eq!(working_label(&s), "First");
+
+        if let Some(ChatItem::Thinking { text, .. }) = s.transcript.last_mut() {
+            *text = "**First half".into();
+        }
+        assert_eq!(working_label(&s), "正在思考");
+
+        // 非 GPT 模型保留「正在思考」
+        s.model_label = "workbuddy-vps/cn:deepseek-v4.1-flash".into();
+        if let Some(ChatItem::Thinking { text, .. }) = s.transcript.last_mut() {
+            *text = "**Inspecting**".into();
+        }
+        assert_eq!(working_label(&s), "正在思考");
+
+        // 编排执行模型为 GPT 时同样切到摘要
+        s.model_label = "claude-opus-5-5".into();
+        s.builtin_executor = Some(crate::settings::OrchestratorModel {
+            profile: 0,
+            model: "codex/gpt-6.1-sol".into(),
+        });
+        if let Some(ChatItem::Thinking { text, .. }) = s.transcript.last_mut() {
+            *text = "**Planning**".into();
+        }
+        assert_eq!(working_label(&s), "Planning");
     }
 
     #[core::prelude::v1::test]

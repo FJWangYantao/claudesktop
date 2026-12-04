@@ -3,6 +3,7 @@
 
 mod bgtasks_view;
 pub(crate) mod body_cache;
+pub(crate) mod browser_bridge;
 mod catalog_view;
 mod chat;
 mod chrome;
@@ -403,6 +404,10 @@ pub struct ChatApp {
     control_waiter_seq: u64,
     /// 控制接口启动失败的原因（设置页那一行显示）
     control_error: Option<String>,
+    /// 内置浏览器桥接（连接内核工作线程与右侧 `BrowserPane`）
+    pub(crate) browser_bridge: Arc<browser_bridge::DesktopBrowserBridge>,
+    /// 当前打开的内置浏览器 Pane（如果存在）
+    pub(crate) browser_pane: Option<WeakEntity<pane::browser_pane::BrowserPane>>,
 }
 
 /// 一种内核的运行状态。
@@ -487,6 +492,60 @@ fn copy_image(store: &SessionStore, id: &str, path: &Path) -> Option<String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
     let copied = store.save_image(id, ext, &bytes).ok()?;
     Some(copied.to_string_lossy().into_owned())
+}
+
+fn fork_title(title: &str) -> String {
+    let base = title.trim_end_matches("（分支）");
+    format!("{base}（分支）")
+}
+
+/// 分叉会话时保留对话、工具、思考、权限 / 提问应答、轮次统计与已加载工具清单；
+/// 文件改动 / 检查点 / 回退与目标进度不抄，避免新会话继承父会话的回退点或误入目标恢复。
+fn fork_copyable(record: &Record) -> bool {
+    match record {
+        Record::User { .. }
+        | Record::PermissionResolved { .. }
+        | Record::QuestionAnswered { .. }
+        | Record::Turn { .. }
+        | Record::Thought { .. }
+        | Record::ToolLoadout { .. } => true,
+        Record::Event { event } => !matches!(
+            event,
+            KernelEvent::GoalChanged { .. } | KernelEvent::GoalEvidenceUpdated { .. }
+        ),
+        Record::FileChanged { .. } | Record::Rewind { .. } | Record::RewindMessage { .. } => false,
+    }
+}
+
+fn transform_fork_record(
+    record: Record,
+    mut copy_attachment: impl FnMut(&str) -> Option<String>,
+) -> Record {
+    match record {
+        Record::User { text, images, sent } => Record::User {
+            text,
+            images: images.iter().filter_map(|p| copy_attachment(p)).collect(),
+            sent,
+        },
+        Record::Turn {
+            at_ms,
+            model,
+            input_tokens,
+            output_tokens,
+            elapsed_ms,
+            context_tokens,
+            ..
+        } => Record::Turn {
+            at_ms,
+            model,
+            input_tokens,
+            output_tokens,
+            elapsed_ms,
+            context_tokens,
+            forked: true,
+        },
+        other => other,
+    }
 }
 
 impl ChatApp {
@@ -673,6 +732,23 @@ impl ChatApp {
                     })
                     .await;
                     batch_started = None;
+                }
+            }
+        })
+        .detach();
+
+        let (browser_tx, mut browser_rx) =
+            futures::channel::mpsc::unbounded::<browser_bridge::BridgeUiEvent>();
+        let browser_bridge = Arc::new(browser_bridge::DesktopBrowserBridge::new(browser_tx));
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(ev) = browser_rx.next().await {
+                if this
+                    .update_in(cx, |app, window, cx| {
+                        app.on_browser_bridge_event(ev, window, cx);
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
         })
@@ -938,6 +1014,8 @@ impl ChatApp {
             control_waiters: Vec::new(),
             control_waiter_seq: 0,
             control_error: None,
+            browser_bridge,
+            browser_pane: None,
         };
         // 内容区缓存的失效规则：`ChatApp` 有任何变化都让它重画（只动输入区的走 `refresh_composer`）
         cx.observe_self(|this: &mut ChatApp, cx| {
@@ -1069,6 +1147,7 @@ impl ChatApp {
                 KernelChoice::Builtin => {
                     match self.settings.builtin_config(self.cwd.clone()).and_then(|mut config| {
                         config.plugins = plugins;
+                        config.browser = Some(self.browser_bridge.clone());
                         #[cfg(feature = "headless-screenshot")]
                         if std::env::var_os("CLAUDESKTOP_HIBERNATE_BENCH").is_some() {
                             config.session_titles = false;
@@ -1734,6 +1813,197 @@ impl ChatApp {
         self.active = idx;
         self.remember_space(Space::Code);
         self.suggestion.clear();
+        cx.notify();
+    }
+
+    /// 从第 `item_idx` 条助手回复处分叉：复制前 N 轮有效日志到新会话并切过去继续聊。
+    pub(crate) fn fork_session_at(
+        &mut self,
+        token: u64,
+        item_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src) = self.index_of_token(token) else { return };
+        if self.refuse_managed(src, cx) {
+            return;
+        }
+        {
+            let s = &self.sessions[src];
+            if s.ephemeral || s.kernel.is_demo() {
+                return;
+            }
+            if s.kernel_rewinding {
+                self.toast(Notification::warning("正在回退，稍等再分叉"), cx);
+                return;
+            }
+            if s.kernel != KernelChoice::Builtin {
+                self.toast(Notification::warning("当前内核不支持分叉会话"), cx);
+                return;
+            }
+            if !s.history_loaded {
+                self.toast(Notification::warning("这段对话还在读取，稍等再分叉"), cx);
+                return;
+            }
+        }
+        let Some(store) = self.store.clone() else {
+            self.toast(Notification::warning("数据目录不可用，无法分叉会话"), cx);
+            return;
+        };
+        let Some(records) = self.effective_records(src) else {
+            self.toast(Notification::warning("这个会话没有保存记录，无法分叉"), cx);
+            return;
+        };
+        let (turn_count, last_user_text) = {
+            let s = &self.sessions[src];
+            if item_idx >= s.transcript.len() {
+                return;
+            }
+            let prefix_items = &s.transcript[..=item_idx];
+            let count = prefix_items.iter().filter(|item| item.starts_turn()).count();
+            let last_user =
+                prefix_items.iter().rfind(|item| item.starts_turn()).and_then(|item| match item {
+                    ChatItem::User { text, .. } => Some(text.to_string()),
+                    _ => None,
+                });
+            (count, last_user)
+        };
+        if turn_count == 0 {
+            self.toast(Notification::warning("这条回复前没有用户消息，无法分叉"), cx);
+            return;
+        }
+        if let Some(expected_text) = last_user_text {
+            let logged = records
+                .iter()
+                .filter(|r| r.starts_turn())
+                .nth(turn_count - 1)
+                .and_then(Record::user_message);
+            if logged != Some(expected_text.as_str()) {
+                self.toast(Notification::warning("对话和保存的记录对不上，无法分叉"), cx);
+                return;
+            }
+        }
+
+        let prefix = claudesktop_core::prefix_turns(&records, turn_count);
+        let (
+            title,
+            cwd,
+            kind,
+            task,
+            web,
+            mode,
+            agent_cmd,
+            model_label,
+            pending_model,
+            thinking,
+            pending_thinking,
+            git_branch,
+            git_detached,
+            same_cwd,
+        ) = {
+            let s = &self.sessions[src];
+            let cwd = s.group_dir().to_path_buf();
+            let same_cwd = cwd == s.cwd;
+            let kind = s.kind;
+            let mode = (kind == SessionKind::Code)
+                .then(|| {
+                    s.mode_id()
+                        .map(str::to_owned)
+                        .or_else(|| s.meta.as_ref().and_then(|m| m.mode.clone()))
+                })
+                .flatten();
+            let agent_cmd = s
+                .meta
+                .as_ref()
+                .map(|m| m.agent.clone())
+                .filter(|a| a.starts_with("builtin:"))
+                .or_else(|| self.slot(&s.kernel_key).map(|slot| slot.agent_cmd.clone()))
+                .unwrap_or_default();
+            (
+                fork_title(s.title.as_ref()),
+                cwd,
+                kind,
+                s.task,
+                (kind == SessionKind::Chat).then_some(s.web),
+                mode,
+                agent_cmd,
+                s.model_label.clone(),
+                s.pending_model.clone(),
+                s.thinking,
+                s.pending_thinking,
+                s.git_branch.clone(),
+                s.git_detached,
+                same_cwd,
+            )
+        };
+
+        let mut forked_records = Vec::new();
+        let created =
+            store.create(&title, cwd.clone(), &agent_cmd).and_then(|(mut meta, mut log)| {
+                let new_id = meta.id.clone();
+                let write_result = (|| -> std::io::Result<()> {
+                    meta.kind = kind;
+                    meta.task = task;
+                    meta.web = web;
+                    meta.mode = mode.clone();
+                    meta.worktree = None;
+                    meta.origin = None;
+                    store.save_meta(&meta)?;
+                    for record in prefix.iter().filter(|r| fork_copyable(r)).cloned() {
+                        let record = transform_fork_record(record, |p| {
+                            copy_image(&store, &meta.id, Path::new(p))
+                        });
+                        log.append(record.clone())?;
+                        forked_records.push(record);
+                    }
+                    log.flush()?;
+                    Ok(())
+                })();
+                if let Err(err) = write_result {
+                    drop(log);
+                    let _ = store.delete(&new_id);
+                    return Err(err);
+                }
+                Ok(meta)
+            });
+        let meta = match created {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.toast(Notification::error(format!("分叉会话失败：{err}")), cx);
+                return;
+            }
+        };
+
+        let new_token = self.next_token;
+        self.next_token += 1;
+        let mut forked = Session::from_records(new_token, meta, forked_records, &self.settings);
+        forked.renamed = true;
+        if forked.model_label == UNKNOWN_MODEL && model_label != UNKNOWN_MODEL {
+            forked.model_label = model_label;
+        }
+        forked.pending_model = pending_model;
+        if thinking.is_some() {
+            forked.thinking = thinking;
+            forked.pending_thinking = Some(thinking);
+        } else if pending_thinking.is_some() {
+            forked.pending_thinking = pending_thinking;
+        }
+        if same_cwd {
+            forked.git_branch = git_branch;
+            forked.git_detached = git_detached;
+        }
+        forked.follow_tail();
+        self.sessions.push(forked);
+        let new_idx = self.sessions.len() - 1;
+
+        if self.chat_pane_of_token(token, cx).is_some() {
+            self.focus_chat(token, window, cx);
+        }
+        self.activate_session(new_idx, cx);
+        self.sync_focus_to_active(window, cx);
+        self.sync_sidebar(cx);
+        self.focus_input(window, cx);
+        self.toast(Notification::success("已分叉到新会话"), cx);
         cx.notify();
     }
 
@@ -2780,6 +3050,7 @@ impl ChatApp {
                 output_tokens: 80 * 800,
                 elapsed_ms: Some(80),
                 context_tokens: Some(80 * 800),
+                forked: false,
             });
             if let Err(err) = store.save_meta(&meta) {
                 eprintln!("[stress] 写元信息失败: {err}");
@@ -4810,6 +5081,117 @@ impl ChatApp {
         Some(pending_steers)
     }
 
+    pub(crate) fn register_browser_pane(
+        &mut self,
+        pane: WeakEntity<pane::browser_pane::BrowserPane>,
+    ) {
+        self.browser_pane = Some(pane);
+    }
+
+    fn on_browser_bridge_event(
+        &mut self,
+        ev: browser_bridge::BridgeUiEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use browser_bridge::BridgeUiEvent;
+        use claudesktop_core::browser::BrowserControlState;
+
+        match ev {
+            BridgeUiEvent::Execute { req_id, session, action_label, cmd } => {
+                let pane = self.ensure_browser_pane_for_agent(window, cx);
+                let state = BrowserControlState::AgentControlling { session, action: action_label };
+                pane.update(cx, |pane, cx| {
+                    pane.set_control_state(state, cx);
+                    pane.enqueue_command(req_id, cmd, window, cx);
+                });
+            }
+            BridgeUiEvent::ControlChanged { state } => {
+                if let Some(pane) = self.browser_pane.as_ref().and_then(|p| p.upgrade()) {
+                    pane.update(cx, |pane, cx| pane.set_control_state(state, cx));
+                }
+            }
+            BridgeUiEvent::CancelCommand { req_id } => {
+                if let Some(pane) = self.browser_pane.as_ref().and_then(|p| p.upgrade()) {
+                    pane.update(cx, |pane, _| pane.cancel_pending_command(req_id));
+                }
+            }
+        }
+    }
+
+    /// 用户点击「接管」：立即切换状态、打断进行中/步间的浏览器操作并解除页面遮罩。
+    pub(crate) fn browser_takeover(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.browser_bridge.user_takeover() {
+            let state = claudesktop_core::browser::BrowserControlState::UserTakeover {
+                session: session_id,
+            };
+            if let Some(pane) = self.browser_pane.as_ref().and_then(|p| p.upgrade()) {
+                pane.update(cx, |pane, cx| pane.set_control_state(state, cx));
+            }
+        }
+    }
+
+    /// 用户点击「交还 Agent」：唤醒等待中的浏览器工具并恢复控制权。
+    pub(crate) fn browser_handback(&mut self, url: String, title: String, cx: &mut Context<Self>) {
+        if self.browser_bridge.user_handback(url, title) {
+            let state = self.browser_bridge.control_state();
+            if let Some(pane) = self.browser_pane.as_ref().and_then(|p| p.upgrade()) {
+                pane.update(cx, |pane, cx| pane.set_control_state(state, cx));
+            }
+        }
+    }
+
+    /// 用户在接管或控制态点击「停止」：释放浏览器控制并取消对应内核轮次。
+    pub(crate) fn browser_stop_takeover(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.browser_bridge.user_stop_takeover() {
+            if let Some(pane) = self.browser_pane.as_ref().and_then(|p| p.upgrade()) {
+                pane.update(cx, |pane, cx| {
+                    pane.set_control_state(
+                        claudesktop_core::browser::BrowserControlState::Idle,
+                        cx,
+                    );
+                });
+            }
+            if let Some(idx) =
+                self.sessions.iter().position(|s| s.acp_id.as_deref() == Some(session_id.as_str()))
+            {
+                self.stop_session_at(idx, cx);
+            } else if let Some(kernel) = self.kernel_by_key(&KernelChoice::Builtin.key()) {
+                let _ = kernel.cancel(&session_id);
+            }
+        }
+    }
+
+    /// 调试钩子：CLAUDESKTOP_OPEN=browser-agent | browser-takeover
+    #[cfg(feature = "headless-screenshot")]
+    pub(crate) fn debug_browser_preview(
+        &mut self,
+        mode: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use claudesktop_core::browser::BrowserControlState;
+
+        let state = if mode == "browser-takeover" {
+            BrowserControlState::UserTakeover { session: "preview".into() }
+        } else {
+            BrowserControlState::AgentControlling {
+                session: "preview".into(),
+                action: "正在浏览文档并填充表单".into(),
+            }
+        };
+        let pane = self.ensure_browser_pane_for_agent(window, cx);
+        pane.update(cx, |pane, cx| {
+            pane.set_debug_preview(
+                "https://docs.anthropic.com/en/docs/build-with-claude/computer-use".into(),
+                "Browser use — Anthropic Docs".into(),
+                state,
+                window,
+                cx,
+            );
+        });
+    }
+
     /// 内核把一次 `task` 调用升格成一等子会话：界面跟着建一个只读 Session，
     /// 侧栏挂在父会话行下面，不抢焦点。日志照常落盘，重开应用还能回看。
     fn add_managed_child(
@@ -5085,6 +5467,22 @@ impl ChatApp {
                 }
             }
             KernelEvent::McpStatus { servers } => slot.mcp = servers,
+            KernelEvent::PluginsChanged { enable, disable } => {
+                if !enable.is_empty() || !disable.is_empty() {
+                    self.save_ui_pref(
+                        move |s| {
+                            s.plugins_enabled.retain(|n| !disable.contains(n));
+                            for name in &enable {
+                                if !s.plugins_enabled.contains(name) {
+                                    s.plugins_enabled.push(name.clone());
+                                }
+                            }
+                        },
+                        cx,
+                    );
+                }
+                self.rescan_plugins(cx);
+            }
             KernelEvent::MemorySuggested { candidates } => {
                 // 只进设置页顶部的待确认区，不进对话流（误记的代价比漏记大）。
                 // 来源会话用事件自己的 sessionId；第几轮按对话里的用户消息数算（和内核的轮次对齐）
@@ -5288,12 +5686,18 @@ impl ChatApp {
                         }
                     }
                     // 思考 chunk 不按 50ms 流式重画：整块攒好才会跳出（见 sync_live_think），
-                    // 只在刚开始思考时立刻通知一次，之后交给 1 秒定时器推进
+                    // 只在刚开始思考或 GPT 摘要标题变化时立刻通知一次，其余交给 1 秒定时器推进
                     let was_thinking = self.sessions[idx].is_streaming_thinking();
+                    let before_summary =
+                        self.sessions[idx].live_thinking_summary().map(str::to_owned);
                     let prompt = self.sessions[idx].apply_event(event.clone(), kernel.as_ref());
                     let thinking_started = matches!(event, KernelEvent::AgentThoughtChunk { .. })
                         && !was_thinking
                         && self.sessions[idx].is_streaming_thinking();
+                    let thinking_summary_changed =
+                        matches!(event, KernelEvent::AgentThoughtChunk { .. })
+                            && before_summary.as_deref()
+                                != self.sessions[idx].live_thinking_summary();
                     if idx == self.active
                         && matches!(event, KernelEvent::AvailableCommandsChanged { .. })
                     {
@@ -5398,11 +5802,14 @@ impl ChatApp {
                             && self.sessions[idx]
                                 .is_tool_output_visible(id, self.settings.view_mode))
                     });
-                    skip_notify = is_chunk && !self.sessions[idx].take_stream_dirty()
+                    let thought_update = thinking_started || thinking_summary_changed;
+                    skip_notify = (is_chunk
+                        && !self.sessions[idx].take_stream_dirty()
+                        && !thought_update)
                         || hidden_progress
-                        // 思考只进缓冲不重画（除了刚创建那一下）
+                        // 思考只进缓冲不重画（刚创建或 GPT 摘要标题变化时立即刷新）
                         || (matches!(event, KernelEvent::AgentThoughtChunk { .. })
-                            && !thinking_started);
+                            && !thought_update);
                 }
             }
         }
@@ -5578,6 +5985,7 @@ impl ChatApp {
                 output_tokens,
                 elapsed_ms: summary.elapsed_ms,
                 context_tokens,
+                forked: false,
             },
         );
         let s = &self.sessions[idx];
@@ -5888,6 +6296,111 @@ mod copy_tests {
             files: 0,
             prompt: "x".into(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::*;
+
+    fn meta(id: &str) -> SessionMeta {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": "原会话",
+            "cwd": ".",
+            "agent": "builtin:http://x/v1#sonnet",
+            "created_ms": 1,
+            "updated_ms": 1,
+            "kind": "code",
+        }))
+        .unwrap()
+    }
+
+    #[core::prelude::v1::test]
+    fn fork_title_avoids_stacking_suffix() {
+        assert_eq!(fork_title("修 bug"), "修 bug（分支）");
+        assert_eq!(fork_title("修 bug（分支）"), "修 bug（分支）");
+    }
+
+    #[core::prelude::v1::test]
+    fn fork_copyable_drops_checkpoints_rewinds_and_goals() {
+        assert!(fork_copyable(&Record::user("你好")));
+        assert!(fork_copyable(&Record::ToolLoadout { names: vec!["bash".into()] }));
+        assert!(fork_copyable(&Record::Turn {
+            at_ms: 10,
+            model: Some("sonnet".into()),
+            input_tokens: 100,
+            output_tokens: 20,
+            elapsed_ms: Some(2000),
+            context_tokens: Some(120),
+            forked: false,
+        }));
+        assert!(!fork_copyable(&Record::FileChanged {
+            path: "a.rs".into(),
+            before: None,
+            after: None,
+            reverted: None,
+        }));
+        assert!(!fork_copyable(&Record::RewindMessage {
+            turn: 0,
+            conversation: true,
+            files: 0,
+            prompt: "x".into(),
+        }));
+        assert!(!fork_copyable(&Record::Event { event: KernelEvent::GoalChanged { goal: None } }));
+        assert!(!fork_copyable(&Record::Event {
+            event: KernelEvent::GoalEvidenceUpdated {
+                goal_id: "g".into(),
+                evidence: serde_json::json!({}),
+            },
+        }));
+    }
+
+    #[core::prelude::v1::test]
+    fn fork_prefix_preserves_selected_turn_for_ui_and_llm_history() {
+        let records = vec![
+            Record::user("第一问"),
+            Record::Event { event: KernelEvent::AgentMessageChunk { text: "第一答".into() } },
+            Record::Event { event: KernelEvent::TurnEnded { stop_reason: "end_turn".into() } },
+            Record::Turn {
+                at_ms: 10,
+                model: Some("sonnet".into()),
+                input_tokens: 100,
+                output_tokens: 20,
+                elapsed_ms: Some(1500),
+                context_tokens: Some(120),
+                forked: false,
+            },
+            Record::user("第二问"),
+            Record::Event { event: KernelEvent::AgentMessageChunk { text: "第二答".into() } },
+            Record::Event { event: KernelEvent::TurnEnded { stop_reason: "end_turn".into() } },
+            Record::Turn {
+                at_ms: 20,
+                model: Some("opus".into()),
+                input_tokens: 200,
+                output_tokens: 40,
+                elapsed_ms: Some(2500),
+                context_tokens: Some(360),
+                forked: false,
+            },
+        ];
+        let prefix = claudesktop_core::prefix_turns(&records, 1);
+        let forked_records: Vec<Record> = prefix
+            .iter()
+            .filter(|r| fork_copyable(r))
+            .cloned()
+            .map(|r| transform_fork_record(r, |p| Some(p.to_string())))
+            .collect();
+
+        let session =
+            Session::from_records(1, meta("forked"), forked_records.clone(), &Default::default());
+        assert_eq!(session.transcript.len(), 2);
+        assert_eq!(session.turn_text(1), "第一答");
+        assert_eq!(session.model_label.as_ref(), "sonnet");
+        assert_eq!(session.context_tokens, 120);
+        let summary = session.turn_summary(1).expect("第一轮应保留统计");
+        assert_eq!(summary.elapsed_ms, Some(1500));
+        assert!(matches!(forked_records.last(), Some(Record::Turn { forked: true, .. })));
     }
 }
 
