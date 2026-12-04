@@ -1021,6 +1021,11 @@ pub(crate) fn path_protection(path: &Path, data_dir: Option<&Path>) -> PathProte
             if rel.len() == 1 && rel[0] == "mcp.json" {
                 return PathProtection::Confirm;
             }
+            // 子 agent / 会话的 worktree 就是它的工作目录：当普通路径处理，
+            // 里面的 `.git`、`.env*` 等已由上面的通用规则拦住
+            if rel.len() >= 3 && rel[0] == "worktrees" && !rel[1].starts_with('.') {
+                return PathProtection::None;
+            }
             if rel.first().map(String::as_str) == Some("plugins") {
                 if escapes_plugins_symlink(&path, dir) {
                     return PathProtection::HardBlock;
@@ -1033,7 +1038,15 @@ pub(crate) fn path_protection(path: &Path, data_dir: Option<&Path>) -> PathProte
                 }
                 return PathProtection::Confirm;
             }
-            return PathProtection::HardBlock;
+            // 数据目录根下的文件（settings.json、permissions.json、各类 key）和 mcp-auth/ 是信任根：
+            // 永远硬熔断；其余子目录（sessions/、cache/ …）降成确认卡
+            let secret_dir = rel
+                .first()
+                .is_some_and(|f| APP_SECRET_DIRS.iter().any(|d| d.eq_ignore_ascii_case(f)));
+            if rel.len() <= 1 || secret_dir {
+                return PathProtection::HardBlock;
+            }
+            return PathProtection::Confirm;
         }
     }
     if path

@@ -2038,6 +2038,42 @@ mod tests {
             path_protection(&cwd.join(".claudesktop/settings.json"), Some(&data)),
             PathProtection::HardBlock
         );
+
+        // 4) worktrees/<名字>/** 是子 agent / 会话的工作目录：当普通路径处理，
+        //    但里面的 .git、.env* 照样硬熔断
+        assert_eq!(
+            path_protection(&data.join("worktrees/subagent-1/web/src/world.js"), Some(&data)),
+            PathProtection::None
+        );
+        assert_eq!(
+            path_protection(&upper.join("WORKTREES/subagent-1/.tmp/dis.py"), Some(&data)),
+            PathProtection::None
+        );
+        assert_eq!(
+            path_protection(&data.join("worktrees/subagent-1/.git/config"), Some(&data)),
+            PathProtection::HardBlock
+        );
+        assert_eq!(
+            path_protection(&data.join("worktrees/subagent-1/.env"), Some(&data)),
+            PathProtection::HardBlock
+        );
+        // 5) 数据目录其余子目录降成确认卡；mcp-auth/ 与根下文件仍硬熔断
+        assert_eq!(
+            path_protection(&data.join("sessions/abc.jsonl"), Some(&data)),
+            PathProtection::Confirm
+        );
+        assert_eq!(
+            path_protection(&data.join("worktrees/stray.txt"), Some(&data)),
+            PathProtection::Confirm
+        );
+        assert_eq!(
+            path_protection(&data.join("mcp-auth/server/token.json"), Some(&data)),
+            PathProtection::HardBlock
+        );
+        assert_eq!(
+            path_protection(&data.join("brave_key"), Some(&data)),
+            PathProtection::HardBlock
+        );
     }
 
     #[test]

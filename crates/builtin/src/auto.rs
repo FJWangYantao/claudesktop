@@ -210,7 +210,7 @@ pub fn system_prompt(environment: &str) -> String {
          - Creating or editing declarative plugin content (`skills/`, `commands/`, `agents/`, or a \
            hook-free/MCP-free local plugin scaffold via `plugin_manage` / `write_file` / `edit_file` \
            / copy commands) inside claudesktop's `plugins/` directory when the user asked to \
-           create, update, or sync a plugin, skill, command, or agent\n\\
+           create, update, or sync a plugin, skill, command, or agent\n\
          - Running builds, tests, formatters, linters and the project's own scripts\n\
          - Installing dependencies already declared in the project's manifest or lock file\n\
          - `git` operations that only add history in the current repository (add, commit, branch, \
