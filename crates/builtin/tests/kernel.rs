@@ -5162,6 +5162,132 @@ fn empty_output_limit_reduces_effort_once_and_preserves_the_session_setting() {
     h.kernel.shutdown();
 }
 
+fn invalid_tool_call_reply(text: &str) -> Reply {
+    Reply::Sse {
+        lines: vec![delta("content", text), finish("tool_calls"), "data: [DONE]".into()],
+        gap_ms: 0,
+    }
+}
+
+#[test]
+fn invalid_empty_tool_calls_retries_once_and_runs_recovered_tool() {
+    let dir = workdir("invalid-tool-retry");
+    std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+    let (base, bodies) = serve(vec![
+        invalid_tool_call_reply("{\"status\":\"need_tool\",\"calls\":[{\"name\":\"read_file\"}]}"),
+        tool_calls(&[("r1", "read_file", serde_json::json!({ "path": "note.txt" }))]),
+        happy_stream("已恢复执行"),
+    ]);
+    let h = Harness::with_cwd(base, dir.clone());
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("读文件")).unwrap();
+    h.wait(
+        "turn end",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "end_turn"),
+    );
+
+    assert_eq!(bodies.lock().unwrap().len(), 3);
+    let first = body(&bodies, 0);
+    let retry = body(&bodies, 1);
+    let after = body(&bodies, 2);
+    assert_eq!(system_text(&retry), system_text(&first));
+    assert_eq!(
+        retry["messages"].as_array().unwrap().len(),
+        first["messages"].as_array().unwrap().len()
+    );
+    let first_last =
+        first["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let retry_last =
+        retry["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let after_last =
+        after["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(!first_last.contains("<tool-call-retry>"));
+    assert!(retry_last.contains("<tool-call-retry>"));
+    assert!(!after_last.contains("<tool-call-retry>"));
+    assert_eq!(
+        h.count(|e| matches!(e, KernelEvent::Notice(msg) if msg.contains("无效的工具调用"))),
+        1
+    );
+    assert_eq!(h.tool_status("r1").as_deref(), Some("completed"));
+    h.kernel.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_empty_tool_calls_stops_after_single_retry_and_reports_invalid_tool_calls() {
+    let (base, bodies) = serve(vec![
+        invalid_tool_call_reply("{\"status\":\"need_tool\"}"),
+        invalid_tool_call_reply("{\"status\":\"need_tool\"}"),
+    ]);
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查一下")).unwrap();
+    h.wait(
+        "invalid tool calls end",
+        |e| matches!(e, KernelEvent::TurnEnded { stop_reason } if stop_reason == "invalid_tool_calls"),
+    );
+
+    assert_eq!(bodies.lock().unwrap().len(), 2);
+    assert_eq!(
+        h.count(|e| matches!(e, KernelEvent::Notice(msg) if msg.contains("无效的工具调用"))),
+        1
+    );
+    h.kernel.shutdown();
+}
+
+#[test]
+fn subagent_invalid_empty_tool_calls_retries_once_and_recovers() {
+    let (base, arrivals) = serve_routed(
+        vec![dispatch_task("task-invalid"), happy_stream("已派出"), happy_stream("收到报告")],
+        vec![
+            quiet_tool_call("read-first", "read_file", serde_json::json!({"path":"absent.txt"})),
+            invalid_tool_call_reply("{\"status\":\"need_tool\"}"),
+            happy_stream("重试后完成"),
+        ],
+    );
+    let h = Harness::new(base);
+    let sid = h.start();
+    h.kernel.send_prompt(&sid, UserPrompt::text("查样本")).unwrap();
+    h.resume_subagents_until_end(&sid, 1);
+
+    let requests = child_requests(&arrivals);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        h.count(|e| matches!(e, KernelEvent::ToolCallStarted { id, .. } if id == "read-first")),
+        1
+    );
+    let original_tool = task_result(&requests[1], "read-first");
+    let retried_tool = task_result(&requests[2], "read-first");
+    assert!(retried_tool.starts_with(&original_tool));
+    assert!(retried_tool.contains("<tool-call-retry>"));
+    let data = resume_data(&last_main_request(&arrivals));
+    assert_eq!(data["results"][0]["report"], "重试后完成");
+    h.kernel.shutdown();
+}
+
+#[test]
+fn goal_invalid_empty_tool_calls_fails_after_single_retry_without_review() {
+    let (base, requests) = serve(vec![
+        happy_stream("先调用工具检查"),
+        invalid_tool_call_reply("{\"status\":\"need_tool\"}"),
+        invalid_tool_call_reply("{\"status\":\"need_tool\"}"),
+    ]);
+    let h = Harness::configured(goal_config(base, empty_dir()));
+    let sid = h.start();
+    h.kernel.send_goal(&sid, UserPrompt::text("完成验证"), "完成验证".into()).unwrap();
+    h.wait(
+        "goal invalid tool calls failed",
+        |e| matches!(e, KernelEvent::PromptFailed { message } if message.contains("目标还未验收")),
+    );
+
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(
+        h.count(|e| matches!(e, KernelEvent::Notice(msg) if msg.contains("无效的工具调用"))),
+        1
+    );
+    h.kernel.shutdown();
+}
+
 #[test]
 fn subagent_output_limit_returns_an_explicit_partial_report() {
     let (base, arrivals) = serve_routed(

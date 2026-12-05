@@ -351,6 +351,7 @@ fn run_steps_with_goal(
     let mut auto_compacts: u32 = 0;
     let mut auto_compact_disabled = false;
     let mut retrying_empty_length = false;
+    let mut retrying_invalid_tool_calls = false;
     // 连着几步的回复被输出上限截断（中间只要有一整步正常就清零）
     let mut truncated_steps: u32 = 0;
     // 连着几步没对用户说话 / 连着几步工具调用全失败（只给主会话的 Code 会话提醒，见下）
@@ -442,6 +443,7 @@ fn run_steps_with_goal(
                 stalled_reviews = 0;
                 *continue_reviews = 0;
                 consecutive_failed_steps = 0;
+                retrying_invalid_tool_calls = false;
                 let full = if steer.attachments.is_empty() {
                     steer.text.clone()
                 } else {
@@ -507,6 +509,20 @@ fn run_steps_with_goal(
                  Keep reasoning brief. Use existing tool results and return the next small tool \
                  call or a concise answer with the work completed and anything still pending.",
             );
+        }
+        if retrying_invalid_tool_calls {
+            const RETRY_NOTE: &str = "\n\n<tool-call-retry>The previous response ended with \
+                finish_reason=tool_calls but emitted no valid structured tool call. Do not write \
+                tool calls as plain text, JSON, or XML; invoke tools only through the native \
+                tool-calling interface, or answer directly if no tool is needed.</tool-call-retry>";
+            if let Some(last) = messages.last_mut().filter(|m| m.role == "user" || m.role == "tool")
+            {
+                last.append_text(RETRY_NOTE);
+            } else if let Some(system) =
+                messages.iter_mut().rfind(|message| message.role == "system")
+            {
+                system.append_text(RETRY_NOTE);
+            }
         }
         if let Some(guidance) = guidance.as_deref() {
             if let Some(message) =
@@ -775,6 +791,7 @@ fn run_steps_with_goal(
             {
                 request_thinking = Some(low);
             }
+            retrying_invalid_tool_calls = false;
             inner.emit(
                 Some(session),
                 KernelEvent::Notice("模型用尽输出额度，正在从当前步骤重试一次。".into()),
@@ -882,9 +899,26 @@ fn run_steps_with_goal(
             }
             inner.measure(session, measured_tokens, unmeasured);
             inner.count_step(session, false);
+            retrying_invalid_tool_calls = false;
             // 继续循环，让模型下一步重发完整的调用
             continue;
         }
+        let invalid_tool_calls = outcome.finish_reason.as_deref() == Some("tool_calls")
+            && outcome.tool_calls.is_empty()
+            && !specs.is_empty();
+        if invalid_tool_calls
+            && !retrying_invalid_tool_calls
+            && *remaining > 0
+            && step + 1 < inner.max_steps
+        {
+            retrying_invalid_tool_calls = true;
+            inner.emit(
+                Some(session),
+                KernelEvent::Notice("模型返回了无效的工具调用，正在从当前步骤重试一次。".into()),
+            );
+            continue;
+        }
+        retrying_invalid_tool_calls = false;
         // 这一步没被截断：连续计数清零
         truncated_steps = 0;
         // 这一步对用户说了话就清零；只调工具不说话就加一
@@ -902,7 +936,9 @@ fn run_steps_with_goal(
                     stop = "waiting_for_task".into();
                     break;
                 }
-                if !outcome.completed || stop_reason(outcome.finish_reason.as_deref()) != "end_turn"
+                if !outcome.completed
+                    || outcome.finish_reason.as_deref() == Some("tool_calls")
+                    || stop_reason(outcome.finish_reason.as_deref()) != "end_turn"
                 {
                     return Steps::Failed("目标还未验收，模型没有返回完整结果。".into());
                 }
@@ -992,7 +1028,7 @@ fn run_steps_with_goal(
             }
             inner.measure(session, measured_tokens, 0);
             stop = match outcome.finish_reason.as_deref() {
-                Some("tool_calls") if child => "invalid_tool_calls".into(),
+                Some("tool_calls") => "invalid_tool_calls".into(),
                 reason => stop_reason(reason),
             };
             // 模型这一轮只说完了话，但用户插了话：再跑一步把它当成新的用户消息发出去，
