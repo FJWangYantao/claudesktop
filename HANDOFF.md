@@ -1117,6 +1117,11 @@
   已在 `vendor/gpui-pre-windows/src/events.rs` 的 `handle_mouse_down_msg` 加上 `GetForegroundWindow()
   == handle && GetFocus() != handle` 时 `SetFocus(Some(handle))`，并在切走 Tab / 遮挡隐藏 / 关闭时
   `return_gui_focus`。
+- **浏览器 Pane 内部禁止 `app.read(cx)` 取桥接**（v0.26.1 Agent「刷新」即闪退，crash.log：`cannot read ChatApp while it is already being updated` + `panic in a function that cannot unwind`）：`BridgeUiEvent::Execute` 在 `ChatApp::on_browser_bridge_event` 里同步调 `pane.enqueue_command`，WebView2 已建好时走 `dispatch_to_webview` → 旧的 `self.bridge(cx)` 读 `ChatApp` → double lease。首次「打开」没崩只因那时 WebView2 还没建、指令进了队列。现在 `DesktopBrowserBridge` 在 `BrowserPane::new` 时传进来存着；WebView2 原生回调里的 `RefCell` 也一律用 `try_borrow_mut()`。panic 发生在窗口过程（extern "system"）里，所以会直接 abort，没有恢复机会。
+- **重排/清空 Dock、关闭弹出窗、子 Pane 订阅回写主窗均禁止同步双借用**：
+  - `DockArea::remove_dock` / `set_center` / `set_dock` 替换已有面板时会经 `reconcile` 同步触发 `ChatPane::on_removed` / `SideChatPane::on_removed` 回写 `ChatApp`，因此 `reset_workspace_layout` 和布局恢复回退必须脱离 `ChatApp` 借用（走 `window.defer` + 关联函数 `install_default_layout_detached` / `reset_workspace_layout_detached`）；
+  - `Window::remove_window()` 会在 `window.update` 退出前同步触发 `on_window_closed`，因此 `ChatApp::close_popouts` 必须先 `take` 出 `popouts` 并释放 `ChatApp` 借用后再关窗，否则同步进 `forget_popout` 会二次借用 `ChatApp`；
+  - `SideChatPane` 在 `subscribe_side_chat_enter` 里正借用自身，调 `ChatApp::send_side_chat` 时必须直接传入 `input` 句柄，不能让 `ChatApp` 再 `pane.read(cx)` 回读 `SideChatPane`。
 - **弹出独立窗 / 吸回禁止持有 `ChatApp` 借用**：`popout_pane` / `reclaim_popout` / `forget_popout` 必须写成接收 `Entity<ChatApp>` + `&mut App` 的关联函数（`DockEvent::DragOutside` 回调在 `subscribe_in` 内部，须经 `window.defer` 退出 `ChatApp` 借用后再调用），否则内部调 `PaneHandle::display_title` / `on_window_changed`（如 `DiffPane` 重建批注输入框）或同步 `open_window` 会对 `ChatApp` 触发 `double_lease_panic`。另外 `reclaim_popout` 本身就在弹出窗点击栈里执行，销毁自己必须直接调传入 `window.remove_window()`，不能对 `entry.window` 再次 `update`。
 - **非中心 Dock 最后一个面板关闭 / 弹走须 `remove_dock`**：`gpui_base::dock::TabGroup::is_last_panel` 会对只有单个面板的边缘区域（如底部 `TerminalPane`）把 `is_panel_closable` 设为 `false`，`group.close()` 也是空操作；关闭这类面板或把它弹出独立窗导致原 dock 变空时，应调 `DockArea::remove_dock(placement, window, cx)` 连同空 dock 一起清理并触发 `on_removed`（且关闭 `Right` 时同步清 `right_panel.open`）。
 

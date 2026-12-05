@@ -363,7 +363,9 @@ impl ChatApp {
         cx.on_window_closed(move |cx, id| {
             let Some(app) = this.upgrade() else { return };
             if id == main_id {
-                app.update(cx, |app, cx| app.close_popouts(cx));
+                // `remove_window` 会同步再触发 `on_window_closed` 进 `forget_popout`，
+                // 关闭弹出窗期间不能持有 `ChatApp` 借用。
+                ChatApp::close_popouts(app, cx);
             } else {
                 ChatApp::forget_popout(app, id, cx);
             }
@@ -388,22 +390,28 @@ impl ChatApp {
         let main = cx.entity();
         window.defer(cx, move |window, cx| {
             let restored = dock.update(cx, |dock, cx| dock.load(file.main, window, cx).is_ok());
-            let keep_popouts = main.update(cx, |app, cx| {
-                let has_chat = restored && app.focus_pane_of_kind(PaneKind::Chat, window, cx);
-                if !has_chat {
+            let has_chat = main.update(cx, |app, cx| {
+                restored && app.focus_pane_of_kind(PaneKind::Chat, window, cx)
+            });
+            if !has_chat {
+                main.update(cx, |app, _| {
                     if !app.session().is_chat() && !app.settings_open {
                         app.right_panel.open = true;
                     }
-                    app.install_default_layout(window, cx);
-                } else if app.dock.read(cx).has_dock(DockPlacement::Right) {
+                });
+                // 替换残缺布局时 `reconcile` 会同步触发旧面板 `on_removed` 回写 `ChatApp`，
+                // 不能在 `main.update` 内调用。
+                Self::install_default_layout_detached(&main, window, cx);
+            }
+            main.update(cx, |app, cx| {
+                if has_chat && app.dock.read(cx).has_dock(DockPlacement::Right) {
                     // 单一真相：恢复出的布局里右侧栏是开是合，反写回 right_panel.open，
                     // 避免启动时按默认值 false 把用户上次展开的右侧栏强行折起
                     app.right_panel.open = app.dock.read(cx).is_dock_open(DockPlacement::Right);
                 }
                 app.sync_right_dock(window, cx);
-                has_chat
             });
-            if keep_popouts && !file.popouts.is_empty() {
+            if has_chat && !file.popouts.is_empty() {
                 Self::restore_popouts(&main, file.popouts, cx);
             }
         });
@@ -417,7 +425,7 @@ impl ChatApp {
             .panel_view(Arc::new(self.new_diff_pane(cx)) as Arc<dyn PanelView>, cx)
     }
 
-    /// 内置默认布局：中间一个对话 Pane，右侧概览 / 文件 / 改动三个 Tab。
+    /// 内置默认布局（仅限空 dock 首次安装，此时不会触发旧面板的 `on_removed`）。
     fn install_default_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chat = self.new_chat_pane(cx);
         let right = self.default_right_tabs(cx);
@@ -432,6 +440,26 @@ impl ChatApp {
             dock.set_dock_size(DockPlacement::Right, right_dock_w(window), window, cx);
         });
         self.focus_pane_of_kind(PaneKind::Overview, window, cx);
+    }
+
+    /// 脱离 `ChatApp` 借用重装默认布局：替换已有布局时 `DockArea::reconcile` 会同步触发
+    /// `ChatPane::on_removed` / `SideChatPane::on_removed` 回写 `ChatApp`，必须先释放主窗借用。
+    fn install_default_layout_detached(main: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let (dock, chat, right) = main.update(cx, |app, cx| {
+            (app.dock.clone(), app.new_chat_pane(cx), app.default_right_tabs(cx))
+        });
+        dock.update(cx, |dock, cx| {
+            dock.set_center(
+                DockLayout::tabs().panel_view(Arc::new(chat) as Arc<dyn PanelView>, cx),
+                window,
+                cx,
+            );
+            dock.set_dock(DockPlacement::Right, right, window, cx);
+            dock.set_dock_size(DockPlacement::Right, right_dock_w(window), window, cx);
+        });
+        main.update(cx, |app, cx| {
+            app.focus_pane_of_kind(PaneKind::Overview, window, cx);
+        });
     }
 
     /// 按 `panel_name` 重建一个面板（读布局时用）。
@@ -472,9 +500,15 @@ impl ChatApp {
                 cx.new(|cx| super::terminal_pane::TerminalPane::new(app, cx)),
             )),
             // 浏览器：恢复上次的地址（子窗口在第一次 prepaint 量到尺寸后才建）
-            PaneKind::Browser => Arc::new(PaneHandle::new(
-                cx.new(|cx| super::browser_pane::BrowserPane::new(app, url, window, cx)),
-            )),
+            // 恢复布局在主窗更新结束后执行（见 HANDOFF），这里读主窗是安全的
+            PaneKind::Browser => {
+                let bridge = app.upgrade().map(|a| a.read(cx).browser_bridge.clone());
+                Arc::new(PaneHandle::new(
+                    cx.new(|cx| {
+                        super::browser_pane::BrowserPane::new(app, bridge, url, window, cx)
+                    }),
+                ))
+            }
             // 侧问不落盘，恢复时给一块**空的新侧问**（影子会话是新建的），
             // 而不是像以前那样兜底成一块莫名其妙的文件面板
             PaneKind::SideChat => {
@@ -711,16 +745,28 @@ impl ChatApp {
     }
 
     /// 命令面板的「重置工作区布局」：丢掉存档，按默认布局重排。
+    ///
+    /// 延后到退出 `ChatApp` 借用后再动 `DockArea`：移除/替换面板会同步触发
+    /// `ChatPane::on_removed` / `SideChatPane::on_removed` 回写 `ChatApp`。
     pub(crate) fn reset_workspace_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dock = self.dock.clone();
+        let main = cx.entity();
+        window.defer(cx, move |window, cx| {
+            Self::reset_workspace_layout_detached(&main, window, cx);
+        });
+    }
+
+    fn reset_workspace_layout_detached(main: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let dock = main.read(cx).dock.clone();
         dock.update(cx, |dock, cx| {
             dock.remove_dock(DockPlacement::Right, window, cx);
             dock.set_zoomed_out(window, cx);
         });
-        self.install_default_layout(window, cx);
-        self.right_panel.open = true;
-        self.sync_right_dock(window, cx);
-        cx.notify();
+        Self::install_default_layout_detached(main, window, cx);
+        main.update(cx, |app, cx| {
+            app.right_panel.open = true;
+            app.sync_right_dock(window, cx);
+            cx.notify();
+        });
     }
 
     /// 主工作区：首页背景一张铺在整个 DockArea 下方，概览卡片之间透出同一片字阵。

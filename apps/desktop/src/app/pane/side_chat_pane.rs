@@ -44,7 +44,9 @@ fn subscribe_side_chat_enter(
             if matches!(event, InputEvent::PressEnter { secondary, .. } if !secondary)
                 && let Some(app) = this.app.upgrade()
             {
-                app.update(cx, |app, cx| app.send_side_chat(session, window, cx));
+                // 此处正借用着 `SideChatPane`，直接把 `input` 交过去，避免 `send_side_chat` 回头 `pane.read(cx)` 触发 double lease
+                let input = this.input.clone();
+                app.update(cx, |app, cx| app.send_side_chat(session, input, window, cx));
             }
         },
     )
@@ -69,11 +71,6 @@ impl SideChatPane {
     /// 这块 Pane 的内容区（`observe_self` 里要通知它重画，见 `ChatApp::new`）
     pub(crate) fn content(&self) -> Entity<ContentView> {
         self.content.clone()
-    }
-
-    /// 这块 Pane 的输入框（`ChatApp` 发送时要读它）
-    pub(crate) fn input(&self) -> Entity<InputState> {
-        self.input.clone()
     }
 
     /// 换窗口之后重建输入框，保留草稿（绑定旧 `Window` 的 InputState 不能再用）
@@ -257,23 +254,23 @@ impl ChatApp {
     ) -> AnyElement {
         let body = self.with_active(session, |app| app.content_slot_with(content));
         let busy = self.index_of_token(session).is_some_and(|idx| self.sessions[idx].busy);
-        let send =
-            div()
-                .id(("side-chat-send", session))
-                .size_7()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(rgb(if busy { HOVER } else { CORAL }))
-                .text_color(rgb(if busy { INK_FAINT } else { WHITE }))
-                .child(Icon::new(IconAll::ArrowUp).size_4())
-                .when(!busy, |d| {
-                    d.on_click(cx.listener(move |this, _, window, cx| {
-                        this.send_side_chat(session, window, cx)
-                    }))
-                });
+        let send_input = input.clone();
+        let send = div()
+            .id(("side-chat-send", session))
+            .size_7()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgb(if busy { HOVER } else { CORAL }))
+            .text_color(rgb(if busy { INK_FAINT } else { WHITE }))
+            .child(Icon::new(IconAll::ArrowUp).size_4())
+            .when(!busy, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    this.send_side_chat(session, send_input.clone(), window, cx)
+                }))
+            });
         v_flex()
             .size_full()
             .min_h_0()
@@ -305,18 +302,11 @@ impl ChatApp {
     pub(crate) fn send_side_chat(
         &mut self,
         session: u64,
+        input: Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(idx) = self.index_of_token(session) else { return };
-        let Some(input) = self
-            .side_chats
-            .get(&session)
-            .and_then(|pane| pane.upgrade())
-            .map(|pane| pane.read(cx).input())
-        else {
-            return;
-        };
         let text = input.read(cx).value().trim().to_string();
         if text.is_empty() || self.sessions[idx].busy {
             return;

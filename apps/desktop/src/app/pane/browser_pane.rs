@@ -68,6 +68,9 @@ type Physical = (i32, i32, u32, u32);
 
 pub(crate) struct BrowserPane {
     app: WeakEntity<ChatApp>,
+    /// 构造时就拿好的桥接层。指令从 `ChatApp::on_browser_bridge_event` 里下发，那时
+    /// `ChatApp` 正被借出，再 `app.read(cx)` 取桥接会 double lease 直接崩（v0.26.1 刷新即闪退）。
+    bridge: Option<Arc<DesktopBrowserBridge>>,
     focus_handle: FocusHandle,
     /// 地址栏（Pane 自己的输入框，不抢主输入框）
     address: Entity<InputState>,
@@ -101,6 +104,7 @@ pub(crate) struct BrowserPane {
 impl BrowserPane {
     pub(crate) fn new(
         app: WeakEntity<ChatApp>,
+        bridge: Option<Arc<DesktopBrowserBridge>>,
         url: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -117,6 +121,7 @@ impl BrowserPane {
         let address = address_input(&url, window, cx);
         Self {
             app,
+            bridge,
             focus_handle: cx.focus_handle(),
             address,
             url,
@@ -179,13 +184,13 @@ impl BrowserPane {
             return;
         }
         if let Some(err) = &self.error {
-            if let Some(bridge) = self.bridge(cx) {
+            if let Some(bridge) = self.bridge() {
                 bridge.complete_command(req_id, BrowserResponse::Err(err.to_string()));
             }
             return;
         }
         if headless() {
-            if let Some(bridge) = self.bridge(cx) {
+            if let Some(bridge) = self.bridge() {
                 bridge.complete_command(
                     req_id,
                     BrowserResponse::Err("Headless mode does not start WebView2".into()),
@@ -197,8 +202,8 @@ impl BrowserPane {
         self.start_webview(window, cx);
     }
 
-    fn bridge(&self, cx: &App) -> Option<Arc<DesktopBrowserBridge>> {
-        self.app.upgrade().map(|app| app.read(cx).browser_bridge.clone())
+    fn bridge(&self) -> Option<Arc<DesktopBrowserBridge>> {
+        self.bridge.clone()
     }
 
     fn on_page_loaded(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -222,7 +227,7 @@ impl BrowserPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(bridge) = self.bridge(cx) else { return };
+        let Some(bridge) = self.bridge() else { return };
         cx.spawn_in(window, async move |this, cx| {
             let resp = Self::run_command_async(this.clone(), bridge.clone(), req_id, cmd, cx).await;
             if let Some(resp) = resp {
@@ -707,7 +712,7 @@ impl BrowserPane {
         let Some(dir) = data_dir() else {
             let msg = "找不到可写的用户数据目录";
             self.error = Some(msg.into());
-            if let Some(bridge) = self.bridge(cx) {
+            if let Some(bridge) = self.bridge() {
                 for (req_id, _) in self.pending_cmds.drain(..) {
                     bridge.complete_command(req_id, BrowserResponse::Err(msg.into()));
                 }
@@ -742,24 +747,27 @@ impl BrowserPane {
             .with_background_color((0, 0, 0, 0))
             .with_initialization_script(browser_agent::OVERLAY_INIT_JS)
             .with_navigation_handler(move |url| {
-                *seen.borrow_mut() = Some(url);
-                let _ = notify_app_nav.borrow_mut().update_window(notify_window, |_, _, cx| {
-                    if let Some(pane) = pane_nav.upgrade() {
-                        pane.update(cx, |_, cx| cx.notify());
-                    }
-                });
+                if let Ok(mut slot) = seen.try_borrow_mut() {
+                    *slot = Some(url);
+                }
+                if let Ok(mut app) = notify_app_nav.try_borrow_mut() {
+                    let _ = app.update_window(notify_window, |_, _, cx| {
+                        if let Some(pane) = pane_nav.upgrade() {
+                            pane.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                }
                 true
             })
             .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    let _ = notify_app_load.borrow_mut().update_window(
-                        notify_window,
-                        |_, window, cx| {
-                            if let Some(pane) = pane_load.upgrade() {
-                                pane.update(cx, |pane, cx| pane.on_page_loaded(url, window, cx));
-                            }
-                        },
-                    );
+                if matches!(event, PageLoadEvent::Finished)
+                    && let Ok(mut app) = notify_app_load.try_borrow_mut()
+                {
+                    let _ = app.update_window(notify_window, |_, window, cx| {
+                        if let Some(pane) = pane_load.upgrade() {
+                            pane.update(cx, |pane, cx| pane.on_page_loaded(url, window, cx));
+                        }
+                    });
                 }
             })
             .with_ipc_handler(move |req| {
@@ -771,19 +779,21 @@ impl BrowserPane {
                 let Ok(msg) = serde_json::from_str::<IpcMsg>(req.body()) else {
                     return;
                 };
-                let _ = notify_app_ipc.borrow_mut().update_window(notify_window, |_, _, cx| {
-                    let Some(app) = app_ipc.upgrade() else { return };
-                    let page = pane_ipc
-                        .upgrade()
-                        .map(|pane| pane.read(cx).current_page_info())
-                        .unwrap_or_default();
-                    app.update(cx, |app, cx| match msg.kind.as_str() {
-                        "takeover" => app.browser_takeover(cx),
-                        "handback" => app.browser_handback(page.0, page.1, cx),
-                        "stop" => app.browser_stop_takeover(cx),
-                        _ => {}
+                if let Ok(mut app) = notify_app_ipc.try_borrow_mut() {
+                    let _ = app.update_window(notify_window, |_, _, cx| {
+                        let Some(app) = app_ipc.upgrade() else { return };
+                        let page = pane_ipc
+                            .upgrade()
+                            .map(|pane| pane.read(cx).current_page_info())
+                            .unwrap_or_default();
+                        app.update(cx, |app, cx| match msg.kind.as_str() {
+                            "takeover" => app.browser_takeover(cx),
+                            "handback" => app.browser_handback(page.0, page.1, cx),
+                            "stop" => app.browser_stop_takeover(cx),
+                            _ => {}
+                        });
                     });
-                });
+                }
             })
             .build_as_child(&*window);
         match built {
@@ -803,7 +813,7 @@ impl BrowserPane {
             Err(err) => {
                 let msg = format!("WebView2 启动失败：{err}");
                 self.error = Some(msg.clone().into());
-                if let Some(bridge) = self.bridge(cx) {
+                if let Some(bridge) = self.bridge() {
                     for (req_id, _) in self.pending_cmds.drain(..) {
                         bridge.complete_command(req_id, BrowserResponse::Err(msg.clone()));
                     }
@@ -946,7 +956,7 @@ impl Panel for BrowserPane {
         self.creating = false;
         self.pending_cmds.clear();
         self.load_waiters.clear();
-        if let Some(bridge) = self.bridge(cx) {
+        if let Some(bridge) = self.bridge() {
             bridge.pane_closed();
         }
         return_gui_focus(window);
@@ -1465,7 +1475,8 @@ impl ChatApp {
             return existing;
         }
         let app = cx.entity().downgrade();
-        let pane = cx.new(|cx| BrowserPane::new(app, None, window, cx));
+        let bridge = Some(self.browser_bridge.clone());
+        let pane = cx.new(|cx| BrowserPane::new(app, bridge, None, window, cx));
         self.browser_pane = Some(pane.downgrade());
         let handle = std::sync::Arc::new(super::PaneHandle::new(pane.clone()))
             as std::sync::Arc<dyn gpui_base::dock::PanelView>;

@@ -418,8 +418,12 @@ impl ChatApp {
     }
 
     /// 主窗关闭前把弹出窗都收掉（否则会留下没有主窗的孤儿窗口）。
-    pub(crate) fn close_popouts(&mut self, cx: &mut Context<Self>) {
-        for entry in self.popouts.drain(..) {
+    ///
+    /// 先取出账本再释放 `ChatApp` 借用：`window.remove_window()` 会在 `update` 退出前
+    /// 同步触发 `on_window_closed` → `forget_popout`，若仍持有 `ChatApp` 借用会 double lease。
+    pub(crate) fn close_popouts(main: Entity<Self>, cx: &mut App) {
+        let popouts = main.update(cx, |app, _| std::mem::take(&mut app.popouts));
+        for entry in popouts {
             let _ = entry.window.update(cx, |_, window, _| window.remove_window());
         }
     }
