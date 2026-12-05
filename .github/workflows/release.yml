@@ -54,7 +54,7 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           name: claudesktop ${{ env.TAG }}
-          draft: true
+          draft: false
           # 带预发布后缀（如 v0.2.0-beta.1）自动标成 pre-release
           prerelease: ${{ contains(env.TAG, '-') }}
           generate_release_notes: true
