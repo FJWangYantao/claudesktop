@@ -240,6 +240,8 @@ pub struct ChatApp {
     acp_base: AcpKernelConfig,
     /// 生效中的设置（启动时已合并环境变量）
     settings: Settings,
+    /// 最近一次从窗口读到的系统深浅色（控制接口切 `appearance: "system"` 时不用窗口句柄也能生效）
+    system_dark: bool,
     /// 设置修订号：设置一变就 +1，hub 的投影据此判断要不要重建（见 hub.rs）
     settings_rev: u64,
     /// 已经发布给 hub 的修订号
@@ -923,6 +925,7 @@ impl ChatApp {
             ev_tx,
             acp_base,
             settings,
+            system_dark: false,
             settings_path,
             settings_rev: 1,
             hub_settings_published: 0,
@@ -4001,12 +4004,30 @@ impl ChatApp {
         }
     }
 
-    /// 恢复目标前先接回历史会话。用户点击一次即可，内核就绪后沿用原预算继续。
-    fn resume_goal(&mut self, token: u64, cx: &mut Context<Self>) {
-        let Some(idx) = self.session_index_by_token(token) else { return };
+    /// 恢复指定会话上中断的目标；返回明确错误供界面提示或控制接口回写。
+    pub(crate) fn resume_goal_at(
+        &mut self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u16, String)> {
+        if self.refuse_managed(idx, cx) {
+            return Err((409, "托管子会话不能从外部恢复目标".into()));
+        }
         let s = &self.sessions[idx];
-        if !s.goal_recovery || s.goal.is_none() || s.busy || s.stopping || s.kernel_rewinding {
-            return;
+        if s.kernel != KernelChoice::Builtin {
+            return Err((400, "只有自研内核会话支持目标".into()));
+        }
+        let Some(goal) = s.goal.as_ref() else {
+            return Err((409, "该会话没有可恢复的目标".into()));
+        };
+        if !s.goal_recovery {
+            return Err((409, "该目标并未处于待恢复状态".into()));
+        }
+        if s.busy || s.stopping || s.kernel_rewinding {
+            return Err((409, "会话正在运行或回退中，暂不能恢复目标".into()));
+        }
+        if goal.remaining < 3 {
+            return Err((409, "目标的剩余请求预算不足，请重新发送目标".into()));
         }
         let kind = s.kernel.clone();
         self.ensure_kernel(&kind);
@@ -4014,8 +4035,7 @@ impl ChatApp {
             self.restart_kernel(&kind, cx);
         }
         let Some(kernel) = self.session_kernel(idx) else {
-            self.toast(Notification::warning("目标内核未就绪，请检查内核设置"), cx);
-            return;
+            return Err((503, "目标内核未就绪，请检查内核设置".into()));
         };
         let s = &mut self.sessions[idx];
         let Some(id) = s.acp_id.as_deref().filter(|_| s.ready) else {
@@ -4026,16 +4046,29 @@ impl ChatApp {
             }
             self.request_pending_sessions();
             cx.notify();
-            return;
+            return Ok(());
         };
         match kernel.resume_goal(id) {
             Ok(()) => {
                 s.begin_turn();
                 s.follow_tail();
+                cx.notify();
+                Ok(())
             }
-            Err(error) => self.toast(Notification::warning(error.to_string()), cx),
+            Err(error) => Err((409, error.to_string())),
         }
-        cx.notify();
+    }
+
+    /// 恢复目标前先接回历史会话。用户点击一次即可，内核就绪后沿用原预算继续。
+    fn resume_goal(&mut self, token: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.session_index_by_token(token) else { return };
+        let s = &self.sessions[idx];
+        if !s.goal_recovery || s.goal.is_none() || s.busy || s.stopping || s.kernel_rewinding {
+            return;
+        }
+        if let Err((_, message)) = self.resume_goal_at(idx, cx) {
+            self.toast(Notification::warning(message), cx);
+        }
     }
 
     /// 把排队消息同步进会话元信息：应用退出 / 崩溃后重开，队列还在（见 `SessionMeta::queued`）。

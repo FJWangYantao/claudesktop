@@ -1,7 +1,8 @@
 # 本地控制接口（HTTP+JSON）
 
 默认关闭。开启后 `claudesktop` 在 `127.0.0.1` 上监听一个受控接口，外部桌面 agent 可以
-列会话 / 新建会话 / 发消息 / 查询状态与最新回复 / 代答审批与 `ask_user` 提问 / 停止回合；
+列会话 / 新建会话 / 发消息 / 查询状态与最新回复 / 代答审批与 `ask_user` 提问 / 停止回合 /
+查询和切换模型与思考档位 / 读写脱敏设置项 / 开启、恢复与停止 Goal；
 所有动作都走现有的内核与历史持久化，界面同步更新。
 
 ## 开启与发现
@@ -48,19 +49,43 @@
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /v1/health` | `version` / `app_version` / `pid` / `active_token` / `session_count` |
+| `GET /v1/models` | 列出所有服务商来源（脱敏，不含 API Key）、可用模型、默认模型与可选思考档位，及已启用的 ACP agent |
+| `GET /v1/settings` | 读取脱敏后的应用设置（不含 API Key 与搜索密钥） |
+| `PATCH /v1/settings`（兼容 `POST`） | 增量修改设置项并即时生效、只把改动字段写盘；遇到未知字段或非法值直接回 `400`；返回 `restarted_builtin` 与最新 `settings` |
 | `GET /v1/sessions` | `active_token` + `sessions: [SessionDetail]` |
-| `POST /v1/sessions` | 新建：`{ cwd?, kind?: "code"\|"chat", kernel?: "builtin"\|"acp:<id>"\|"demo", mode?, activate? }`，回 `201`。`demo` 是内置演示回放，只给验收 / 联调用；`cwd` 必须是已存在的绝对路径 |
+| `POST /v1/sessions` | 新建：`{ cwd?, kind?: "code"\|"chat", kernel?: "builtin"\|"acp:<id>"\|"demo", mode?, profile?, model?, thinking?, web?, activate? }`，回 `201`。`demo` 是内置演示回放，只给验收 / 联调用；`cwd` 必须是已存在的绝对路径 |
 | `GET /v1/sessions/{id}` | 状态 + 最新回复；`?messages=N` 带最近 N 条，`?load=1` 触发按需读历史 |
+| `PATCH /v1/sessions/{id}/config`（兼容 `POST`） | 会话级切换：`{ profile?, model?, thinking?, mode?, web?, activate? }`。`profile` 可传来源下标或名称；`thinking` 传 `null`/`""` 回到默认 |
 | `POST /v1/sessions/{id}/messages` | `{ text, images?, wait?, timeout_ms?, queue?, activate? }` |
 | `POST /v1/sessions/{id}/stop` | 停止当前轮并清掉待发的用户消息 |
 | `POST /v1/sessions/{id}/permission` | `{ request_id?, option_id?, kind?, cancel?, wait?, timeout_ms? }` |
 | `POST /v1/sessions/{id}/question` | `{ request_id?, choices?, form?, action?, wait?, timeout_ms? }` |
+| `GET /v1/sessions/{id}/goal` | 查询该会话的 Goal 进度（`id` / `objective` / `state` / `remaining` / `child_tasks` 等；无目标时为 `null`） |
+| `POST /v1/sessions/{id}/goal` | 开启目标（仅自研内核）：`{ objective, images?, wait?, wait_mode?: "goal"\|"turn", timeout_ms?, queue?, activate? }` |
+| `POST /v1/sessions/{id}/goal/resume` | 恢复应用重启后挂起的目标：`{ wait?, wait_mode?: "goal"\|"turn", timeout_ms?, activate? }` |
+| `POST /v1/sessions/{id}/goal/stop` | 停止运行/等待中的目标，或放弃挂起待恢复的目标 |
 
-`SessionDetail` 关键字段：`token`、`id`、`acp_id`、`title`、`kind`、`kernel`、`cwd`、`model`、
-`busy`、`status`、队列条数 `queued`、`last_reply`、`last_error`、`pending_permission`、
+`SessionDetail` 关键字段：`token`、`id`、`acp_id`、`title`、`kind`、`kernel`、`cwd`、`profile`、
+`profile_name`、`model`、`thinking`、`thinking_options`、`mode`、`modes`、`web`、`busy`、
+`status`、`goal`、队列条数 `queued`、`last_reply`、`last_error`、`pending_permission`、
 `pending_question`、可选 `recent_messages`。
 
 `images` 是 `[{ "media_type": "image/png", "data": "<base64>" }]`。
+
+### 模型、思考档位与设置项
+
+- `profile` / `default_profile` 支持传数字下标（`0` 起）或服务商档案名（不区分大小写，如 `"magpie"`、`"DeepSeek"`）。
+- 自研内核思考档位取值：`null` / `""`（跟随模型默认）、`off`、`minimal`、`low`、`medium`、`high`、`xhigh`（或 `x_high`）、`max`、`default`（未知模型兜底）；ACP 会话传 `session.thinking_options[].id`。
+- `PATCH /v1/settings` 支持的增量字段：
+  - 内核与模型：`kernel`、`default_profile`、`default_model`、`default_thinking`、`max_steps`、`subagent_model`、`subagent_thinking`、`subagent_concurrency`、`auto_mode`（`enabled` / `use_session_model` / `model` / `environment`）、`orchestrator`（`enabled` / `planner` / `executor`）、`chat`（`model` / `web` / `instructions`）、`usage_gateway`、`gateway_bodies`、`suggestions`、`next_suggestion`、`suggest_model`、`memory_suggest`
+  - 界面与偏好：`view_mode`、`appearance`、`theme`、`code_theme`、`font_scale`、`font_family`、`content_align`、`wide_reading`、`sidebar_grouping`、`sidebar_kernel_status`、`motion`、`wheel_motion`、`ambient_prism`、`show_companion`、`companion`、`notifications`、`permission_sound`、`auto_load_images`、`close_action`、`space`
+  - 出于安全边界，`api_key`、搜索密钥和 `control_api` 开关本身不能通过控制接口读写或关闭。
+
+### Goal 等待模式
+
+- `POST /v1/sessions/{id}/goal` 与 `POST /v1/sessions/{id}/goal/resume` 在 `wait: true` 时默认 `wait_mode: "goal"`：
+  即使主轮让出等待后台子任务或后台命令，也会持续挂起直到整个目标完成、停止、进入 `recovered`、出错、
+  停在待审批 / 待提问，或到达 `timeout_ms`；传 `wait_mode: "turn"` 则与 `/messages` 一样只等当前主轮。
 
 ### 发送与等待
 
@@ -101,6 +126,18 @@ while ($r.session.status -eq 'waiting_permission') {
     $r = Invoke-RestMethod -Method Post "$($d.url)/v1/sessions/$id/permission" -Headers $h `
         -ContentType application/json -Body $body
 }
+
+# 切换该会话的模型与思考档位
+Invoke-RestMethod -Method Patch "$($d.url)/v1/sessions/$id/config" -Headers $h `
+    -ContentType application/json -Body '{"model":"claude-sonnet-4-5","thinking":"high"}'
+
+# 开启 Goal 并等待整个目标收尾
+$g = Invoke-RestMethod -Method Post "$($d.url)/v1/sessions/$id/goal" -Headers $h `
+    -ContentType application/json -Body '{"objective":"跑通单测并修复失败项","wait":true,"timeout_ms":300000}'
+
+# 增量改全局设置（不接触 API Key）
+Invoke-RestMethod -Method Patch "$($d.url)/v1/settings" -Headers $h `
+    -ContentType application/json -Body '{"max_steps":120,"theme":"warm"}'
 
 $r.session.last_reply
 ```

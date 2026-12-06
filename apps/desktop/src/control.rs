@@ -33,13 +33,21 @@ const DISCOVERY_VERSION: u32 = 1;
 /// 一个动作：由 HTTP 层解析好，主线程负责执行。
 pub(crate) enum ControlAction {
     Health,
+    Models,
+    GetSettings,
+    PatchSettings(Box<PatchSettingsRequest>),
     ListSessions,
     CreateSession(CreateSessionRequest),
     GetSession { id: String, messages: usize, load: bool },
+    ConfigureSession { id: String, req: SessionConfigRequest },
     SendMessage { id: String, req: SendMessageRequest },
     StopSession { id: String },
     Permission { id: String, req: PermissionRequest },
     Question { id: String, req: QuestionRequest },
+    GetGoal { id: String },
+    StartGoal { id: String, req: StartGoalRequest },
+    ResumeGoal { id: String, req: ResumeGoalRequest },
+    StopGoal { id: String },
 }
 
 /// 交给主线程的一件活：执行完通过 `reply` 回一个响应。
@@ -78,6 +86,23 @@ impl HttpResponse {
 
 // ---------- 请求 DTO（serde 直接解析请求体） ----------
 
+/// 区分「JSON 里没传这个字段」（`None`）和「显式传了 `null`」（`Some(None)`）。
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// 服务商档案选择器：接受下标（`0` / `1`）或档案名（如 `"magpie"` / `"DeepSeek"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ProfileSelector {
+    Index(usize),
+    Name(String),
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct CreateSessionRequest {
@@ -87,7 +112,134 @@ pub(crate) struct CreateSessionRequest {
     /// `builtin` / `acp:<档案 ID>`
     pub(crate) kernel: Option<String>,
     pub(crate) mode: Option<String>,
+    /// 可选：自研内核建完后立即选定的服务商来源与模型
+    pub(crate) profile: Option<ProfileSelector>,
+    pub(crate) model: Option<String>,
+    /// 可选：建完后立即设定的思考档位（`null` / `""` 表示跟随默认）
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) thinking: Option<Option<String>>,
+    /// 可选：聊天会话是否联网
+    pub(crate) web: Option<bool>,
     /// 建完是否切到这块标签（默认 false，不抢用户当前会话）
+    pub(crate) activate: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct SessionConfigRequest {
+    /// 自研内核的服务商来源（下标或名称）
+    pub(crate) profile: Option<ProfileSelector>,
+    /// 切换本会话的模型
+    pub(crate) model: Option<String>,
+    /// 切换本会话的思考档位；`null` / `""` 表示回到默认
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) thinking: Option<Option<String>>,
+    /// 切换权限模式 ID
+    pub(crate) mode: Option<String>,
+    /// 聊天会话的联网开关
+    pub(crate) web: Option<bool>,
+    /// 是否顺便切到这块标签
+    pub(crate) activate: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PatchAutoModeRequest {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) use_session_model: Option<bool>,
+    pub(crate) model: Option<String>,
+    pub(crate) environment: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PatchOrchestratorModel {
+    pub(crate) profile: ProfileSelector,
+    pub(crate) model: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PatchOrchestratorRequest {
+    pub(crate) enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) planner: Option<Option<PatchOrchestratorModel>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) executor: Option<Option<PatchOrchestratorModel>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PatchChatSettingsRequest {
+    pub(crate) model: Option<String>,
+    pub(crate) web: Option<bool>,
+    pub(crate) instructions: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PatchSettingsRequest {
+    pub(crate) kernel: Option<String>,
+    pub(crate) default_profile: Option<ProfileSelector>,
+    pub(crate) default_model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) default_thinking: Option<Option<String>>,
+    pub(crate) max_steps: Option<usize>,
+    pub(crate) subagent_model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(crate) subagent_thinking: Option<Option<String>>,
+    pub(crate) subagent_concurrency: Option<usize>,
+    pub(crate) auto_mode: Option<PatchAutoModeRequest>,
+    pub(crate) orchestrator: Option<PatchOrchestratorRequest>,
+    pub(crate) chat: Option<PatchChatSettingsRequest>,
+    pub(crate) usage_gateway: Option<bool>,
+    pub(crate) gateway_bodies: Option<bool>,
+    pub(crate) suggestions: Option<bool>,
+    pub(crate) next_suggestion: Option<bool>,
+    pub(crate) suggest_model: Option<String>,
+    pub(crate) memory_suggest: Option<bool>,
+    pub(crate) view_mode: Option<String>,
+    pub(crate) appearance: Option<String>,
+    pub(crate) theme: Option<String>,
+    pub(crate) code_theme: Option<String>,
+    pub(crate) font_scale: Option<f32>,
+    pub(crate) font_family: Option<String>,
+    pub(crate) content_align: Option<String>,
+    pub(crate) wide_reading: Option<bool>,
+    pub(crate) sidebar_grouping: Option<String>,
+    pub(crate) sidebar_kernel_status: Option<bool>,
+    pub(crate) motion: Option<String>,
+    pub(crate) wheel_motion: Option<String>,
+    pub(crate) ambient_prism: Option<String>,
+    pub(crate) show_companion: Option<bool>,
+    pub(crate) companion: Option<String>,
+    pub(crate) notifications: Option<bool>,
+    pub(crate) permission_sound: Option<bool>,
+    pub(crate) auto_load_images: Option<bool>,
+    pub(crate) close_action: Option<String>,
+    pub(crate) space: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct StartGoalRequest {
+    pub(crate) objective: String,
+    pub(crate) images: Vec<ImageInput>,
+    pub(crate) wait: bool,
+    /// `"goal"`（默认，等到目标完成或停在待交互）/ `"turn"`（只等当前主轮）
+    pub(crate) wait_mode: Option<String>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) queue: bool,
+    pub(crate) activate: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ResumeGoalRequest {
+    pub(crate) wait: bool,
+    /// `"goal"`（默认）/ `"turn"`
+    pub(crate) wait_mode: Option<String>,
+    pub(crate) timeout_ms: Option<u64>,
     pub(crate) activate: bool,
 }
 
@@ -157,6 +309,18 @@ impl PermissionRequest {
 }
 
 impl QuestionRequest {
+    pub(crate) fn wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.unwrap_or(120_000).clamp(1_000, 3_600_000))
+    }
+}
+
+impl StartGoalRequest {
+    pub(crate) fn wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.unwrap_or(120_000).clamp(1_000, 3_600_000))
+    }
+}
+
+impl ResumeGoalRequest {
     pub(crate) fn wait_timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.unwrap_or(120_000).clamp(1_000, 3_600_000))
     }
@@ -626,6 +790,22 @@ fn route(request: &Request) -> Result<(ControlAction, Duration), (u16, String)> 
         }
         return Ok((ControlAction::Health, REPLY_TIMEOUT));
     }
+    if path == "/v1/models" {
+        if method != "GET" {
+            return Err((405, "只支持 GET".into()));
+        }
+        return Ok((ControlAction::Models, REPLY_TIMEOUT));
+    }
+    if path == "/v1/settings" {
+        return match method {
+            "GET" => Ok((ControlAction::GetSettings, REPLY_TIMEOUT)),
+            "PATCH" | "POST" => {
+                let req = parse_body::<PatchSettingsRequest>(request)?;
+                Ok((ControlAction::PatchSettings(Box::new(req)), REPLY_TIMEOUT))
+            }
+            _ => Err((405, "只支持 GET / PATCH / POST".into())),
+        };
+    }
     if path == "/v1/sessions" {
         return match method {
             "GET" => Ok((ControlAction::ListSessions, REPLY_TIMEOUT)),
@@ -665,6 +845,13 @@ fn route(request: &Request) -> Result<(ControlAction, Duration), (u16, String)> 
                 .is_some_and(|(_, v)| matches!(v.as_str(), "1" | "true" | "yes"));
             Ok((ControlAction::GetSession { id, messages, load }, REPLY_TIMEOUT))
         }
+        "config" => {
+            if !matches!(method, "PATCH" | "POST") {
+                return Err((405, "只支持 PATCH / POST".into()));
+            }
+            let req = parse_body::<SessionConfigRequest>(request)?;
+            Ok((ControlAction::ConfigureSession { id, req }, REPLY_TIMEOUT))
+        }
         "messages" => {
             if method != "POST" {
                 return Err((405, "只支持 POST".into()));
@@ -697,6 +884,33 @@ fn route(request: &Request) -> Result<(ControlAction, Duration), (u16, String)> 
             let req = parse_body::<QuestionRequest>(request)?;
             let timeout = if req.wait { req.wait_timeout() + REPLY_TIMEOUT } else { REPLY_TIMEOUT };
             Ok((ControlAction::Question { id, req }, timeout))
+        }
+        "goal" => match method {
+            "GET" => Ok((ControlAction::GetGoal { id }, REPLY_TIMEOUT)),
+            "POST" => {
+                let req = parse_body::<StartGoalRequest>(request)?;
+                if req.objective.trim().is_empty() {
+                    return Err((400, "objective 不能为空".into()));
+                }
+                let timeout =
+                    if req.wait { req.wait_timeout() + REPLY_TIMEOUT } else { REPLY_TIMEOUT };
+                Ok((ControlAction::StartGoal { id, req }, timeout))
+            }
+            _ => Err((405, "只支持 GET / POST".into())),
+        },
+        "goal/resume" => {
+            if method != "POST" {
+                return Err((405, "只支持 POST".into()));
+            }
+            let req = parse_body::<ResumeGoalRequest>(request)?;
+            let timeout = if req.wait { req.wait_timeout() + REPLY_TIMEOUT } else { REPLY_TIMEOUT };
+            Ok((ControlAction::ResumeGoal { id, req }, timeout))
+        }
+        "goal/stop" => {
+            if method != "POST" {
+                return Err((405, "只支持 POST".into()));
+            }
+            Ok((ControlAction::StopGoal { id }, REPLY_TIMEOUT))
         }
         _ => Err((404, "没有这个接口".into())),
     }
@@ -1012,5 +1226,102 @@ mod tests {
         drop(server);
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routes_models_settings_config_and_goal_endpoints() {
+        assert!(matches!(
+            route(&request("GET", "/v1/models", "")).unwrap().0,
+            ControlAction::Models
+        ));
+        assert_eq!(route(&request("POST", "/v1/models", "")).err().map(|(s, _)| s), Some(405));
+
+        assert!(matches!(
+            route(&request("GET", "/v1/settings", "")).unwrap().0,
+            ControlAction::GetSettings
+        ));
+        match route(&request(
+            "PATCH",
+            "/v1/settings",
+            r#"{"default_thinking":null,"max_steps":80}"#,
+        ))
+        .unwrap()
+        .0
+        {
+            ControlAction::PatchSettings(req) => {
+                assert_eq!(req.default_thinking, Some(None));
+                assert_eq!(req.subagent_thinking, None);
+                assert_eq!(req.max_steps, Some(80));
+            }
+            _ => panic!("应该是 PatchSettings"),
+        }
+        // 未知字段（例如拼错字段名或尝试改 api_key）必须直接报 400
+        assert_eq!(
+            route(&request("PATCH", "/v1/settings", r#"{"api_key":"secret"}"#))
+                .err()
+                .map(|(s, _)| s),
+            Some(400)
+        );
+
+        match route(&request(
+            "PATCH",
+            "/v1/sessions/active/config",
+            r#"{"profile":"magpie","model":"claude-sonnet-4-5","thinking":"high"}"#,
+        ))
+        .unwrap()
+        .0
+        {
+            ControlAction::ConfigureSession { id, req } => {
+                assert_eq!(id, "active");
+                assert_eq!(req.profile, Some(ProfileSelector::Name("magpie".into())));
+                assert_eq!(req.model.as_deref(), Some("claude-sonnet-4-5"));
+                assert_eq!(req.thinking, Some(Some("high".into())));
+            }
+            _ => panic!("应该是 ConfigureSession"),
+        }
+        // 显式传 null 清除思考档位，区别于不传字段
+        match route(&request("POST", "/v1/sessions/7/config", r#"{"thinking":null}"#)).unwrap().0 {
+            ControlAction::ConfigureSession { id, req } => {
+                assert_eq!(id, "7");
+                assert_eq!(req.thinking, Some(None));
+            }
+            _ => panic!("应该是 ConfigureSession"),
+        }
+
+        assert!(matches!(
+            route(&request("GET", "/v1/sessions/a%2Fb/goal", "")).unwrap().0,
+            ControlAction::GetGoal { id } if id == "a/b"
+        ));
+        assert_eq!(
+            route(&request("POST", "/v1/sessions/active/goal", r#"{"objective":"   "}"#))
+                .err()
+                .map(|(s, _)| s),
+            Some(400)
+        );
+        match route(&request(
+            "POST",
+            "/v1/sessions/active/goal",
+            r#"{"objective":"跑完所有测试","wait":true,"timeout_ms":60000}"#,
+        ))
+        .unwrap()
+        {
+            (ControlAction::StartGoal { id, req }, timeout) => {
+                assert_eq!(id, "active");
+                assert_eq!(req.objective, "跑完所有测试");
+                assert!(req.wait);
+                assert_eq!(timeout, Duration::from_secs(60) + REPLY_TIMEOUT);
+            }
+            _ => panic!("应该是 StartGoal"),
+        }
+        assert!(matches!(
+            route(&request("POST", "/v1/sessions/active/goal/resume", r#"{"wait":true}"#))
+                .unwrap()
+                .0,
+            ControlAction::ResumeGoal { id, req } if id == "active" && req.wait
+        ));
+        assert!(matches!(
+            route(&request("POST", "/v1/sessions/active/goal/stop", "")).unwrap().0,
+            ControlAction::StopGoal { id } if id == "active"
+        ));
     }
 }

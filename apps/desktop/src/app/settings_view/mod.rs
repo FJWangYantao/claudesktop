@@ -94,6 +94,7 @@ pub(crate) const PLUGINS_TAB: usize = 7;
 
 mod debug;
 mod form;
+pub(crate) use form::builtin_restart_needed;
 mod general;
 mod kernel;
 mod lifecycle;

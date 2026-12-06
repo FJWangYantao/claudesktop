@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn builtin_restart_needed(old: &Settings, new: &Settings) -> bool {
+pub(crate) fn builtin_restart_needed(old: &Settings, new: &Settings) -> bool {
     // 端点凭据等启动配置真正变更时仍需重连。仅选模或刷新目录不触发重启。
     let provider_settings = |settings: &Settings| {
         let mut profiles = settings.builtin.profiles.clone();
@@ -766,7 +766,7 @@ impl ChatApp {
     }
 
     /// 替换新会话的模型配置；子任务模型（按端点规则）和思考强度同步到已有会话，其余配置仍由原会话持有。
-    fn refresh_builtin_models(&mut self) -> bool {
+    pub(crate) fn refresh_builtin_models(&mut self) -> bool {
         let Some(slot) = self.slot("builtin").filter(|s| s.started) else { return true };
         let Some(kernel) = slot.builtin.upgrade() else { return false };
         let Ok(config) = self.settings.builtin_config(self.cwd.clone()) else { return false };
@@ -777,10 +777,14 @@ impl ChatApp {
         true
     }
 
-    pub(crate) fn apply_executor_choice(&mut self, idx: usize, choice: OrchestratorModel) {
+    pub(crate) fn apply_executor_choice_at(
+        &mut self,
+        idx: usize,
+        choice: OrchestratorModel,
+    ) -> Result<(), String> {
         let Some(id) = self.sessions[idx].acp_id.as_deref() else {
             self.sessions[idx].pending_executor = Some(choice);
-            return;
+            return Ok(());
         };
         let result = choice
             .route(&self.settings)
@@ -792,26 +796,48 @@ impl ChatApp {
                     .set_session_executor(id, route)
             });
         match result {
-            Ok(()) => self.sessions[idx].builtin_executor = Some(choice),
-            Err(err) => self.sessions[idx].note(format!("切换执行模型失败：{err}")),
+            Ok(()) => {
+                self.sessions[idx].builtin_executor = Some(choice);
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!("切换执行模型失败：{err}");
+                self.sessions[idx].note(message.clone());
+                Err(message)
+            }
         }
     }
 
-    /// 编排会话只切本会话的执行模型，普通会话沿用默认档案切换流程。
-    pub(crate) fn choose_model_from(
+    pub(crate) fn apply_executor_choice(&mut self, idx: usize, choice: OrchestratorModel) {
+        let _ = self.apply_executor_choice_at(idx, choice);
+    }
+
+    /// 为指定会话切换服务商来源与模型：编排会话只切执行模型，普通会话同步默认来源并切模型。
+    pub(crate) fn choose_model_from_at(
         &mut self,
+        idx: usize,
         profile: usize,
         model: String,
         cx: &mut Context<Self>,
-    ) {
-        let model = model.trim().to_string();
-        if self.settings.builtin.profiles.get(profile).is_none() || model.is_empty() {
-            return;
+    ) -> Result<(), (u16, String)> {
+        if self.refuse_managed(idx, cx) {
+            return Err((409, "托管子会话不能从外部切换模型".into()));
         }
-        if self.session_executor(self.session()).is_some() {
-            self.apply_executor_choice(self.active, OrchestratorModel { profile, model });
+        let model = model.trim().to_string();
+        if self.settings.builtin.profiles.get(profile).is_none() {
+            return Err((400, format!("找不到服务商来源 `{profile}`")));
+        }
+        if model.is_empty() {
+            return Err((400, "model 不能为空".into()));
+        }
+        if self.sessions[idx].kernel != KernelChoice::Builtin {
+            return Err((400, "只有自研内核会话支持指定 profile".into()));
+        }
+        if self.session_executor(&self.sessions[idx]).is_some() {
+            self.apply_executor_choice_at(idx, OrchestratorModel { profile, model })
+                .map_err(|err| (409, err))?;
             cx.notify();
-            return;
+            return Ok(());
         }
         if profile != self.settings.builtin.active {
             self.update_settings(|s| {
@@ -821,13 +847,36 @@ impl ChatApp {
                 self.restart_kernel(&KernelChoice::Builtin, cx);
             }
         }
-        self.choose_model(model, cx);
+        self.choose_model_at(idx, model, cx)
     }
 
-    pub(crate) fn choose_model(&mut self, model: String, cx: &mut Context<Self>) {
+    /// 编排会话只切本会话的执行模型，普通会话沿用默认档案切换流程。
+    pub(crate) fn choose_model_from(
+        &mut self,
+        profile: usize,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.choose_model_from_at(self.active, profile, model, cx);
+    }
+
+    /// 为指定会话切换模型（界面与控制接口共用）。
+    pub(crate) fn choose_model_at(
+        &mut self,
+        idx: usize,
+        model: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u16, String)> {
+        if self.refuse_managed(idx, cx) {
+            return Err((409, "托管子会话不能从外部切换模型".into()));
+        }
+        let model = model.trim().to_string();
+        if model.is_empty() {
+            return Err((400, "model 不能为空".into()));
+        }
         // 记住上次用的模型：自研内核记在当前 provider 档案，agent 记在它的档案上
         // （新会话 Started 后按它切过去，见 `Session::apply_event` 的 Started 分支）
-        match self.session().kernel.clone() {
+        match self.sessions[idx].kernel.clone() {
             KernelChoice::Builtin => {
                 self.update_settings(|s| s.builtin.current_mut().model = model.clone());
             }
@@ -837,23 +886,34 @@ impl ChatApp {
             }
             KernelChoice::Demo => {}
         }
-        let kernel = self.session_kernel(self.active);
-        let s = &mut self.sessions[self.active];
-        match (kernel, s.acp_id.clone()) {
+        let kernel = self.session_kernel(idx);
+        let s = &mut self.sessions[idx];
+        let result = match (kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) => match kernel.set_model(&id, &model) {
                 Ok(()) => {
                     s.bind_model_profile(&self.settings);
                     s.builtin_executor = None;
                     s.model_label = model.into();
+                    Ok(())
                 }
-                Err(err) => s.note(format!("切换模型失败：{err}")),
+                Err(err) => {
+                    let message = format!("切换模型失败：{err}");
+                    s.note(message.clone());
+                    Err((409, message))
+                }
             },
             _ => {
                 s.pending_model = Some(model.clone());
                 s.model_label = model.into();
+                Ok(())
             }
-        }
+        };
         cx.notify();
+        result
+    }
+
+    pub(crate) fn choose_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let _ = self.choose_model_at(self.active, model, cx);
     }
 
     /// 模型下拉打开时：自研内核且还没有模型列表就顺手获取一次。

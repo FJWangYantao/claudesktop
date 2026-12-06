@@ -467,13 +467,15 @@ impl ChatApp {
 
     /// 按设置（或系统外观）切浅色 / 深色：我们自己的色板和 gpui-kit 组件（输入框、提示、滚动条）一起切。
     pub(crate) fn apply_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.system_dark =
+            matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        self.apply_appearance_now(cx);
+    }
+
+    /// 不依赖窗口句柄应用外观设置（控制接口或已知系统外观时共用）。
+    pub(crate) fn apply_appearance_now(&mut self, cx: &mut Context<Self>) {
         let dark = match self.settings.appearance {
-            Appearance::System => {
-                matches!(
-                    window.appearance(),
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark
-                )
-            }
+            Appearance::System => self.system_dark,
             Appearance::Light => false,
             Appearance::Dark => true,
         };
@@ -491,7 +493,7 @@ impl ChatApp {
 
     /// 把字号缩放、字体族和色板装进组件主题。Root 每帧读 `Theme::font_size` 写进窗口的 rem，
     /// 所以这里改完，下一帧整套界面（字号 / 间距 / 圆角 / 图标）等比缩放。
-    pub(super) fn apply_font(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn apply_font(&mut self, cx: &mut Context<Self>) {
         // 色板与代码配色先设：后面 `Theme::update` 里的 `apply_to_theme` 按它们写组件主题
         crate::theme::set_palette(self.settings.theme.index());
         crate::syntax::set_code_theme(self.settings.code_theme);

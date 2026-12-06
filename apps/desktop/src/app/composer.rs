@@ -59,23 +59,28 @@ impl ChatApp {
             }))
     }
 
-    /// 权限模式菜单里选了一项：会话立即生效，已建立的内核会话同步 set_mode；
-    /// 还没建立的会话等 Started 时再交给内核
-    pub(crate) fn choose_mode(&mut self, i: usize, cx: &mut Context<Self>) {
-        let idx = self.active;
+    /// 权限模式菜单里选了一项：指定会话立即生效，已建立的内核会话同步 set_mode；
+    /// 还没建立的会话等 Started 时再交给内核。
+    pub(crate) fn choose_mode_at(
+        &mut self,
+        idx: usize,
+        i: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u16, String)> {
         if self.refuse_managed(idx, cx) {
-            return;
+            return Err((409, "托管子会话不能从外部切换权限模式".into()));
         }
         let Some(mode) = self.sessions[idx].modes.get(i).map(|m| m.id.clone()) else {
-            return;
+            return Err((400, "未知的权限模式".into()));
         };
         let kernel = self.session_kernel(idx);
         let connected = match (kernel.as_ref(), self.sessions[idx].acp_id.as_deref()) {
             (Some(kernel), Some(id)) => {
                 if let Err(err) = kernel.set_mode(id, &mode) {
-                    self.sessions[idx].note(format!("切换权限模式失败：{err}"));
+                    let message = format!("切换权限模式失败：{err}");
+                    self.sessions[idx].note(message.clone());
                     cx.notify();
-                    return;
+                    return Err((409, message));
                 }
                 true
             }
@@ -88,6 +93,11 @@ impl ChatApp {
         }
         self.persist_session_mode(idx, cx);
         cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn choose_mode(&mut self, i: usize, cx: &mut Context<Self>) {
+        let _ = self.choose_mode_at(self.active, i, cx);
     }
 
     pub(super) fn persist_session_mode(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -117,52 +127,91 @@ impl ChatApp {
         eprintln!("restored mode menu verified before reconnecting");
     }
 
-    /// 模型菜单底栏里选了一档：只作用于**这个会话**，不动设置文件里的档案。
+    /// 为指定会话切思考强度：只作用于这个会话，不动设置文件里的档案。
     /// 已建立的内核会话下一轮请求起生效；还没建立的等 `Started` 再补（`flush_pending_thinking`）。
-    pub(crate) fn choose_thinking(&mut self, level: Option<ThinkingLevel>, cx: &mut Context<Self>) {
-        if self.refuse_managed(self.active, cx) {
-            return;
+    pub(crate) fn choose_thinking_at(
+        &mut self,
+        idx: usize,
+        level: Option<ThinkingLevel>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u16, String)> {
+        if self.refuse_managed(idx, cx) {
+            return Err((409, "托管子会话不能从外部切换思考强度".into()));
         }
-        let kernel = self.session_kernel(self.active);
-        let s = &mut self.sessions[self.active];
+        let kernel = self.session_kernel(idx);
+        let s = &mut self.sessions[idx];
+        let previous = s.thinking;
         s.thinking = level;
-        match (kernel, s.acp_id.clone()) {
+        let result = match (kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) => {
                 let wire = level.map(thinking_wire);
                 if let Err(err) = kernel.set_thinking(&id, wire.as_deref()) {
-                    s.note(format!("切换思考强度失败：{err}"));
+                    s.thinking = previous;
+                    let message = format!("切换思考强度失败：{err}");
+                    s.note(message.clone());
+                    Err((409, message))
+                } else {
+                    Ok(())
                 }
             }
-            _ => s.pending_thinking = Some(level),
-        }
+            _ => {
+                s.pending_thinking = Some(level);
+                Ok(())
+            }
+        };
         cx.notify();
+        result
     }
 
-    /// ACP 会话在模型菜单底栏里选了一档思考强度：原生 `thought_level` 或思考型 `modes`
-    /// 都由内核自己挑通道，这里只管把选中的值交给它并乐观更新界面。
-    pub(crate) fn choose_acp_thinking(&mut self, value: String, cx: &mut Context<Self>) {
-        if self.refuse_managed(self.active, cx) {
-            return;
+    pub(crate) fn choose_thinking(&mut self, level: Option<ThinkingLevel>, cx: &mut Context<Self>) {
+        let _ = self.choose_thinking_at(self.active, level, cx);
+    }
+
+    /// ACP 会话在指定会话上切思考强度：原生 `thought_level` 或思考型 `modes`
+    /// 都由内核自己挑通道，这里把选中的值交给它并乐观更新界面。
+    pub(crate) fn choose_acp_thinking_at(
+        &mut self,
+        idx: usize,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u16, String)> {
+        if self.refuse_managed(idx, cx) {
+            return Err((409, "托管子会话不能从外部切换思考强度".into()));
         }
-        let kernel = self.session_kernel(self.active);
-        let s = &mut self.sessions[self.active];
+        let kernel = self.session_kernel(idx);
+        let s = &mut self.sessions[idx];
         let Some(index) = s.config_options.iter().position(claudesktop_core::is_selectable_thought)
         else {
-            return;
+            return Err((409, "该 ACP 会话没有可切换的思考档位".into()));
         };
+        if !s.config_options[index].options.iter().any(|opt| opt.id == value) {
+            return Err((400, format!("未知的思考档位 `{value}`")));
+        }
         let previous = s.config_options[index].current_value.clone();
         s.config_options[index].current_value = value.clone();
-        match (kernel, s.acp_id.clone()) {
+        let result = match (kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) => {
                 if let Err(err) = kernel.set_thinking(&id, Some(&value)) {
                     s.config_options[index].current_value = previous;
-                    s.note(format!("切换思考强度失败：{err}"));
+                    let message = format!("切换思考强度失败：{err}");
+                    s.note(message.clone());
+                    Err((409, message))
+                } else {
+                    Ok(())
                 }
             }
             // 空闲回收 / 内核刚换：进程下次发消息才起来，先记着，`Started` 时补交
-            _ => s.pending_acp_thinking = Some(value),
-        }
+            _ => {
+                s.pending_acp_thinking = Some(value);
+                Ok(())
+            }
+        };
         cx.notify();
+        result
+    }
+
+    pub(crate) fn choose_acp_thinking(&mut self, value: String, cx: &mut Context<Self>) {
+        let _ = self.choose_acp_thinking_at(self.active, value, cx);
     }
 
     /// `Started` 到达：把会话建立前选的档位交给内核（和 `pending_model` / `pending_mode` 一个套路）。
@@ -178,16 +227,20 @@ impl ChatApp {
         }
     }
 
-    /// 聊天会话的「联网」开关（输入框工具栏的 chip）：会话级，下一轮开头生效。
-    /// 已建立的内核会话立刻交给内核；还没建立的等 `Started` 再补（`flush_pending_web`）。
-    pub(crate) fn toggle_web(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.refuse_managed(self.active, cx) {
-            return;
+    /// 聊天会话的「联网」开关：会话级，下一轮开头生效。
+    pub(crate) fn toggle_web_at(
+        &mut self,
+        idx: usize,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), (u16, String)> {
+        if self.refuse_managed(idx, cx) {
+            return Err((409, "托管子会话不能从外部切换联网".into()));
         }
-        let kernel = self.session_kernel(self.active);
-        let s = &mut self.sessions[self.active];
+        let kernel = self.session_kernel(idx);
+        let s = &mut self.sessions[idx];
         if !s.is_chat() {
-            return;
+            return Err((400, "只有聊天会话支持联网开关".into()));
         }
         s.web = on;
         // 记进元信息：重开应用后还是这样（还没落过盘的等建档时一起写）
@@ -195,15 +248,27 @@ impl ChatApp {
             meta.web = Some(on);
             let _ = store.save_meta(meta);
         }
-        match (kernel, s.acp_id.clone()) {
+        let result = match (kernel, s.acp_id.clone()) {
             (Some(kernel), Some(id)) if kernel.supports_chat() => {
                 if let Err(err) = kernel.set_web(&id, on) {
-                    s.note(format!("切换联网失败：{err}"));
+                    let message = format!("切换联网失败：{err}");
+                    s.note(message.clone());
+                    Err((409, message))
+                } else {
+                    Ok(())
                 }
             }
-            _ => s.pending_web = Some(on),
-        }
+            _ => {
+                s.pending_web = Some(on);
+                Ok(())
+            }
+        };
         cx.notify();
+        result
+    }
+
+    pub(crate) fn toggle_web(&mut self, on: bool, cx: &mut Context<Self>) {
+        let _ = self.toggle_web_at(self.active, on, cx);
     }
 
     /// `Started` 到达：把会话建立前选的联网开关交给内核。
@@ -1957,12 +2022,20 @@ fn branch_menu_items(
     menu
 }
 
-/// 会话当前模型的档位表：能选哪些档、字段怎么发，都以它为准
-pub(crate) fn session_thinking_spec(app: &ChatApp) -> claudesktop_builtin::ThinkingSpec {
-    let (profile, model) = app.composer_model(app.session());
+/// 指定会话当前模型的档位表：能选哪些档、字段怎么发，都以它为准。
+pub(crate) fn session_thinking_spec_for(
+    app: &ChatApp,
+    session: &crate::session::Session,
+) -> claudesktop_builtin::ThinkingSpec {
+    let (profile, model) = app.composer_model(session);
     // 内核还没报模型（刚建、没连上）时按档案的模型查，别先显示成认不出的「默认 / 兜底」
     let model = if model == crate::session::UNKNOWN_MODEL { profile.model.as_str() } else { model };
     claudesktop_builtin::thinking_spec(profile.protocol, model)
+}
+
+/// 会话当前模型的档位表：能选哪些档、字段怎么发，都以它为准
+pub(crate) fn session_thinking_spec(app: &ChatApp) -> claudesktop_builtin::ThinkingSpec {
+    session_thinking_spec_for(app, app.session())
 }
 
 /// 档位 → 交给内核的字符串（和设置文件里存的是同一套：`low` / `high` / `max` …）
