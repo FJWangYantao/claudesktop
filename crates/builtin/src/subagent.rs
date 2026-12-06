@@ -37,22 +37,24 @@ const EXPLORE_TOOLS: [&str; 7] =
 
 /// 主会话系统提示词里的一段：什么时候该派子任务。先说自己做（默认），再说什么时候才值得派：
 /// 没有它模型几乎只自己搜，中间过程全堆在主上下文里；但把它排得太前模型又什么都往外推。
-pub const DELEGATION: &str = "Do the searching yourself when you already know the file, or a glob / \
+pub const DELEGATION: &str = "Do simple lookups yourself when you already know the file, or a glob / \
     grep or two will answer it, or you need the exact contents in front of you to edit them. \
-    Delegate with the task tool (find it with tool_search first) only for open-ended investigation that takes several rounds of \
-    searching and reading and where you mostly need the location rather than the contents \
-    (finding where something is implemented across the codebase, tracing how a feature works, \
-    surveying usages before a refactor): an `explore` subagent keeps that searching out of your \
-    context. Launch several in one step when the questions are independent. Subagents run in the \
-    background and automatically deliver their reports back to this conversation when finished, so \
-    you can keep doing independent work. When only waiting, end your reply immediately. Do not \
-    sleep or poll for files. Use `task_status` only when you need to inspect live progress, check \
-    if a subagent is waiting for permission or stalled, or recover its ID/report — do not poll \
-    `task_status` in a loop. Use `task_send` to steer a running subagent before its next step or \
-    continue an idle/failed one, and `task_close` to stop a stuck or unwanted subagent \
-    immediately. Each failure or completion is delivered with the remaining task IDs. For parallel \
-    code changes from committed Git HEAD, set isolation: worktree on each writing task so their \
-    edits can be reviewed separately.";
+    Delegate with the task tool for open-ended investigation across several files, independent \
+    workstreams, or whenever the user asks to delegate or run subtasks in parallel. `task` is a \
+    deferred tool: if it is not yet in your tool list, do NOT claim subagents or parallel tasks \
+    are unavailable — call `tool_search` with query `\"task\"` first, which dynamically loads \
+    `task` and its full schema into your callable tools on the very next turn. Use an `explore` \
+    subagent to keep heavy searching out of your context, and call `task` multiple times in one \
+    response to run independent subtasks in parallel. Subagents run in the background and \
+    automatically deliver their reports back to this conversation when finished, so you can keep \
+    doing independent work. When only waiting, end your reply immediately. Do not sleep or poll \
+    for files. Use `task_status` only when you need to inspect live progress, check if a subagent \
+    is waiting for permission or stalled, or recover its ID/report — do not poll `task_status` in \
+    a loop. Use `task_send` to steer a running subagent before its next step or continue an \
+    idle/failed one, and `task_close` to stop a stuck or unwanted subagent immediately. Each \
+    failure or completion is delivered with the remaining task IDs. For parallel code changes from \
+    committed Git HEAD, set isolation: worktree on each writing task so their edits can be \
+    reviewed separately.";
 /// 工具行摘要最多几个字
 const SUMMARY_CHARS: usize = 80;
 const ACTIVITY_MAX_ENTRIES: usize = 12;

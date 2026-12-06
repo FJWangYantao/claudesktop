@@ -228,9 +228,9 @@ and keep headings bare (no trailing explanation).\n\
             .to_string();
         if agent.is_none() {
             text.push_str(
-                " When helpful, consult `explore` subagents (the task tool, found with tool_search) \
-                 to map parts of the codebase you have not seen yet, and build the plan on their \
-                 findings.",
+                " When helpful, consult `explore` subagents (the `task` tool, dynamically loaded \
+                 into your callable tools via `tool_search`) to map parts of the codebase you have \
+                 not seen yet, and build the plan on their findings.",
             );
         }
         sections.push(("plan", text));

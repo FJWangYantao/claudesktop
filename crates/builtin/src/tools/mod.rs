@@ -769,7 +769,7 @@ fn build_specs(writable: bool) -> Vec<Value> {
             format!(
                 "Run a command in {} with the working directory as cwd. stdin is closed; \
                  do not run interactive programs. Timeout defaults to {SHELL_TIMEOUT_DEFAULT}s (max {SHELL_TIMEOUT_MAX}s). \
-                 For long jobs, find shell_background with tool_search and set on_complete to resume when done. Returns stdout, stderr and the exit code.{}",
+                 For long jobs, load shell_background via tool_search and set on_complete to resume when done. Returns stdout, stderr and the exit code.{}",
                 shell_name(),
                 DETACH_HINT,
             ),
@@ -905,17 +905,21 @@ fn build_specs(writable: bool) -> Vec<Value> {
     ));
     tools.push(f(
         TOOL_SEARCH,
-        "Find tools for your next request, including memory, plugins, subagents, background \
-         commands, web access, built-in browser tools (`browser_*`), and MCP tools. Search by \
-         what you want to do or give the exact name to prioritize one tool. Call it once it \
-         appears in your tools."
+        "Dynamically load deferred tools (and their full input schemas) into your callable tool \
+         list on your next request — not a read-only name lookup. Covers subagents (`task`, for \
+         launching parallel subagents), background shell commands, web access, memory, plugins, \
+         built-in browser tools (`browser_*`), directory listing, and MCP tools. When the user \
+         asks for a capability that is not in your current tool list, do NOT claim you lack \
+         access or cannot invoke it: call `tool_search` first to load its schema, then call it \
+         directly on the next turn. Search by what you want to do or pass the exact tool name \
+         (e.g. `task`)."
             .to_string(),
         json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "What you want to do, e.g. `remember this` or `run a command in the background`"
+                    "description": "Tool name or capability to load, e.g. `task`, `remember this`, or `run a command in the background`"
                 }
             },
             "required": ["query"]
@@ -2717,5 +2721,22 @@ y
         };
         assert!(!has(&[]));
         assert!(has(&["mcp__github__search_issues".to_string()]));
+    }
+
+    #[test]
+    fn tool_search_and_delegation_explain_dynamic_schema_loading() {
+        let all = specs(true);
+        let search_spec =
+            all.iter().find(|s| spec_name(s) == TOOL_SEARCH).expect("tool_search 应该常驻");
+        let desc = search_spec["function"]["description"].as_str().unwrap_or_default();
+        assert!(desc.contains("Dynamically load deferred tools"), "{desc}");
+        assert!(desc.contains("schema"), "{desc}");
+        assert!(desc.contains("do NOT claim"), "{desc}");
+        assert!(desc.contains("`task`"), "{desc}");
+        assert!(
+            crate::subagent::DELEGATION.contains("dynamically loads `task`"),
+            "{}",
+            crate::subagent::DELEGATION
+        );
     }
 }

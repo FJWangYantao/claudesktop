@@ -218,8 +218,9 @@ impl Inner {
             .collect();
         ToolOutput::ok(
             format!(
-                "Found {} tool(s):\n{}\n\nThese tools get priority in your NEXT request. Call them \
-                 once they appear in your tools. If one is still missing, search for its exact name.",
+                "Loaded {} tool(s) for your NEXT request (their full schemas will be added to \
+                 your callable tools):\n{}\n\nCall them directly on your next turn. If one is \
+                 still missing, search for its exact name.",
                 found.len(),
                 lines.join("\n")
             ),
